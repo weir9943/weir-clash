@@ -1,0 +1,43 @@
+[package]
+name = "weir-core"
+version = "0.2.0"
+license = "GPL-3.0-only"
+edition = "2024"
+publish = false
+
+[lib]
+name = "weir_core"
+path = "src/lib.rs"
+
+[features]
+default = ["lang-zh"]
+lang-zh = ["weir-contract/lang-zh", "weir-diagnostics/lang-zh"]
+lang-en = ["weir-contract/lang-en", "weir-diagnostics/lang-en"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+sysproxy = { git = "https://github.com/zzzgydi/sysproxy-rs.git", rev = "995ad8130bc6b9c5afb6ee46196dc60111baae76", default-features = false }
+weir-contract = { path = "../weir-contract", default-features = false }
+weir-diagnostics = { path = "../diagnostics", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false }
+muda = "0.22.3"
+winreg = "0.55"
+
+[build-dependencies]
+embed-resource = "3"
+
+[[bin]]
+name = "weir"
+path = "src/bin/weir.rs"
+
+[[bin]]
+name = "weir-badcore"
+path = "src/bin/weir-badcore.rs"

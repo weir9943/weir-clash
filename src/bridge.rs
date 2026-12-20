@@ -1,0 +1,820 @@
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use weir_contract::{
+    CORE_EXE_NAME, ControlInfo, RpcResponse, RuntimePaths, SupervisorSnapshot, read_control_info,
+    resolve_bin_tool, resolve_home, rpc_call_from,
+};
+
+pub const BRIDGE_INTERVAL: Duration = Duration::from_millis(200);
+const SNAPSHOT_FAILURE_LIMIT: u32 = 4;
+const SLOW_FAILURE_LIMIT: u32 = 8;
+const RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
+const RESPAWN_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const UI_TOKEN_ENV: &str = "WEIR_UI_TOKEN";
+const UI_TOKEN_FILE: &str = "ui.token";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportFailure {
+    Slow,
+    Dead,
+}
+
+fn valid_hex64(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn random_ui_token() -> String {
+    let mut bytes = [0_u8; 32];
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                2,
+            )
+        };
+        if status == 0 {
+            return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for (index, slot) in bytes.iter_mut().enumerate() {
+        *slot = ((nanos.wrapping_shr(((index % 16) as u32) * 7)) & 0xff) as u8;
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn env_ui_token() -> Option<String> {
+    std::env::var(UI_TOKEN_ENV)
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| valid_hex64(value))
+}
+
+fn file_ui_token(paths: &RuntimePaths) -> Option<String> {
+    std::fs::read_to_string(paths.run.join(UI_TOKEN_FILE))
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| valid_hex64(value))
+}
+
+fn initial_ui_token(paths: &RuntimePaths) -> String {
+    env_ui_token()
+        .or_else(|| file_ui_token(paths))
+        .unwrap_or_else(random_ui_token)
+}
+
+fn reload_ui_token(paths: &RuntimePaths, current: &mut String) -> bool {
+    let candidate = file_ui_token(paths).or_else(env_ui_token);
+    if let Some(candidate) = candidate
+        && candidate != *current
+    {
+        *current = candidate;
+        return true;
+    }
+    false
+}
+
+fn classify_transport_failure(err: &str, port: u16) -> TransportFailure {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("would block")
+        || lower.contains("wouldblock")
+        || lower.contains("10060")
+    {
+        return TransportFailure::Slow;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+        return TransportFailure::Slow;
+    }
+    TransportFailure::Dead
+}
+
+fn control_port_accepts(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+fn call_ui(
+    info: &ControlInfo,
+    ui_token: &mut String,
+    paths: &RuntimePaths,
+    seq: u64,
+    op: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<RpcResponse, String> {
+    let first = rpc_call_from(info.port, ui_token, seq, op, params.clone(), timeout, "ui");
+    if let Ok(response) = &first
+        && !response.ok
+        && response
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "UNAUTHORIZED")
+        && reload_ui_token(paths, ui_token)
+    {
+        return rpc_call_from(info.port, ui_token, seq, op, params, timeout, "ui");
+    }
+    first
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LossRecovery {
+    Wait,
+    WaitBackoff,
+    RespawnNow,
+    QuitNow,
+}
+
+/// Distinguishes an intentional full quit (pipe signal or marker) from an
+/// unexpected L1 loss that the shell should heal by respawning the supervisor.
+fn loss_recovery_action(
+    exit_requested: bool,
+    quit_marker: bool,
+    failures: u32,
+    cooldown_ready: bool,
+) -> LossRecovery {
+    if exit_requested || quit_marker {
+        LossRecovery::QuitNow
+    } else if failures < SNAPSHOT_FAILURE_LIMIT {
+        LossRecovery::Wait
+    } else if cooldown_ready {
+        LossRecovery::RespawnNow
+    } else {
+        LossRecovery::WaitBackoff
+    }
+}
+
+fn quit_marker_present(paths: &RuntimePaths) -> bool {
+    paths.run.join(weir_contract::SHELL_QUIT_MARKER).is_file()
+}
+
+fn shell_quit_pending(paths: &RuntimePaths) -> bool {
+    crate::runtime::shell_exit_requested() || quit_marker_present(paths)
+}
+
+fn handle_shell_quit(paths: &RuntimePaths) -> bool {
+    if !shell_quit_pending(paths) {
+        return false;
+    }
+    if quit_marker_present(paths) && !crate::runtime::shell_exit_requested() {
+        // The /quit pipe may have been missed (UI busy/not ready); the marker
+        // still closes the shell and suppresses supervisor auto-respawn.
+        crate::runtime::schedule_shell_exit();
+    }
+    tracing::info!(
+        target: "weir::bridge",
+        "intentional shell quit detected; stopping supervisor auto-respawn"
+    );
+    true
+}
+
+fn read_fresh_control(
+    paths: &RuntimePaths,
+    rejected: Option<&(u16, String)>,
+) -> Option<ControlInfo> {
+    let info = read_control_info(&paths.control_file)?;
+    if rejected.is_some_and(|(port, token)| *port == info.port && *token == info.token) {
+        return None;
+    }
+    Some(info)
+}
+
+#[derive(Clone, Debug)]
+pub enum BridgeCommand {
+    RevalidateConfig,
+    SetMode(String),
+    SetSystemProxy(bool),
+    SetCoreEnabled(bool),
+    SelectProxy {
+        group: String,
+        name: String,
+    },
+    TestDelays(Vec<String>),
+    CloseConnection(String),
+    SetTunEnabled(bool),
+    InstallTunService,
+    UninstallTunService,
+    UpdateTunService,
+    ClearPausedTakeover,
+    SubscriptionAdd {
+        url: String,
+        name: Option<String>,
+    },
+    SubscriptionImportYaml {
+        name: String,
+        yaml: String,
+    },
+    SubscriptionSelect(String),
+    SubscriptionRefresh(String),
+    SubscriptionDelete(String),
+    SubscriptionSetAuto {
+        id: String,
+        auto: bool,
+    },
+    SetAppWhitelist {
+        enabled: bool,
+        target_group: String,
+        apps: Vec<(String, String)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum BridgeEvent {
+    Snapshot(Box<SupervisorSnapshot>),
+    Offline(String),
+    ActionResult {
+        op: &'static str,
+        ok: bool,
+        message: String,
+    },
+}
+
+pub struct BridgeHandle {
+    pub rx: Receiver<BridgeEvent>,
+    tx: Sender<BridgeCommand>,
+    visible: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl BridgeHandle {
+    pub fn send(&self, command: BridgeCommand) {
+        let _ = self.tx.send(command);
+    }
+
+    /// Pauses/resumes the 5 Hz snapshot poller. While hidden the bridge thread parks
+    /// on a condvar so the UI process performs zero polling work (0 Hz).
+    pub fn set_visible(&self, visible: bool) {
+        let (lock, cv) = &*self.visible;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = visible;
+            if visible {
+                cv.notify_all();
+            }
+        }
+    }
+}
+
+pub(crate) fn os_thread_id() -> u32 {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        GetCurrentThreadId()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+fn wait_until_visible(visible: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, cv) = &**visible;
+    let mut guard = match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !*guard {
+        tracing::info!(
+            target: "weir::bridge",
+            tid = os_thread_id(),
+            "snapshot poller parked (window hidden, 0 Hz)"
+        );
+    }
+    while !*guard {
+        guard = match cv.wait(guard) {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+}
+
+pub fn spawn_bridge() -> BridgeHandle {
+    let (event_tx, event_rx) = sync_channel::<BridgeEvent>(16);
+    let (cmd_tx, cmd_rx) = channel::<BridgeCommand>();
+    let visible = Arc::new((Mutex::new(true), Condvar::new()));
+    let thread_visible = visible.clone();
+
+    std::thread::Builder::new()
+        .name("weir-bridge".into())
+        .spawn(move || {
+            let paths = RuntimePaths::new(resolve_home());
+            let mut control: Option<ControlInfo> = None;
+            let mut rejected_control: Option<(u16, String)> = None;
+            let mut seq = 1u64;
+            let mut consecutive_failures = 0u32;
+            let mut slow_failures = 0u32;
+            let mut offline_announced = false;
+            let mut next_spawn = Instant::now();
+            let mut last_error = String::new();
+            let mut ui_token = initial_ui_token(&paths);
+            let mut respawn_backoff = RESPAWN_BACKOFF;
+
+            loop {
+                if handle_shell_quit(&paths) {
+                    return;
+                }
+                wait_until_visible(&thread_visible);
+                if handle_shell_quit(&paths) {
+                    return;
+                }
+                // Commands are fire-and-forget from the UI thread; the next
+                // snapshot reflects the supervisor's authoritative state.
+                while let Ok(command) = cmd_rx.try_recv() {
+                    if control.is_none() {
+                        control = read_fresh_control(&paths, rejected_control.as_ref());
+                        if control.is_some() {
+                            rejected_control = None;
+                        }
+                    }
+                    let Some(info) = control.as_ref() else {
+                        tracing::warn!(
+                            target: "weir::bridge",
+                            "dropping command while supervisor is offline"
+                        );
+                        continue;
+                    };
+                    seq = seq.wrapping_add(1);
+                    let (op, params, timeout_ms, report): (&str, _, u64, bool) = match command {
+                        BridgeCommand::RevalidateConfig => {
+                            ("revalidate_config", json!({}), 6_000u64, false)
+                        }
+                        BridgeCommand::SetMode(mode) => {
+                            ("set_mode", json!({ "mode": mode }), 4_000, true)
+                        }
+                        BridgeCommand::SetSystemProxy(enabled) => (
+                            "set_system_proxy",
+                            json!({ "enabled": enabled }),
+                            10_000,
+                            true,
+                        ),
+                        BridgeCommand::SetCoreEnabled(enabled) => (
+                            "set_core_enabled",
+                            json!({ "enabled": enabled }),
+                            60_000,
+                            true,
+                        ),
+                        BridgeCommand::SelectProxy { group, name } => (
+                            "select_proxy",
+                            json!({ "group": group, "name": name }),
+                            4_000,
+                            false,
+                        ),
+                        BridgeCommand::TestDelays(names) => (
+                            "test_delays",
+                            json!({ "names": names }),
+                            4_000,
+                            true,
+                        ),
+                        BridgeCommand::CloseConnection(id) => {
+                            ("connection_close", json!({ "id": id }), 3_000, false)
+                        }
+                        BridgeCommand::SetTunEnabled(enabled) => (
+                            "set_tun_enabled",
+                            json!({ "enabled": enabled }),
+                            60_000,
+                            true,
+                        ),
+                        BridgeCommand::InstallTunService => {
+                            ("install_tun_service", json!({}), 200_000, true)
+                        }
+                        BridgeCommand::UninstallTunService => {
+                            ("uninstall_tun_service", json!({}), 200_000, true)
+                        }
+                        BridgeCommand::UpdateTunService => {
+                            ("update_tun_service", json!({}), 200_000, true)
+                        }
+                        BridgeCommand::ClearPausedTakeover => (
+                            "clear_paused_takeover",
+                            json!({}),
+                            4_000,
+                            false,
+                        ),
+                        BridgeCommand::SubscriptionAdd { url, name } => (
+                            "subscription_add",
+                            json!({ "url": url, "name": name }),
+                            8_000,
+                            true,
+                        ),
+                        BridgeCommand::SubscriptionImportYaml { name, yaml } => (
+                            "subscription_import_yaml",
+                            json!({ "name": name, "yaml": yaml }),
+                            30_000,
+                            true,
+                        ),
+                        BridgeCommand::SubscriptionSelect(id) => (
+                            "subscription_select",
+                            json!({ "id": id }),
+                            30_000,
+                            true,
+                        ),
+                        BridgeCommand::SubscriptionRefresh(id) => (
+                            "subscription_refresh",
+                            json!({ "id": id }),
+                            4_000,
+                            false,
+                        ),
+                        BridgeCommand::SubscriptionDelete(id) => (
+                            "subscription_delete",
+                            json!({ "id": id }),
+                            30_000,
+                            true,
+                        ),
+                        BridgeCommand::SubscriptionSetAuto { id, auto } => (
+                            "subscription_set_auto",
+                            json!({ "id": id, "auto_update": auto }),
+                            4_000,
+                            false,
+                        ),
+                        BridgeCommand::SetAppWhitelist {
+                            enabled,
+                            target_group,
+                            apps,
+                        } => {
+                            let apps: Vec<serde_json::Value> = apps
+                                .into_iter()
+                                .map(|(kind, value)| json!({ "kind": kind, "value": value }))
+                                .collect();
+                            (
+                                "app_whitelist_set",
+                                json!({
+                                    "enabled": enabled,
+                                    "target_group": target_group,
+                                    "apps": apps,
+                                }),
+                                30_000,
+                                true,
+                            )
+                        }
+                    };
+                    let outcome = call_ui(
+                        info,
+                        &mut ui_token,
+                        &paths,
+                        seq,
+                        op,
+                        params,
+                        Duration::from_millis(timeout_ms),
+                    );
+                    match outcome {
+                        Ok(response) if response.ok => {
+                            tracing::info!(target: "weir::bridge", op, "command accepted");
+                            if report {
+                                let message = response
+                                    .data
+                                    .get("resume_warning")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let report_op = if op == "test_delays" {
+                                    "test_delays_accepted"
+                                } else {
+                                    op
+                                };
+                                let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                                    op: report_op,
+                                    ok: true,
+                                    message,
+                                });
+                            }
+                        }
+                        Ok(response) => {
+                            let message = response
+                                .error
+                                .map(|e| e.message)
+                                .unwrap_or_else(|| "rejected".to_string());
+                            tracing::warn!(target: "weir::bridge", op, %message, "command rejected");
+                            if report {
+                                let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                                    op,
+                                    ok: false,
+                                    message,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(target: "weir::bridge", op, %err, "command transport failed");
+                            if report {
+                                let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                                    op,
+                                    ok: false,
+                                    message: if op == "set_tun_enabled" {
+                                        weir_contract::weir_text!(
+                                            "操作超时：请稍后在界面确认虚拟网卡状态",
+                                            "Operation timed out. Check the virtual adapter status in the app later."
+                                        )
+                                        .to_string()
+                                    } else {
+                                        weir_contract::weir_text!(
+                                            "与后台核心通信失败，请重试",
+                                            "Could not reach the background core. Please retry."
+                                        )
+                                        .to_string()
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if control.is_none() {
+                    control = read_fresh_control(&paths, rejected_control.as_ref());
+                    if control.is_some() {
+                        rejected_control = None;
+                    }
+                }
+                if control.is_none() && !shell_quit_pending(&paths) && Instant::now() >= next_spawn
+                {
+                    let known_port = read_control_info(&paths.control_file)
+                        .map(|info| info.port)
+                        .filter(|port| *port != 0 && control_port_accepts(*port));
+                    if known_port.is_some() {
+                        let _ = reload_ui_token(&paths, &mut ui_token);
+                        next_spawn = Instant::now() + respawn_backoff;
+                        respawn_backoff = (respawn_backoff * 2).min(RESPAWN_BACKOFF_MAX);
+                    } else {
+                        next_spawn = Instant::now() + respawn_backoff;
+                        respawn_backoff = (respawn_backoff * 2).min(RESPAWN_BACKOFF_MAX);
+                        if spawn_supervisor(&ui_token) {
+                            tracing::info!(target: "weir::bridge", "spawned detached Weir supervisor (bin/weir.exe supervise)");
+                        }
+                    }
+                    control = read_fresh_control(&paths, rejected_control.as_ref());
+                    if control.is_some() {
+                        rejected_control = None;
+                    }
+                }
+
+                if let Some(info) = control.as_ref() {
+                    seq = seq.wrapping_add(1);
+                    match call_ui(
+                        info,
+                        &mut ui_token,
+                        &paths,
+                        seq,
+                        "snapshot",
+                        json!({}),
+                        Duration::from_millis(450),
+                    ) {
+                        Ok(response) if response.ok => {
+                            if let Ok(snapshot) =
+                                serde_json::from_value::<SupervisorSnapshot>(response.data)
+                            {
+                                consecutive_failures = 0;
+                                slow_failures = 0;
+                                rejected_control = None;
+                                offline_announced = false;
+                                respawn_backoff = RESPAWN_BACKOFF;
+                                last_error.clear();
+                                let _ =
+                                    event_tx.try_send(BridgeEvent::Snapshot(Box::new(snapshot)));
+                            }
+                        }
+                        Ok(response) => {
+                            let code = response
+                                .error
+                                .as_ref()
+                                .map(|error| error.code.clone())
+                                .unwrap_or_default();
+                            if code == "UNAUTHORIZED" {
+                                let _ = reload_ui_token(&paths, &mut ui_token);
+                                control = None;
+                                rejected_control = None;
+                                consecutive_failures = 0;
+                                slow_failures = 0;
+                                last_error.clear();
+                            } else {
+                                consecutive_failures += 1;
+                                last_error = response
+                                    .error
+                                    .map(|e| e.message)
+                                    .unwrap_or_else(|| "snapshot rejected".to_string());
+                            }
+                        }
+                        Err(err) => match classify_transport_failure(&err, info.port) {
+                            TransportFailure::Slow => {
+                                slow_failures = slow_failures.saturating_add(1);
+                                last_error = err;
+                                if slow_failures >= SLOW_FAILURE_LIMIT && !offline_announced {
+                                    offline_announced = true;
+                                    let _ = event_tx.try_send(BridgeEvent::Offline(
+                                        last_error.clone(),
+                                    ));
+                                }
+                            }
+                            TransportFailure::Dead => {
+                                consecutive_failures += 1;
+                                slow_failures = 0;
+                                last_error = err;
+                            }
+                        },
+                    }
+                }
+
+                if consecutive_failures >= SNAPSHOT_FAILURE_LIMIT {
+                    let action = loss_recovery_action(
+                        crate::runtime::shell_exit_requested(),
+                        quit_marker_present(&paths),
+                        SNAPSHOT_FAILURE_LIMIT,
+                        Instant::now() >= next_spawn,
+                    );
+                    consecutive_failures = 0;
+                    slow_failures = 0;
+                    rejected_control = control.take().map(|info| (info.port, info.token));
+                    if !offline_announced {
+                        offline_announced = true;
+                        let _ = event_tx.try_send(BridgeEvent::Offline(if last_error.is_empty() {
+                            "supervisor unreachable".to_string()
+                        } else {
+                            last_error.clone()
+                        }));
+                    }
+                    match action {
+                        LossRecovery::QuitNow => {
+                            if handle_shell_quit(&paths) {
+                                return;
+                            }
+                        }
+                        LossRecovery::RespawnNow => {
+                            next_spawn = Instant::now() + respawn_backoff;
+                            respawn_backoff = (respawn_backoff * 2).min(RESPAWN_BACKOFF_MAX);
+                            let live_port = read_control_info(&paths.control_file)
+                                .map(|info| info.port)
+                                .filter(|port| *port != 0 && control_port_accepts(*port));
+                            if live_port.is_some() {
+                                let _ = reload_ui_token(&paths, &mut ui_token);
+                                tracing::info!(
+                                    target: "weir::bridge",
+                                    "control port is alive; skipping respawn and retrying the existing supervisor"
+                                );
+                            } else if spawn_supervisor(&ui_token) {
+                                tracing::info!(
+                                    target: "weir::bridge",
+                                    "respawning detached Weir supervisor after unexpected loss"
+                                );
+                            }
+                            control = read_fresh_control(&paths, rejected_control.as_ref());
+                            if control.is_some() {
+                                rejected_control = None;
+                            }
+                        }
+                        LossRecovery::Wait | LossRecovery::WaitBackoff => {}
+                    }
+                }
+
+                std::thread::sleep(BRIDGE_INTERVAL);
+            }
+        })
+        .expect("failed to spawn weir bridge thread");
+
+    BridgeHandle {
+        rx: event_rx,
+        tx: cmd_tx,
+        visible,
+    }
+}
+
+fn spawn_supervisor(ui_token: &str) -> bool {
+    // One console binary carries both CLI/MCP and the L1 daemon (`supervise`).
+    // Portable layout: resolved as `<root>/bin/weir.exe`; flat dev builds
+    // resolve to the sibling binary next to the shell.
+    let Some(core) = resolve_bin_tool(CORE_EXE_NAME) else {
+        return false;
+    };
+    let mut cmd = Command::new(core);
+    cmd.arg("supervise")
+        .env(UI_TOKEN_ENV, ui_token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+    }
+    cmd.spawn().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intentional_quit_wins_over_unexpected_loss_respawn() {
+        // Pipe signal and/or marker always mean quit, even at max failures.
+        assert_eq!(
+            loss_recovery_action(true, false, SNAPSHOT_FAILURE_LIMIT, true),
+            LossRecovery::QuitNow
+        );
+        assert_eq!(
+            loss_recovery_action(false, true, SNAPSHOT_FAILURE_LIMIT, true),
+            LossRecovery::QuitNow
+        );
+        // Unexpected loss without marker waits for the failure threshold, then respawns.
+        assert_eq!(
+            loss_recovery_action(false, false, SNAPSHOT_FAILURE_LIMIT - 1, true),
+            LossRecovery::Wait
+        );
+        assert_eq!(
+            loss_recovery_action(false, false, SNAPSHOT_FAILURE_LIMIT, true),
+            LossRecovery::RespawnNow
+        );
+        assert_eq!(
+            loss_recovery_action(false, false, SNAPSHOT_FAILURE_LIMIT, false),
+            LossRecovery::WaitBackoff
+        );
+    }
+
+    #[test]
+    fn transport_failures_distinguish_timeouts_from_dead_ports() {
+        assert_eq!(
+            classify_transport_failure("operation timed out", 1),
+            TransportFailure::Slow
+        );
+        assert_eq!(
+            classify_transport_failure("timed out waiting for response", 1),
+            TransportFailure::Slow
+        );
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert_eq!(
+            classify_transport_failure("connection refused", port),
+            TransportFailure::Dead
+        );
+    }
+
+    #[test]
+    fn ui_token_round_trips_from_private_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-bridge-token-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&dir);
+        std::fs::create_dir_all(&paths.run).unwrap();
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(paths.run.join(UI_TOKEN_FILE), token).unwrap();
+        let mut current = "f".repeat(64);
+        assert!(reload_ui_token(&paths, &mut current));
+        assert_eq!(current, token);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_control_is_rejected_until_new_supervisor_token_appears() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-bridge-control-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&dir);
+        std::fs::create_dir_all(&paths.run).unwrap();
+        let rejected = (47811u16, "old-token".to_string());
+        let old = ControlInfo {
+            contract: weir_contract::CONTRACT_VERSION,
+            port: 47811,
+            token: "old-token".to_string(),
+        };
+        weir_contract::write_control_info(&paths.control_file, &old).unwrap();
+        assert!(read_fresh_control(&paths, Some(&rejected)).is_none());
+        let fresh = ControlInfo {
+            contract: weir_contract::CONTRACT_VERSION,
+            port: 47811,
+            token: "new-token".to_string(),
+        };
+        weir_contract::write_control_info(&paths.control_file, &fresh).unwrap();
+        let adopted = read_fresh_control(&paths, Some(&rejected)).expect("fresh control");
+        assert_eq!(adopted.token, "new-token");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

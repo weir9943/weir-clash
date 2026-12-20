@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/weir9943/weir-clash/security/advisories/new
+    about: Do not paste subscription URLs, node credentials, passwords, or local paths in public issues.
+  - name: Read the README first
+    url: https://github.com/weir9943/weir-clash#readme
+    about: Build commands, configuration, and verification notes.

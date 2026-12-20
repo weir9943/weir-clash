@@ -1,0 +1,349 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  schedule:
+    - cron: "0 19 * * *" # 03:00 Asia/Shanghai nightly
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        required: true
+        default: nightly
+        type: choice
+        options: [stable, nightly]
+
+permissions:
+  contents: write
+
+env:
+  MIHOMO_VERSION: v1.19.35
+  MIHOMO_URL: https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip
+  MIHOMO_ZIP_SHA256: ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a
+  MIHOMO_EXE_SHA256: c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install release validation tools
+        run: python -m pip install --disable-pip-version-check pyyaml==6.0.2
+
+      - name: Install cargo-audit (pinned)
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-audit@0.22.2
+
+      - name: Resolve release channel
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+            echo "build_channel=stable" >> "$GITHUB_OUTPUT"
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "channel=nightly" >> "$GITHUB_OUTPUT"
+            echo "build_channel=dev" >> "$GITHUB_OUTPUT"
+            echo "tag=nightly" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify both languages and repository hygiene
+        shell: bash
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo clippy --workspace --all-targets --no-default-features --features lang-en -- -D warnings
+          cargo test --workspace --no-default-features --features lang-en
+          node --test .github/scripts/issue-gatekeeper.test.js
+          python .github/scripts/validate-yaml.py
+          python .github/scripts/verify-hygiene.py source
+          cargo audit -f Cargo.lock
+          cargo audit -f vendor/weir-tun-service/Cargo.lock
+
+      - name: Build release signing helper
+        shell: pwsh
+        run: ./scripts/build_release.ps1 -Task sign-helper
+
+      - name: Download pinned MetaCubeX/mihomo (Meta branch) core
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:MIHOMO_URL -OutFile mihomo.zip
+          $zipHash = (Get-FileHash mihomo.zip -Algorithm SHA256).Hash.ToLower()
+          if ($zipHash -ne $env:MIHOMO_ZIP_SHA256) { throw "mihomo zip sha256 mismatch: $zipHash" }
+          Expand-Archive mihomo.zip -DestinationPath mihomo -Force
+          $exe = Get-ChildItem mihomo -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { throw "mihomo archive did not contain an exe" }
+          Copy-Item $exe.FullName target-mihomo.exe
+          $exeHash = (Get-FileHash target-mihomo.exe -Algorithm SHA256).Hash.ToLower()
+          if ($exeHash -ne $env:MIHOMO_EXE_SHA256) { throw "mihomo exe sha256 mismatch: $exeHash" }
+
+      - name: Build TUN service component
+        shell: pwsh
+        run: ./scripts/build_release.ps1 -Task tun-service
+
+      # Each language track injects its own manifest URL and embeds its own
+      # `lang` value, so English packages can never install Chinese updates
+      # (or the reverse).
+      - name: Build zh release
+        shell: pwsh
+        env:
+          WEIR_BUILD_CHANNEL: ${{ steps.meta.outputs.build_channel }}
+          WEIR_BUILD_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          WEIR_BUILD_FEED_STABLE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update-manifest-zh.json
+          WEIR_BUILD_FEED_NIGHTLY: ${{ github.server_url }}/${{ github.repository }}/releases/download/nightly/update-manifest-zh.json
+          WEIR_BUILD_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY || secrets.MINISIGN_PUBLIC_KEY }}
+          WEIR_MIHOMO_SHA256: ${{ env.MIHOMO_EXE_SHA256 }}
+        run: |
+          if (-not $env:WEIR_BUILD_PUBKEY) {
+            throw "MINISIGN_PUBLIC_KEY variable (or secret) is required for build-time update key injection"
+          }
+          ./scripts/build_release.ps1 -Task workspace -Lang zh
+          New-Item -ItemType Directory -Force -Path dist\zh | Out-Null
+          Copy-Item target\release\weir-prototype.exe dist\zh\Weir.exe -Force
+          Copy-Item target\release\weir.exe dist\zh\weir.exe -Force
+
+      - name: Build en release
+        shell: pwsh
+        env:
+          WEIR_BUILD_CHANNEL: ${{ steps.meta.outputs.build_channel }}
+          WEIR_BUILD_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          WEIR_BUILD_FEED_STABLE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update-manifest-en.json
+          WEIR_BUILD_FEED_NIGHTLY: ${{ github.server_url }}/${{ github.repository }}/releases/download/nightly/update-manifest-en.json
+          WEIR_BUILD_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY || secrets.MINISIGN_PUBLIC_KEY }}
+          WEIR_MIHOMO_SHA256: ${{ env.MIHOMO_EXE_SHA256 }}
+        run: |
+          if (-not $env:WEIR_BUILD_PUBKEY) {
+            throw "MINISIGN_PUBLIC_KEY variable (or secret) is required for build-time update key injection"
+          }
+          ./scripts/build_release.ps1 -Task workspace -Lang en
+          New-Item -ItemType Directory -Force -Path dist\en | Out-Null
+          Copy-Item target\release\weir-prototype.exe dist\en\Weir.exe -Force
+          Copy-Item target\release\weir.exe dist\en\weir.exe -Force
+
+      - name: Assemble portable layouts (root Weir.exe + bin/)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path runtime\cores\slot-a | Out-Null
+          Copy-Item target-mihomo.exe runtime\cores\slot-a\mihomo.exe -Force
+          New-Item -ItemType Directory -Force -Path dist\raw | Out-Null
+          Copy-Item dist\zh\Weir.exe dist\raw\Weir-zh.exe -Force
+          Copy-Item dist\en\Weir.exe dist\raw\Weir-en.exe -Force
+          Copy-Item dist\zh\weir.exe dist\raw\weir-zh.exe -Force
+          Copy-Item dist\en\weir.exe dist\raw\weir-en.exe -Force
+          Copy-Item target-mihomo.exe dist\raw\mihomo.exe -Force
+          foreach ($name in @("weir-tun-service.exe", "weir-tun-service-install.exe", "weir-tun-service-uninstall.exe")) {
+            Copy-Item (Join-Path "target\release" $name) (Join-Path "dist\raw" $name) -Force
+          }
+          Copy-Item dist\zh\Weir.exe target\release\weir-prototype.exe -Force
+          Copy-Item dist\zh\weir.exe target\release\weir.exe -Force
+          ./scripts/stage_portable.ps1 -OutDir dist\Weir-zh -Clean
+          Compress-Archive -Path dist\Weir-zh\* -DestinationPath dist\Weir-zh-portable.zip -Force
+          Copy-Item dist\en\Weir.exe target\release\weir-prototype.exe -Force
+          Copy-Item dist\en\weir.exe target\release\weir.exe -Force
+          ./scripts/stage_portable.ps1 -OutDir dist\Weir-en -Clean
+          Compress-Archive -Path dist\Weir-en\* -DestinationPath dist\Weir-en-portable.zip -Force
+
+      - name: Release binary hygiene (both language tracks)
+        shell: bash
+        run: |
+          python .github/scripts/verify-hygiene.py binary --kind ui --lang zh --file dist/Weir-zh/Weir.exe
+          python .github/scripts/verify-hygiene.py binary --kind cli --lang zh --file dist/Weir-zh/bin/weir.exe
+          python .github/scripts/verify-hygiene.py binary --kind tun --lang zh --file dist/Weir-zh/bin/weir-tun-service.exe
+          python .github/scripts/verify-hygiene.py binary --kind core --lang zh --file dist/Weir-zh/bin/mihomo.exe
+          python .github/scripts/verify-hygiene.py binary --kind ui --lang en --file dist/Weir-en/Weir.exe
+          python .github/scripts/verify-hygiene.py binary --kind cli --lang en --file dist/Weir-en/bin/weir.exe
+          python .github/scripts/verify-hygiene.py binary --kind tun --lang en --file dist/Weir-en/bin/weir-tun-service.exe
+          python .github/scripts/verify-hygiene.py binary --kind core --lang zh --file dist/Weir-en/bin/mihomo.exe
+
+      - name: Install cargo-about (pinned, before signing)
+        shell: bash
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli
+
+      - name: Prepare channel metadata
+        shell: bash
+        env:
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          VERSION=$(dist/raw/weir-zh.exe --version | tr -d '\r' | awk '{print $2}')
+          if [[ -z "$VERSION" ]]; then echo "could not read weir --version"; exit 1; fi
+          REF_NAME="$GITHUB_REF_NAME"
+          if [[ "$CHANNEL" == "stable" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+              echo "refusing release: tag name does not match the allowed version pattern"
+              exit 1
+            fi
+            if [[ "$REF_NAME" != "v$VERSION" ]]; then
+              echo "tag $REF_NAME does not match build version v$VERSION"
+              exit 1
+            fi
+          fi
+          echo "WEIR_MANIFEST_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Weir build version: $VERSION"
+
+      - name: Sign assets (Minisign Ed25519)
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [[ -z "$MINISIGN_SECRET_KEY" ]]; then echo "MINISIGN_SECRET_KEY secret is required"; exit 1; fi
+          trap 'rm -f "$RUNNER_TEMP/minisign.key"' EXIT
+          printf '%s' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          for asset in Weir-zh.exe Weir-en.exe weir-zh.exe weir-en.exe mihomo.exe weir-tun-service.exe weir-tun-service-install.exe weir-tun-service-uninstall.exe; do
+            target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "dist/raw/$asset"
+          done
+
+      - name: Build language-tracked update manifests
+        shell: python
+        env:
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          import datetime, hashlib, json, os, pathlib
+          base = (
+              f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+              f"/releases/download/{os.environ['TAG']}"
+          )
+          def asset(name):
+              p = pathlib.Path("dist/raw") / name
+              data = p.read_bytes()
+              sig = (pathlib.Path("dist/raw") / (name + ".minisig")).read_text(encoding="utf-8")
+              return {"url": f"{base}/{name}", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "signature": sig}
+          channel = os.environ["CHANNEL"]
+          published = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          for lang in ("zh", "en"):
+              notes = f"Weir {os.environ['VERSION']} ({channel}, {lang})"
+              release = {
+                  "version": os.environ["VERSION"],
+                  "published_at": published,
+                  "notes": notes,
+                  "lang": lang,
+                  "ui": asset(f"Weir-{lang}.exe"),
+                  "cli": asset(f"weir-{lang}.exe"),
+                  "core": asset("mihomo.exe"),
+                  "tun_service": asset("weir-tun-service.exe"),
+                  "tun_installer": asset("weir-tun-service-install.exe"),
+                  "tun_uninstaller": asset("weir-tun-service-uninstall.exe"),
+              }
+              manifest = {
+                  "schema": 1,
+                  "min_contract": 1,
+                  "core_recommended": "v1.19.35",
+                  "channels": {channel: release},
+              }
+              pathlib.Path(f"dist/update-manifest-{lang}.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+      - name: Sign update manifests (Minisign Ed25519)
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [[ -z "$MINISIGN_SECRET_KEY" ]]; then echo "MINISIGN_SECRET_KEY secret is required"; exit 1; fi
+          trap 'rm -f "$RUNNER_TEMP/minisign.key"' EXIT
+          printf '%s' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          for manifest in dist/update-manifest-zh.json dist/update-manifest-en.json; do
+            target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "$manifest"
+          done
+
+      - name: Generate SHA256 checksum manifests
+        shell: python
+        run: |
+          import hashlib, pathlib
+          def digest(path):
+              return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+          for lang in ("zh", "en"):
+              base = pathlib.Path(f"dist/Weir-{lang}")
+              names = [
+                  "Weir.exe",
+                  "bin/weir.exe",
+                  "bin/mihomo.exe",
+                  "bin/weir-tun-service.exe",
+                  "bin/weir-tun-service-install.exe",
+                  "bin/weir-tun-service-uninstall.exe",
+              ]
+              lines = [f"{digest(base / name)}  {name}" for name in names]
+              pathlib.Path(f"dist/SHA256SUMS-{lang}.txt").write_text(
+                  "\n".join(lines) + "\n", encoding="utf-8"
+              )
+          raw_names = [
+              "Weir-zh.exe",
+              "Weir-en.exe",
+              "weir-zh.exe",
+              "weir-en.exe",
+              "mihomo.exe",
+              "weir-tun-service.exe",
+              "weir-tun-service-install.exe",
+              "weir-tun-service-uninstall.exe",
+          ]
+          raw_lines = [f"{digest(pathlib.Path('dist/raw') / name)}  {name}" for name in raw_names]
+          pathlib.Path("dist/SHA256SUMS-raw.txt").write_text(
+              "\n".join(raw_lines) + "\n", encoding="utf-8"
+          )
+          portable_lines = [
+              f"{digest(f'dist/Weir-{lang}-portable.zip')}  Weir-{lang}-portable.zip"
+              for lang in ("zh", "en")
+          ]
+          pathlib.Path("dist/SHA256SUMS-portable.txt").write_text(
+              "\n".join(portable_lines) + "\n", encoding="utf-8"
+          )
+
+      - name: Third-party notices (cargo-about, hard gate)
+        shell: bash
+        run: cargo about generate about.hbs -o dist/THIRD-PARTY-NOTICES.html
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Weir ${{ env.WEIR_MANIFEST_VERSION }}
+          prerelease: ${{ steps.meta.outputs.channel == 'nightly' }}
+          generate_release_notes: true
+          files: |
+            dist/Weir-zh-portable.zip
+            dist/Weir-en-portable.zip
+            dist/SHA256SUMS-zh.txt
+            dist/SHA256SUMS-en.txt
+            dist/SHA256SUMS-raw.txt
+            dist/SHA256SUMS-portable.txt
+            dist/update-manifest-zh.json
+            dist/update-manifest-zh.json.minisig
+            dist/update-manifest-en.json
+            dist/update-manifest-en.json.minisig
+            dist/raw/Weir-zh.exe
+            dist/raw/Weir-en.exe
+            dist/raw/Weir-zh.exe.minisig
+            dist/raw/Weir-en.exe.minisig
+            dist/raw/weir-zh.exe
+            dist/raw/weir-en.exe
+            dist/raw/weir-zh.exe.minisig
+            dist/raw/weir-en.exe.minisig
+            dist/raw/mihomo.exe
+            dist/raw/mihomo.exe.minisig
+            dist/raw/weir-tun-service.exe
+            dist/raw/weir-tun-service.exe.minisig
+            dist/raw/weir-tun-service-install.exe
+            dist/raw/weir-tun-service-install.exe.minisig
+            dist/raw/weir-tun-service-uninstall.exe
+            dist/raw/weir-tun-service-uninstall.exe.minisig
+            dist/THIRD-PARTY-NOTICES.html

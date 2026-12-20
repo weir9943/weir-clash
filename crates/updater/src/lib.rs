@@ -1,0 +1,15 @@
+pub mod boot_guard;
+pub mod engine;
+pub mod model;
+pub mod verify;
+
+pub use boot_guard::{
+    BootGuardState, RollbackNotice, StartupOutcome, mark_clean_exit, prev_path_for, startup_check,
+    take_rollback_notice,
+};
+pub use engine::{CheckOutcome, UpdateEngine};
+pub use model::{
+    TrackRelease, UpdateAsset, UpdateChannels, UpdateManifest, UpdateMode, UpdateTrack,
+    version_is_newer,
+};
+pub use verify::{sha256_hex, verify_bytes, verify_manifest_bytes};

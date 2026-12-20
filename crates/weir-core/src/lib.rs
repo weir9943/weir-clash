@@ -1,0 +1,24 @@
+#[cfg(all(feature = "lang-zh", feature = "lang-en"))]
+compile_error!("features `lang-zh` and `lang-en` are mutually exclusive");
+#[cfg(not(any(feature = "lang-zh", feature = "lang-en")))]
+compile_error!("exactly one of `lang-zh` or `lang-en` must be enabled");
+
+pub mod agent;
+pub mod ai;
+mod ai_bind;
+pub mod app_whitelist;
+pub mod audit;
+pub mod cli;
+pub mod config_pipeline;
+pub mod daemon;
+pub mod data_plane;
+mod delay_test;
+pub mod mcp;
+pub mod mihomo_api;
+pub mod probe;
+pub mod subscription;
+pub mod supervisor;
+pub mod sysproxy_guard;
+pub mod takeover;
+pub mod tray;
+pub mod tun;

@@ -1,0 +1,4956 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use weir_contract::{
+    AgentControl, AppWhitelistEntry, CONTRACT_VERSION, ConfigIssueSnapshot, ConfigStatusSnapshot,
+    ControlInfo, FailoverSnapshot, ProxyNodeSnapshot, RpcRequest, RpcResponse, RuntimePaths,
+    SupervisorSnapshot, TunSnapshot, normalize_slot, weir_text, write_control_info,
+};
+
+use crate::agent::{sanitize_external, sanitize_name, sanitize_rule, sanitize_text};
+use crate::app_whitelist::{self, AppWhitelistConfig};
+use crate::config_pipeline::{
+    PipelineConfig, commit_composed_config, ensure_default_override, minimal_base_config,
+    preflight_active, preflight_override_text, prepare_active_text, prepare_profile_text_result,
+    run_pipeline,
+};
+use crate::data_plane::DataPlaneCollector;
+use crate::delay_test::{self, DelayProbe, DelayTestRunner};
+use crate::mihomo_api;
+use crate::subscription::{CleanOutcome, FetchedSubscription, PendingJob, SubscriptionManager};
+use crate::sysproxy_guard;
+use crate::takeover::{PauseTakeoverMemory, TakeoverMode};
+use crate::tun::{self, TunError};
+
+pub const HEALTH_PROBE_LIMIT: Duration = Duration::from_secs(10);
+const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const AUDIT_MAX_BYTES: u64 = 1024 * 1024;
+const AUDIT_KEEP_FILES: usize = 3;
+const NODE_LIST_MAX: u64 = 100;
+const CONNECTIONS_MAX: u64 = 100;
+const MODE_STATE_FILE: &str = "routing-mode";
+
+/// Lean Go runtime defaults for the ordinary (non-TUN) `mihomo.exe` child.
+/// They cut idle heap retention without swapping the core binary. Advanced
+/// users under very high concurrency can override either variable in the
+/// process environment before starting Weir (for example `GOGC=100` or
+/// `GOMEMLIMIT=128MiB`); explicit non-empty values always win.
+pub const CORE_DEFAULT_GOGC: &str = "25";
+pub const CORE_DEFAULT_GOMEMLIMIT: &str = "40MiB";
+
+/// Resolves the Go runtime environment for the normal core. Each variable is
+/// defaulted independently when missing or blank so a user can override just
+/// one of `GOGC` / `GOMEMLIMIT`.
+fn core_go_runtime_env(
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, &'static str)> {
+    let missing =
+        |key: &str| lookup(key).is_none_or(|value| value.to_string_lossy().trim().is_empty());
+    let mut env = Vec::with_capacity(2);
+    if missing("GOGC") {
+        env.push(("GOGC", CORE_DEFAULT_GOGC));
+    }
+    if missing("GOMEMLIMIT") {
+        env.push(("GOMEMLIMIT", CORE_DEFAULT_GOMEMLIMIT));
+    }
+    env
+}
+
+fn apply_core_go_runtime_env(cmd: &mut Command) -> Vec<(&'static str, &'static str)> {
+    let defaults = core_go_runtime_env(|key| std::env::var_os(key));
+    for (key, value) in &defaults {
+        cmd.env(key, value);
+    }
+    defaults
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpAccess {
+    Read,
+    Preflight,
+    Export,
+    Write,
+}
+
+impl OpAccess {
+    fn requires_full(self) -> bool {
+        self == Self::Write
+    }
+
+    fn audits(self) -> bool {
+        matches!(self, Self::Write | Self::Export)
+    }
+}
+
+fn classify_op(op: &str, params: &Value) -> OpAccess {
+    match op {
+        "ping" | "snapshot" | "agent_status" | "tun_status" | "node_list" | "connections_list"
+        | "config_inspect" | "config_validate" | "test_delays_status" => OpAccess::Read,
+        "config_patch" => {
+            if params
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                OpAccess::Preflight
+            } else {
+                OpAccess::Write
+            }
+        }
+        "diagnostics_export" => OpAccess::Export,
+        _ => OpAccess::Write,
+    }
+}
+
+fn maintenance_op(op: &str) -> bool {
+    matches!(op, "ping" | "snapshot" | "shutdown" | "switch_slot")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RuntimeConfig {
+    mixed_port: u16,
+    api_port: u16,
+    secret: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct SlotInfo {
+    version: String,
+    meta: bool,
+    installed_at: String,
+    healthy: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Manifest {
+    contract: u32,
+    active_slot: String,
+    last_known_good: String,
+    slots: BTreeMap<String, SlotInfo>,
+    updated_at: String,
+}
+
+impl Manifest {
+    fn save(&mut self, path: &Path) -> Result<(), String> {
+        self.updated_at = now();
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+}
+
+const CONTROL_MAX_LINE: usize = 64 * 1024;
+const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const CORE_RESTART_MAX_ATTEMPTS: u32 = 3;
+
+#[derive(Clone, Debug)]
+enum ProfileJob {
+    Subscription {
+        job: PendingJob,
+        fetched: FetchedSubscription,
+        affects_active: bool,
+    },
+    LocalImport {
+        name: String,
+        raw_yaml: String,
+        cleaned: CleanOutcome,
+    },
+    Select {
+        id: String,
+        yaml: String,
+    },
+    DeleteFallback {
+        id: String,
+        yaml: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigJobKind {
+    Watch,
+    AfterDelete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TunJobKind {
+    Install,
+    Update,
+    Uninstall,
+}
+
+enum WorkerEvent {
+    ProfilePrepared {
+        job: ProfileJob,
+        result: Result<String, ConfigIssueSnapshot>,
+    },
+    ConfigPrepared {
+        kind: ConfigJobKind,
+        result: Result<String, ConfigIssueSnapshot>,
+    },
+    TunFinished {
+        kind: TunJobKind,
+        result: Result<String, TunError>,
+    },
+}
+
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn persist_private_token(path: &Path, token: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+    }
+    let _ = crate::tun::protect_private_file(&tmp);
+    fs::rename(&tmp, path)?;
+    let _ = crate::tun::protect_private_file(path);
+    Ok(())
+}
+
+struct ProbeInfo {
+    version: String,
+    meta: bool,
+    probe_ms: u64,
+    attempts: u32,
+}
+
+struct ProbeFailure {
+    reason: String,
+    probe_ms: u64,
+    attempts: u32,
+}
+
+pub struct Supervisor {
+    paths: RuntimePaths,
+    runtime: RuntimeConfig,
+    manifest: Manifest,
+    child: Option<Child>,
+    core_running: bool,
+    healthy: bool,
+    meta: bool,
+    version: String,
+    slot: String,
+    last_known_good: String,
+    mode: String,
+    config: ConfigStatusSnapshot,
+    last_failover: Option<FailoverSnapshot>,
+    sysproxy_recovered: bool,
+    last_override_hash: Option<u64>,
+    last_profile_hash: Option<u64>,
+    collector: Option<DataPlaneCollector>,
+    delay_url: String,
+    delay_runner: DelayTestRunner,
+    subscriptions: SubscriptionManager,
+    tun_service_version: String,
+    tun_service_epoch: u16,
+    tun_service_upgrade_required: bool,
+    tun_service_alignment: String,
+    started_at: String,
+    token: String,
+    ui_token: String,
+    control_port: u16,
+    shutdown_requested: bool,
+    last_watch: Instant,
+    revision: u64,
+    worker_tx: Sender<WorkerEvent>,
+    worker_rx: Receiver<WorkerEvent>,
+    profile_apply_inflight: bool,
+    config_apply_inflight: bool,
+    tun_job_inflight: bool,
+    core_restart_attempts: u32,
+    next_core_restart_at: Option<Instant>,
+    core_watchdog_failed: bool,
+    tun_enabled: bool,
+    tun_installed: bool,
+    tun_service_running: bool,
+    tun_core_pid: Option<u32>,
+    tun_active_owner: bool,
+    tun_wintun_ready: bool,
+    tun_wintun_detail: String,
+    tun_last_error: String,
+    paused_takeover: PauseTakeoverMemory,
+    last_tun_state_poll: Instant,
+    #[cfg(target_os = "windows")]
+    child_job: Option<isize>,
+}
+
+#[cfg(target_os = "windows")]
+mod child_job {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    /// Job with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so a forced L1 death
+    /// (Task Manager / Stop-Process -Force) never leaves an orphaned core
+    /// holding the mixed/API ports.
+    pub fn create_kill_on_close() -> Option<isize> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes on x64;
+            // BasicLimitInformation.LimitFlags sits at byte offset 16.
+            let mut info = [0u64; 18];
+            *(info.as_mut_ptr().cast::<u8>().add(16) as *mut u32) = 0x0000_2000;
+            let ok = SetInformationJobObject(job, 9, info.as_mut_ptr().cast(), 144);
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(job as isize)
+        }
+    }
+
+    pub fn assign(job: isize, process: *mut c_void) -> bool {
+        unsafe { AssignProcessToJobObject(job as *mut c_void, process) != 0 }
+    }
+
+    pub fn close(job: isize) {
+        unsafe {
+            CloseHandle(job as *mut c_void);
+        }
+    }
+}
+
+fn now() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn normalize_mode(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "rule" => Some("rule"),
+        "global" => Some("global"),
+        "direct" => Some("direct"),
+        _ => None,
+    }
+}
+
+fn saved_mode_or_rule(value: Option<&str>) -> &'static str {
+    value.and_then(normalize_mode).unwrap_or("rule")
+}
+
+fn hot_reload_allowed(allow_hot_reload: bool, core_running: bool, healthy: bool) -> bool {
+    allow_hot_reload && core_running && healthy
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn random_secret_hex() -> String {
+    let mut buf = [0u8; 32];
+    fill_random(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn fill_random(buf: &mut [u8]) {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            algorithm: *mut core::ffi::c_void,
+            buffer: *mut u8,
+            len: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            0x0000_0002,
+        )
+    };
+    if status != 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (ix, slot) in buf.iter_mut().enumerate() {
+            *slot = ((nanos.wrapping_shr((ix % 16) as u32 * 7)) & 0xff) as u8;
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn fill_random(buf: &mut [u8]) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for (ix, slot) in buf.iter_mut().enumerate() {
+        *slot = ((nanos.wrapping_shr((ix % 16) as u32 * 7)) & 0xff) as u8;
+    }
+}
+
+fn pick_free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    drop(listener);
+    Ok(port)
+}
+
+impl Supervisor {
+    pub fn bootstrap(paths: RuntimePaths) -> Result<(Self, TcpListener), String> {
+        paths.ensure_dirs().map_err(|e| e.to_string())?;
+        ensure_default_override(&paths).map_err(|e| e.to_string())?;
+
+        let runtime = load_or_create_runtime(&paths)?;
+        let manifest = load_or_bootstrap_manifest(&paths)?;
+        let active_slot = manifest.active_slot.clone();
+        let last_known_good = manifest.last_known_good.clone();
+
+        let control_port = std::env::var("WEIR_CONTROL_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(weir_contract::DEFAULT_CONTROL_PORT);
+        let listener = TcpListener::bind(("127.0.0.1", control_port))
+            .map_err(|e| format!("control port {control_port} unavailable: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+        let started_at = now();
+        let token = random_secret_hex();
+        let ui_token = std::env::var("WEIR_UI_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| is_lower_hex_64(value))
+            .unwrap_or_else(random_secret_hex);
+        let (worker_tx, worker_rx) = channel();
+        let profile_path = paths
+            .active_profile()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let collector = Some(DataPlaneCollector::start(
+            runtime.api_port,
+            runtime.secret.clone(),
+            profile_path,
+        ));
+        let delay_url = std::env::var("WEIR_DELAY_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string());
+        let saved_mode_text = fs::read_to_string(paths.run.join(MODE_STATE_FILE)).ok();
+        let initial_mode = saved_mode_or_rule(saved_mode_text.as_deref()).to_string();
+        let scm = tun::scm_state();
+        let tun_alignment = tun::probe_alignment(scm.installed, scm.running);
+        let subscriptions = SubscriptionManager::new(&paths);
+        let mut sup = Self {
+            paths,
+            runtime,
+            manifest,
+            child: None,
+            core_running: false,
+            healthy: false,
+            meta: false,
+            version: String::new(),
+            slot: active_slot.clone(),
+            last_known_good: last_known_good.clone(),
+            mode: initial_mode,
+            config: ConfigStatusSnapshot {
+                verified: true,
+                checked_at: String::new(),
+                duration_ms: 0,
+                error: None,
+                last_good_at: String::new(),
+                seq: 0,
+                reload_count: 0,
+            },
+            last_failover: None,
+            sysproxy_recovered: false,
+            last_override_hash: None,
+            last_profile_hash: None,
+            collector,
+            delay_url,
+            delay_runner: DelayTestRunner::new(),
+            subscriptions,
+            tun_service_version: if scm.installed {
+                if tun_alignment.installed_version.is_empty() {
+                    format!("weir-tun-service-ipc v{}", tun::BUNDLED_TUN_SERVICE_VERSION)
+                } else {
+                    tun_alignment.installed_version.clone()
+                }
+            } else {
+                String::new()
+            },
+            tun_service_epoch: tun_alignment.epoch,
+            tun_service_upgrade_required: tun_alignment.upgrade_required,
+            tun_service_alignment: tun_alignment.detail.clone(),
+            started_at,
+            token,
+            ui_token,
+            control_port,
+            shutdown_requested: false,
+            last_watch: Instant::now(),
+            revision: 0,
+            worker_tx,
+            worker_rx,
+            profile_apply_inflight: false,
+            config_apply_inflight: false,
+            tun_job_inflight: false,
+            core_restart_attempts: 0,
+            next_core_restart_at: None,
+            core_watchdog_failed: false,
+            tun_enabled: false,
+            tun_installed: scm.installed,
+            tun_service_running: scm.running,
+            tun_core_pid: None,
+            tun_active_owner: false,
+            tun_wintun_ready: false,
+            tun_wintun_detail: String::new(),
+            tun_last_error: String::new(),
+            paused_takeover: PauseTakeoverMemory::default(),
+            last_tun_state_poll: Instant::now(),
+            #[cfg(target_os = "windows")]
+            child_job: None,
+        };
+        sup.log("supervisor bootstrap begin");
+        let _ = persist_private_token(&sup.paths.run.join("ui.token"), &sup.ui_token);
+
+        // Dead-man self-heal: a previous abnormal exit may have left the OS
+        // pointing at a dead loopback port. Reconcile before touching anything.
+        match sysproxy_guard::reconcile_startup(&sup.paths.sysproxy_receipt, sup.runtime.mixed_port)
+        {
+            Ok(outcome) if outcome.restored => {
+                sup.sysproxy_recovered = true;
+                sup.log(format!(
+                    "startup sysproxy reconciliation: {}",
+                    outcome.detail
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => sup.log(format!("startup sysproxy reconciliation failed: {err}")),
+        }
+
+        // Wintun capability on the active slot binary (cached for snapshots).
+        let (wintun_ready, wintun_detail) = tun::wintun_self_check(&sup.slot_bin_path());
+        sup.tun_wintun_ready = wintun_ready;
+        sup.tun_wintun_detail = wintun_detail;
+
+        // TUN adoption: a previous L1 may have crashed while weir_tun_service was
+        // hosting the core. Never spawn a second mihomo on the same ports.
+        let mut adopted_tun_core = false;
+        if scm.installed
+            && scm.running
+            && let Ok(status) = tun::query_service_status(&sup.paths)
+            && status.is_active
+            && status.desired_core_should_be_running
+            && status.core_pid.is_some()
+        {
+            match sup.probe_existing_core() {
+                Ok(info) => {
+                    sup.tun_enabled = true;
+                    sup.tun_active_owner = true;
+                    sup.tun_core_pid = status.core_pid;
+                    adopted_tun_core = true;
+                    let slot = sup.slot.clone();
+                    sup.mark_healthy(&slot, &info);
+                    if let Ok(cfg) =
+                        mihomo_api::get_configs(sup.runtime.api_port, &sup.runtime.secret)
+                        && let Some(adopted_mode) = cfg
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .and_then(normalize_mode)
+                    {
+                        sup.mode = adopted_mode.to_string();
+                        sup.persist_mode(adopted_mode);
+                        sup.log(format!("adopted TUN core mode={adopted_mode}"));
+                    }
+                    sup.log(format!(
+                        "adopted TUN core hosted by weir_tun_service pid={:?} version={} probe_ms={}",
+                        status.core_pid, info.version, info.probe_ms
+                    ));
+                }
+                Err(failure) => {
+                    sup.log(format!(
+                        "stale TUN core from weir_tun_service is unhealthy ({}); stopping it",
+                        failure.reason
+                    ));
+                    let _ = tun::stop_clash(&sup.paths);
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+            }
+        }
+
+        // Initial compose + offline preflight. When we just adopted a healthy
+        // service-hosted TUN core, verify/write the effective config locally
+        // without a redundant PUT /configs (the running core already has it).
+        sup.revalidate_config_with_mode(true, !adopted_tun_core);
+        if sup.tun_enabled {
+            sup.sync_tun_runtime_best_effort();
+        }
+        if !sup.paths.effective_config.exists() {
+            let cfg = sup.pipeline_config(false);
+            let base = minimal_base_config(&cfg);
+            let _ = fs::write(&sup.paths.effective_config, &base);
+            let _ = fs::write(&sup.paths.last_good_config, &base);
+            sup.log("effective config was absent; wrote locked minimal base config");
+        }
+
+        let initial_slot = sup.manifest.active_slot.clone();
+        if sup.tun_enabled {
+            // Core is already healthy under weir_tun_service; skip local spawn.
+            let _ = &initial_slot;
+        } else {
+            match sup.spawn_and_probe(&initial_slot) {
+                Ok(info) => {
+                    sup.mark_healthy(&initial_slot, &info);
+                    sup.slot = initial_slot.clone();
+                    sup.last_known_good = initial_slot.clone();
+                    sup.update_manifest_slot(&initial_slot, true, &info);
+                    sup.manifest.active_slot = initial_slot.clone();
+                    sup.manifest.last_known_good = initial_slot;
+                    let _ = sup.manifest.save(&sup.paths.manifest);
+                    sup.log(format!(
+                        "core healthy slot={} version={} meta={} probe_ms={} attempts={}",
+                        sup.slot, info.version, info.meta, info.probe_ms, info.attempts
+                    ));
+                }
+                Err(failure) => {
+                    sup.log(format!(
+                        "initial slot {} failed health probe after {} ms ({} attempts): {}",
+                        initial_slot, failure.probe_ms, failure.attempts, failure.reason
+                    ));
+                    sup.manifest
+                        .slots
+                        .entry(initial_slot.clone())
+                        .or_insert_with(|| SlotInfo {
+                            installed_at: now(),
+                            ..Default::default()
+                        })
+                        .healthy = false;
+                    let candidate_failover = if last_known_good != initial_slot {
+                        Some((last_known_good.clone(), failure))
+                    } else {
+                        None
+                    };
+                    if let Some((lkg, first_failure)) = candidate_failover {
+                        match sup.spawn_and_probe(&lkg) {
+                            Ok(info) => {
+                                sup.mark_healthy(&lkg, &info);
+                                sup.slot = lkg.clone();
+                                sup.last_known_good = lkg.clone();
+                                sup.update_manifest_slot(&lkg, true, &info);
+                                sup.manifest.active_slot = lkg.clone();
+                                sup.manifest.last_known_good = lkg.clone();
+                                let _ = sup.manifest.save(&sup.paths.manifest);
+                                sup.last_failover = Some(FailoverSnapshot {
+                                    at: now(),
+                                    from_slot: initial_slot,
+                                    to_slot: lkg.clone(),
+                                    reason: first_failure.reason,
+                                    probe_ms: first_failure.probe_ms,
+                                    attempts: first_failure.attempts,
+                                });
+                                sup.log(format!("rolled back to last-known-good slot {lkg}"));
+                            }
+                            Err(second) => {
+                                sup.log(format!(
+                                    "last-known-good slot {lkg} also failed: {} ({} ms)",
+                                    second.reason, second.probe_ms
+                                ));
+                            }
+                        }
+                    }
+                    let _ = sup.manifest.save(&sup.paths.manifest);
+                }
+            }
+        }
+
+        if sup.mode == "global" {
+            sup.sync_global_selector_for_stage("bootstrap");
+            sup.persist_mode("global");
+        }
+
+        let control = ControlInfo {
+            contract: CONTRACT_VERSION,
+            port: control_port,
+            token: sup.token.clone(),
+        };
+        write_control_info(&sup.paths.control_file, &control).map_err(|e| e.to_string())?;
+        let _ = crate::tun::protect_private_file(&sup.paths.control_file);
+        sup.log(format!(
+            "control endpoint ready on 127.0.0.1:{} (contract v{})",
+            control_port, CONTRACT_VERSION
+        ));
+        Ok((sup, listener))
+    }
+
+    pub fn run(mut self, listener: TcpListener) {
+        loop {
+            self.harvest_worker_events();
+            self.harvest_delay_completions();
+            self.harvest_subscription();
+            self.maybe_auto_refresh_subscription();
+            self.check_core_watchdog();
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    self.handle_connection(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => {
+                    self.log(format!("accept error: {err}"));
+                }
+            }
+            if self.shutdown_requested {
+                break;
+            }
+            if self.last_watch.elapsed() >= Duration::from_millis(300) {
+                self.last_watch = Instant::now();
+                let active = self.paths.active_override();
+                let mut changed = false;
+                let override_hash = fs::read(&active).ok().map(|bytes| hash_bytes(&bytes));
+                if let Some(hash) = override_hash
+                    && self.last_override_hash != Some(hash)
+                {
+                    changed = true;
+                }
+                let profile_hash = self
+                    .paths
+                    .active_profile()
+                    .and_then(|profile| fs::read(profile).ok().map(|bytes| hash_bytes(&bytes)));
+                if self.last_profile_hash != profile_hash {
+                    changed = true;
+                }
+                if self.last_tun_state_poll.elapsed() >= Duration::from_secs(1) {
+                    self.last_tun_state_poll = Instant::now();
+                    let scm = tun::scm_state();
+                    let service_changed = scm.installed != self.tun_installed
+                        || scm.running != self.tun_service_running;
+                    self.tun_installed = scm.installed;
+                    self.tun_service_running = scm.running;
+                    if service_changed {
+                        self.refresh_tun_alignment();
+                    }
+                }
+                if changed && !self.config_apply_inflight && !self.profile_apply_inflight {
+                    if override_hash.is_some() {
+                        self.last_override_hash = override_hash;
+                    }
+                    self.last_profile_hash = profile_hash;
+                    self.spawn_active_config_worker(ConfigJobKind::Watch);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if self.tun_enabled {
+            let _ = tun::stop_clash(&self.paths);
+            self.tun_enabled = false;
+            self.tun_active_owner = false;
+            self.tun_core_pid = None;
+        }
+        self.stop_core();
+        let _ = fs::remove_file(&self.paths.control_file);
+        self.log("supervisor stopped");
+    }
+
+    fn handle_connection(&mut self, mut stream: TcpStream) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let line = match read_control_line(&mut stream) {
+            Ok(line) => line,
+            Err(err) => {
+                let response = RpcResponse::err(0, "BAD_REQUEST", err);
+                let _ = write_line(stream, &response);
+                return;
+            }
+        };
+        if line.trim().is_empty() {
+            return;
+        }
+        let request: RpcRequest = match serde_json::from_str(&line) {
+            Ok(req) => req,
+            Err(err) => {
+                let response = RpcResponse::err(0, "BAD_REQUEST", err.to_string());
+                let _ = write_line(stream, &response);
+                return;
+            }
+        };
+        let response = self.dispatch(request);
+        let _ = write_line(stream, &response);
+    }
+
+    fn dispatch(&mut self, req: RpcRequest) -> RpcResponse {
+        let id = req.id;
+        if req.v != CONTRACT_VERSION {
+            return RpcResponse::err(id, "CONTRACT_VERSION", "unsupported contract version");
+        }
+        let ui_credential = req.auth == self.ui_token;
+        let cli_credential = req.auth == self.token;
+        if !ui_credential && !cli_credential {
+            return RpcResponse::err(id, "UNAUTHORIZED", "invalid control token");
+        }
+        if ui_credential && req.source != "ui" {
+            return RpcResponse::err(id, "UNAUTHORIZED", "ui credential only allows ui source");
+        }
+        if cli_credential && req.source == "ui" {
+            return RpcResponse::err(id, "UNAUTHORIZED", "ui credential required for ui source");
+        }
+        let source = req.source.clone();
+        let is_agent = matches!(source.as_str(), "cli" | "mcp");
+        let access = classify_op(&req.op, &req.params);
+        let subject = audit_subject(&req.op, &req.params);
+        let if_revision = req.params.get("if_revision").and_then(Value::as_u64);
+        let op_name = req.op.clone();
+        if let Some(denied) = self.authorize(&req, access) {
+            if is_agent {
+                let code = denied
+                    .error
+                    .as_ref()
+                    .map(|e| e.code.clone())
+                    .unwrap_or_default();
+                let result = if matches!(code.as_str(), "AGENT_CONTROL_OFF" | "AGENT_READ_ONLY") {
+                    "denied"
+                } else if code == "REVISION_CONFLICT" {
+                    "conflict"
+                } else {
+                    "error"
+                };
+                self.audit_agent(
+                    &source,
+                    &op_name,
+                    &subject,
+                    result,
+                    Some(&code),
+                    if_revision,
+                );
+            }
+            return denied;
+        }
+        let response = self.execute_request(req);
+        if is_agent && access.audits() {
+            let (result, error_code) = if response.ok {
+                let rejected = op_name == "revalidate_config"
+                    && response
+                        .data
+                        .pointer("/config/verified")
+                        .and_then(Value::as_bool)
+                        == Some(false);
+                if rejected {
+                    ("rejected".to_string(), Some("CONFIG_REJECTED".to_string()))
+                } else {
+                    ("ok".to_string(), None)
+                }
+            } else {
+                let code = response
+                    .error
+                    .as_ref()
+                    .map(|e| e.code.clone())
+                    .unwrap_or_else(|| "ERROR".to_string());
+                let label = match code.as_str() {
+                    "CONFIG_REJECTED" | "CONFIG_FORMAT" => "rejected",
+                    _ => "error",
+                };
+                (label.to_string(), Some(code))
+            };
+            self.audit_agent(
+                &source,
+                &op_name,
+                &subject,
+                &result,
+                error_code.as_deref(),
+                if_revision,
+            );
+        }
+        response
+    }
+
+    fn authorize(&self, req: &RpcRequest, access: OpAccess) -> Option<RpcResponse> {
+        let id = req.id;
+        match req.source.as_str() {
+            "ui" => None,
+            "internal" => {
+                if maintenance_op(&req.op) {
+                    None
+                } else {
+                    Some(RpcResponse::err(
+                        id,
+                        "UNAUTHORIZED",
+                        "internal source only allows maintenance ops",
+                    ))
+                }
+            }
+            "cli" | "mcp" => {
+                if matches!(
+                    req.op.as_str(),
+                    "install_tun_service" | "uninstall_tun_service"
+                ) {
+                    return Some(RpcResponse::err(
+                        id,
+                        "UNAUTHORIZED",
+                        "TUN service installation is UI-only and never triggers UAC from CLI/MCP",
+                    ));
+                }
+                let mode = self.agent_control();
+                if !mode.allows_reads() {
+                    return Some(RpcResponse::err(
+                        id,
+                        "AGENT_CONTROL_OFF",
+                        "Agent control is Off; enable Read-only or Full in Weir Settings -> SYSTEM.",
+                    ));
+                }
+                if access.requires_full() && !mode.allows_writes() {
+                    return Some(RpcResponse::err(
+                        id,
+                        "AGENT_READ_ONLY",
+                        "Agent control is Read-only; this operation requires Full.",
+                    ));
+                }
+                if access.requires_full()
+                    && let Some(value) = req.params.get("if_revision")
+                {
+                    match value.as_u64() {
+                        Some(rev) if rev == self.revision => {}
+                        Some(rev) => {
+                            return Some(RpcResponse::err_data(
+                                id,
+                                "REVISION_CONFLICT",
+                                format!(
+                                    "revision conflict: expected {rev}, current {}",
+                                    self.revision
+                                ),
+                                json!({ "revision": self.revision }),
+                            ));
+                        }
+                        None => {
+                            return Some(RpcResponse::err(
+                                id,
+                                "BAD_PARAM",
+                                "if_revision must be a non-negative integer",
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+            _ => Some(RpcResponse::err(
+                id,
+                "UNAUTHORIZED",
+                "unknown request source",
+            )),
+        }
+    }
+
+    fn audit_agent(
+        &self,
+        source: &str,
+        op: &str,
+        subject: &str,
+        result: &str,
+        error_code: Option<&str>,
+        if_revision: Option<u64>,
+    ) {
+        let entry = json!({
+            "time": now(),
+            "source": source,
+            "op": sanitize_external(op, 48),
+            "subject": sanitize_external(subject, 120),
+            "result": result,
+            "error_code": error_code,
+            "revision": self.revision,
+            "if_revision": if_revision,
+        });
+        let line = format!("{}\n", serde_json::to_string(&entry).unwrap_or_default());
+        let clean = weir_diagnostics::redact_text(&line);
+        let _ = weir_diagnostics::append_rotating(
+            &self.paths.logs.join("agent-audit.log"),
+            clean.as_bytes(),
+            AUDIT_MAX_BYTES,
+            AUDIT_KEEP_FILES,
+        );
+    }
+
+    fn execute_request(&mut self, req: RpcRequest) -> RpcResponse {
+        self.harvest_delay_completions();
+        let id = req.id;
+        match req.op.as_str() {
+            "ping" => RpcResponse::ok(
+                id,
+                json!({ "pong": true, "pid": std::process::id(), "revision": self.revision }),
+            ),
+            "snapshot" => RpcResponse::ok(id, self.snapshot_value()),
+            "agent_status" => RpcResponse::ok(id, self.agent_status_value()),
+            "node_list" => self.handle_node_list(id, &req.params),
+            "connections_list" => self.handle_connections_list(id, &req.params),
+            "config_inspect" => self.handle_config_inspect(id),
+            "config_validate" => self.handle_config_validate(id),
+            "config_patch" => self.handle_config_patch(id, &req.params),
+            "diagnostics_export" => self.handle_diagnostics_export(id, &req.source),
+            "revalidate_config" => {
+                self.revalidate_config(true, true);
+                RpcResponse::ok(id, self.snapshot_value())
+            }
+            "set_mode" => {
+                let Some(mode) = req
+                    .params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_mode)
+                else {
+                    return RpcResponse::err(
+                        id,
+                        "BAD_PARAM",
+                        "mode must be rule, global, or direct",
+                    );
+                };
+                if !(self.core_running && self.healthy) {
+                    return RpcResponse::err(id, "CORE_OFFLINE", "core is not healthy");
+                }
+                let mut global_target = None;
+                if mode == "global" {
+                    match self.bind_global_selector() {
+                        Ok(target) => global_target = target,
+                        Err(err) => return RpcResponse::err(id, "CORE_API", err),
+                    }
+                }
+                match mihomo_api::patch_configs(
+                    self.runtime.api_port,
+                    &self.runtime.secret,
+                    &json!({ "mode": mode }),
+                ) {
+                    Ok(()) => {
+                        self.mode = mode.to_string();
+                        self.persist_mode(mode);
+                        self.bump_revision();
+                        self.log(format!("mode changed to {mode}"));
+                        if let Some(target) = global_target {
+                            self.log(format!(
+                                "GLOBAL selector bound to {}",
+                                sanitize_name(&target)
+                            ));
+                        }
+                        RpcResponse::ok(id, self.snapshot_value())
+                    }
+                    Err(err) => RpcResponse::err(id, "CORE_API", err),
+                }
+            }
+            "set_system_proxy" => {
+                let enabled = req
+                    .params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self.set_system_proxy_request(enabled) {
+                    Ok(()) => RpcResponse::ok(id, self.snapshot_value()),
+                    Err((code, message)) => RpcResponse::err(id, code, sanitize_text(&message)),
+                }
+            }
+            "set_core_enabled" => {
+                let enabled = req
+                    .params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if enabled {
+                    match self.resume_core_with_memory() {
+                        Ok(warning) => {
+                            let mut data = self.snapshot_value();
+                            if let Some(warning) = warning
+                                && let Some(map) = data.as_object_mut()
+                            {
+                                map.insert("resume_warning".into(), Value::String(warning));
+                            }
+                            RpcResponse::ok(id, data)
+                        }
+                        Err((code, message)) => RpcResponse::err(id, code, sanitize_text(&message)),
+                    }
+                } else {
+                    match self.pause_core_with_memory() {
+                        Ok(()) => RpcResponse::ok(id, self.snapshot_value()),
+                        Err((code, message)) => RpcResponse::err(id, code, sanitize_text(&message)),
+                    }
+                }
+            }
+            "clear_paused_takeover" => {
+                if let Some(cleared) = self.paused_takeover.clear() {
+                    self.bump_revision();
+                    self.log(format!(
+                        "paused takeover memory cleared ({}); dual selection restored",
+                        cleared.as_str()
+                    ));
+                }
+                RpcResponse::ok(id, self.snapshot_value())
+            }
+            "switch_slot" => {
+                let Some(slot) = req
+                    .params
+                    .get("slot")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_slot)
+                else {
+                    return RpcResponse::err(id, "BAD_PARAM", "slot must be slot-a or slot-b");
+                };
+                if self.tun_enabled {
+                    match self.set_tun_enabled(false) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            return RpcResponse::err(id, err.code, sanitize_text(&err.message));
+                        }
+                    }
+                }
+                match self.switch_slot(&slot) {
+                    Ok(()) => {
+                        self.bump_revision();
+                        RpcResponse::ok(id, self.snapshot_value())
+                    }
+                    Err(err) => RpcResponse::err(id, "SWITCH_SLOT", err),
+                }
+            }
+            "select_proxy" => {
+                let mut group = req
+                    .params
+                    .get("group")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = req
+                    .params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    return RpcResponse::err(id, "BAD_PARAM", "name is required");
+                }
+                if group.is_empty() {
+                    let proxies = self
+                        .collector
+                        .as_ref()
+                        .map(|c| c.snapshot().proxies)
+                        .unwrap_or_default();
+                    match proxies.into_iter().find(|p| p.name == name) {
+                        Some(found) => group = found.group,
+                        None => {
+                            return RpcResponse::err(id, "NODE_NOT_FOUND", "no such node");
+                        }
+                    }
+                }
+                if group.is_empty() {
+                    return RpcResponse::err(id, "BAD_PARAM", "group is required");
+                }
+                if !(self.core_running && self.healthy) {
+                    return RpcResponse::err(id, "CORE_OFFLINE", "core is not healthy");
+                }
+                match mihomo_api::put_proxy(
+                    self.runtime.api_port,
+                    &self.runtime.secret,
+                    &group,
+                    &name,
+                ) {
+                    Ok(()) => {
+                        self.bump_revision();
+                        self.log(format!(
+                            "proxy selected group={} name={}",
+                            sanitize_name(&group),
+                            sanitize_name(&name)
+                        ));
+                        RpcResponse::ok(id, self.snapshot_value())
+                    }
+                    Err(err) => RpcResponse::err(id, "CORE_API", err),
+                }
+            }
+            "test_delays" => {
+                if !(self.core_running && self.healthy) {
+                    return RpcResponse::err(id, "CORE_OFFLINE", "core is not healthy");
+                }
+                let mut names: Vec<String> = req
+                    .params
+                    .get("names")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let proxies = self
+                    .collector
+                    .as_ref()
+                    .map(|c| c.snapshot().proxies)
+                    .unwrap_or_default();
+                if names.is_empty() {
+                    if req.params.get("active").and_then(Value::as_bool) == Some(true) {
+                        match proxies.iter().find(|p| p.active) {
+                            Some(active) => names.push(active.name.clone()),
+                            None => {
+                                return RpcResponse::err(
+                                    id,
+                                    "NO_PROXIES",
+                                    "no active node is available",
+                                );
+                            }
+                        }
+                    } else {
+                        names = proxies.into_iter().map(|p| p.name).collect();
+                    }
+                }
+                if names.is_empty() {
+                    return RpcResponse::err(id, "NO_PROXIES", "no proxy nodes are available");
+                }
+                let test_url = req
+                    .params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.delay_url.clone());
+                let api_port = self.runtime.api_port;
+                let secret = self.runtime.secret.clone();
+                let timeout_ms = delay_test::DELAY_TEST_NODE_TIMEOUT_MS;
+                let probe: DelayProbe = std::sync::Arc::new(move |name: &str| {
+                    mihomo_api::get_delay(api_port, &secret, name, &test_url, timeout_ms).ok()
+                });
+                let total = names.len();
+                let generation = self.delay_runner.submit(names, probe);
+                self.log(format!(
+                    "delay test accepted generation={generation} total={total} concurrency={}",
+                    delay_test::DELAY_TEST_CONCURRENCY
+                ));
+                RpcResponse::ok(
+                    id,
+                    json!({
+                        "accepted": true,
+                        "running": true,
+                        "generation": generation,
+                        "total": total,
+                        "done": 0,
+                        "results": {},
+                        "revision": self.revision,
+                    }),
+                )
+            }
+            "test_delays_status" => {
+                let status = self.delay_runner.status();
+                RpcResponse::ok(
+                    id,
+                    json!({
+                        "running": status.running,
+                        "cancelled": status.cancelled,
+                        "generation": status.generation,
+                        "total": status.total,
+                        "done": status.done,
+                        "batch_seq": status.batch_seq,
+                        "results": status.results,
+                        "revision": self.revision,
+                    }),
+                )
+            }
+            "subscription_add" => {
+                let Some(url) = req.params.get("url").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "BAD_PARAM", "url is required");
+                };
+                let name = req
+                    .params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                match self.subscriptions.start_add(url, name, None) {
+                    Ok(()) => {
+                        self.bump_revision();
+                        self.log("subscription download started");
+                        RpcResponse::ok(id, json!({ "accepted": true, "busy": true }))
+                    }
+                    Err(err) => RpcResponse::err(id, "BAD_PARAM", err),
+                }
+            }
+            "subscription_refresh" => {
+                let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "BAD_PARAM", "id is required");
+                };
+                match self.subscriptions.start_refresh(entry_id, None) {
+                    Ok(()) => {
+                        self.bump_revision();
+                        self.log(format!("subscription refresh started id={entry_id}"));
+                        RpcResponse::ok(id, json!({ "accepted": true, "busy": true }))
+                    }
+                    Err(err) => RpcResponse::err(id, "BAD_PARAM", err),
+                }
+            }
+            "subscription_import_yaml" => {
+                let Some(yaml) = req.params.get("yaml").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "BAD_PARAM", "yaml is required");
+                };
+                if yaml.len() > 8 * 1024 * 1024 {
+                    return RpcResponse::err(id, "BAD_PARAM", "profile file is too large");
+                }
+                if self.profile_apply_inflight {
+                    return RpcResponse::err(
+                        id,
+                        "SUBSCRIPTION_BUSY",
+                        "another profile apply is running",
+                    );
+                }
+                let raw_yaml = yaml.to_string();
+                let name = req
+                    .params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let cleaned = match self.subscriptions.prepare_local(&name, yaml) {
+                    Ok(cleaned) => cleaned,
+                    Err(err) => {
+                        self.subscriptions.note_error(err.clone());
+                        return RpcResponse::err(id, "CONFIG_REJECTED", sanitize_text(&err));
+                    }
+                };
+                let worker_yaml = cleaned.yaml.clone();
+                self.spawn_profile_worker(
+                    ProfileJob::LocalImport {
+                        name,
+                        raw_yaml,
+                        cleaned,
+                    },
+                    worker_yaml,
+                );
+                self.log("local subscription preflight started in background");
+                RpcResponse::ok(
+                    id,
+                    json!({ "accepted": true, "pending": true, "revision": self.revision }),
+                )
+            }
+            "subscription_select" => {
+                let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "BAD_PARAM", "id is required");
+                };
+                if self.profile_apply_inflight {
+                    return RpcResponse::err(
+                        id,
+                        "SUBSCRIPTION_BUSY",
+                        "another profile apply is running",
+                    );
+                }
+                let yaml = match self.subscriptions.prepare_select(entry_id) {
+                    Ok(yaml) => yaml,
+                    Err(err) => return RpcResponse::err(id, "NOT_FOUND", sanitize_text(&err)),
+                };
+                self.spawn_profile_worker(
+                    ProfileJob::Select {
+                        id: entry_id.to_string(),
+                        yaml: yaml.clone(),
+                    },
+                    yaml,
+                );
+                self.log(format!(
+                    "subscription switch preflight started id={entry_id}"
+                ));
+                RpcResponse::ok(
+                    id,
+                    json!({ "accepted": true, "pending": true, "revision": self.revision }),
+                )
+            }
+            "subscription_delete" => {
+                let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "BAD_PARAM", "id is required");
+                };
+                if self.profile_apply_inflight || self.config_apply_inflight {
+                    return RpcResponse::err(
+                        id,
+                        "SUBSCRIPTION_BUSY",
+                        "another profile apply is running",
+                    );
+                }
+                match self.subscriptions.delete(entry_id) {
+                    Ok(Some(yaml)) if !yaml.trim().is_empty() => {
+                        self.spawn_profile_worker(
+                            ProfileJob::DeleteFallback {
+                                id: entry_id.to_string(),
+                                yaml: yaml.clone(),
+                            },
+                            yaml,
+                        );
+                        self.log(format!(
+                            "subscription deleted id={entry_id}; fallback preflight started"
+                        ));
+                        RpcResponse::ok(
+                            id,
+                            json!({ "accepted": true, "pending": true, "revision": self.revision }),
+                        )
+                    }
+                    Ok(Some(_)) => {
+                        self.bump_revision();
+                        self.log(format!(
+                            "subscription deleted id={entry_id}; reconciling config in background"
+                        ));
+                        self.spawn_active_config_worker(ConfigJobKind::AfterDelete);
+                        RpcResponse::ok(
+                            id,
+                            json!({ "accepted": true, "pending": true, "revision": self.revision }),
+                        )
+                    }
+                    Ok(None) => {
+                        self.bump_revision();
+                        self.log(format!("subscription deleted id={entry_id}"));
+                        RpcResponse::ok(id, self.snapshot_value())
+                    }
+                    Err(err) => RpcResponse::err(id, "NOT_FOUND", sanitize_text(&err)),
+                }
+            }
+            "subscription_set_auto" => {
+                let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "BAD_PARAM", "id is required");
+                };
+                let auto = req
+                    .params
+                    .get("auto_update")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                match self.subscriptions.set_auto(entry_id, auto) {
+                    Ok(()) => {
+                        self.bump_revision();
+                        RpcResponse::ok(id, self.snapshot_value())
+                    }
+                    Err(err) => RpcResponse::err(id, "NOT_FOUND", sanitize_text(&err)),
+                }
+            }
+            "subscription_clear_notice" => {
+                self.subscriptions.clear_notice();
+                self.bump_revision();
+                RpcResponse::ok(id, self.snapshot_value())
+            }
+            "app_whitelist_set" => {
+                let enabled = req
+                    .params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let target_group = req
+                    .params
+                    .get("target_group")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut apps: Vec<AppWhitelistEntry> = Vec::new();
+                if let Some(items) = req.params.get("apps").and_then(Value::as_array) {
+                    for item in items.iter().take(256) {
+                        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("name");
+                        let value = item.get("value").and_then(Value::as_str).unwrap_or("");
+                        match app_whitelist::normalize_entry(kind, value) {
+                            Ok(entry) => {
+                                if !apps.iter().any(|existing| existing == &entry) {
+                                    apps.push(entry);
+                                }
+                            }
+                            Err(err) => {
+                                return RpcResponse::err(id, "BAD_PARAM", err);
+                            }
+                        }
+                    }
+                }
+                let new_cfg = AppWhitelistConfig {
+                    enabled,
+                    target_group,
+                    apps,
+                };
+                let previous = app_whitelist::load_for(&self.paths);
+                if let Err(err) = app_whitelist::save(&self.paths.home, &new_cfg) {
+                    return RpcResponse::err(id, "INTERNAL", sanitize_text(&err));
+                }
+                self.revalidate_config_with_mode(true, true);
+                if let Some(issue) = self.config.error.clone() {
+                    let _ = app_whitelist::save(&self.paths.home, &previous);
+                    self.revalidate_config_with_mode(true, true);
+                    return RpcResponse::err(id, "CONFIG_REJECTED", sanitize_text(&issue.summary));
+                }
+                self.bump_revision();
+                self.log(format!(
+                    "app whitelist updated enabled={} apps={}",
+                    new_cfg.enabled,
+                    new_cfg.apps.len()
+                ));
+                RpcResponse::ok(id, self.snapshot_value())
+            }
+            "connection_close" => {
+                let handle = req
+                    .params
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let target = if let Some(handle) = handle.clone() {
+                    let connections = self
+                        .collector
+                        .as_ref()
+                        .map(|c| c.snapshot().connections)
+                        .unwrap_or_default();
+                    connections
+                        .into_iter()
+                        .find(|conn| connection_handle(&conn.id) == handle)
+                        .map(|conn| conn.id)
+                } else {
+                    req.params
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                };
+                let Some(close_id) = target else {
+                    let code = if handle.is_some() {
+                        "CONNECTION_NOT_FOUND"
+                    } else {
+                        "BAD_PARAM"
+                    };
+                    let message = if handle.is_some() {
+                        "no active connection matches that handle"
+                    } else {
+                        "id or handle is required"
+                    };
+                    return RpcResponse::err(id, code, message);
+                };
+                if !(self.core_running && self.healthy) {
+                    return RpcResponse::err(id, "CORE_OFFLINE", "core is not healthy");
+                }
+                match mihomo_api::delete_connection(
+                    self.runtime.api_port,
+                    &self.runtime.secret,
+                    &close_id,
+                ) {
+                    Ok(()) => {
+                        self.bump_revision();
+                        let returned = handle.unwrap_or_else(|| connection_handle(&close_id));
+                        RpcResponse::ok(
+                            id,
+                            json!({ "closed": returned, "revision": self.revision }),
+                        )
+                    }
+                    Err(err) => RpcResponse::err(id, "CORE_API", err),
+                }
+            }
+            "tun_status" => RpcResponse::ok(
+                id,
+                json!({ "tun": self.tun_snapshot(), "revision": self.revision }),
+            ),
+            "set_tun_enabled" => {
+                let enabled = match param_bool(&req.params, "enabled") {
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        return RpcResponse::err(id, "BAD_PARAM", "enabled must be a boolean");
+                    }
+                    Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+                };
+                match self.set_tun_enabled(enabled) {
+                    Ok(()) => {
+                        self.bump_revision();
+                        RpcResponse::ok(id, self.snapshot_value())
+                    }
+                    Err(err) => RpcResponse::err(id, err.code, sanitize_text(&err.message)),
+                }
+            }
+            "install_tun_service" | "update_tun_service" => {
+                if self.tun_job_inflight {
+                    return RpcResponse::err(
+                        id,
+                        "TUN_SERVICE_BUSY",
+                        "another TUN service operation is running",
+                    );
+                }
+                let kind = if req.op == "update_tun_service" {
+                    TunJobKind::Update
+                } else {
+                    TunJobKind::Install
+                };
+                let paths = self.paths.clone();
+                let slot_bin = self.slot_bin_path();
+                let tx = self.worker_tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("weir-tun-install".into())
+                    .spawn(move || {
+                        let result = match kind {
+                            TunJobKind::Install => tun::install_service(&paths, &slot_bin),
+                            TunJobKind::Update => tun::update_service(&paths, &slot_bin),
+                            TunJobKind::Uninstall => tun::uninstall_service(&paths),
+                        };
+                        let _ = tx.send(WorkerEvent::TunFinished { kind, result });
+                    });
+                if let Err(err) = spawned {
+                    return RpcResponse::err(
+                        id,
+                        "INTERNAL",
+                        format!("cannot start TUN worker: {err}"),
+                    );
+                }
+                self.tun_job_inflight = true;
+                self.tun_last_error.clear();
+                self.log(format!(
+                    "tun service {} started in background",
+                    if kind == TunJobKind::Update {
+                        "update"
+                    } else {
+                        "install"
+                    }
+                ));
+                RpcResponse::ok(
+                    id,
+                    json!({ "accepted": true, "pending": true, "revision": self.revision }),
+                )
+            }
+            "uninstall_tun_service" => {
+                if self.tun_job_inflight {
+                    return RpcResponse::err(
+                        id,
+                        "TUN_SERVICE_BUSY",
+                        "another TUN service operation is running",
+                    );
+                }
+                if self.tun_enabled {
+                    match self.set_tun_enabled(false) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            return RpcResponse::err(id, err.code, sanitize_text(&err.message));
+                        }
+                    }
+                }
+                let paths = self.paths.clone();
+                let tx = self.worker_tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("weir-tun-uninstall".into())
+                    .spawn(move || {
+                        let result = tun::uninstall_service(&paths);
+                        let _ = tx.send(WorkerEvent::TunFinished {
+                            kind: TunJobKind::Uninstall,
+                            result,
+                        });
+                    });
+                if let Err(err) = spawned {
+                    return RpcResponse::err(
+                        id,
+                        "INTERNAL",
+                        format!("cannot start TUN worker: {err}"),
+                    );
+                }
+                self.tun_job_inflight = true;
+                self.tun_last_error.clear();
+                self.log("tun service uninstall started in background");
+                RpcResponse::ok(
+                    id,
+                    json!({ "accepted": true, "pending": true, "revision": self.revision }),
+                )
+            }
+            "shutdown" => {
+                self.delay_runner.cancel_active();
+                if self.tun_enabled {
+                    match tun::stop_clash(&self.paths) {
+                        Ok(()) => {
+                            self.tun_enabled = false;
+                            self.tun_active_owner = false;
+                            self.tun_core_pid = None;
+                            self.log("TUN stopped for shutdown");
+                        }
+                        Err(err) => {
+                            self.log(format!("TUN stop during shutdown failed: {}", err.message))
+                        }
+                    }
+                }
+                let _ = sysproxy_guard::restore_from_receipt_for_port(
+                    &self.paths.sysproxy_receipt,
+                    Some(self.runtime.mixed_port),
+                );
+                self.shutdown_requested = true;
+                self.log("shutdown requested over control contract");
+                RpcResponse::ok(id, self.snapshot_value())
+            }
+            other => RpcResponse::err(id, "UNKNOWN_OP", format!("unknown op {other}")),
+        }
+    }
+
+    fn agent_status_value(&self) -> Value {
+        let data = self
+            .collector
+            .as_ref()
+            .map(|c| c.snapshot())
+            .unwrap_or_default();
+        let active = data.proxies.iter().find(|p| p.active);
+        let sys = sysproxy_guard::snapshot(&self.paths.sysproxy_receipt, self.sysproxy_recovered);
+        let config_error = self.config.error.as_ref().map(issue_json);
+        json!({
+            "version": weir_contract::build_info::DISPLAY_VERSION,
+            "build": weir_contract::build_info::build_json(),
+            "contract": CONTRACT_VERSION,
+            "slot": sanitize_text(&self.slot),
+            "last_known_good": sanitize_text(&self.last_known_good),
+            "core": {
+                "running": self.core_running,
+                "healthy": self.healthy,
+                "version": sanitize_text(&self.version),
+                "meta": self.meta,
+            },
+            "mode": sanitize_text(&self.mode),
+            "system_proxy": {
+                "enabled": sys.enabled,
+                "endpoint": sanitize_text(&sys.endpoint),
+                "receipt_present": sys.receipt_present,
+                "recovered_on_startup": sys.recovered_on_startup,
+            },
+            "active_node": active.map(|p| sanitize_name(&p.name)),
+            "active_group": if data.group.is_empty() {
+                Value::Null
+            } else {
+                Value::String(sanitize_name(&data.group))
+            },
+            "revision": self.revision,
+            "agent_control": self.agent_control().as_str(),
+            "config": {
+                "verified": self.config.verified,
+                "checked_at": sanitize_text(&self.config.checked_at),
+                "duration_ms": self.config.duration_ms,
+                "reload_count": self.config.reload_count,
+                "last_good_at": sanitize_text(&self.config.last_good_at),
+                "error": config_error,
+            },
+            "traffic": {
+                "down_bps": (data.traffic_down.max(0.0) * 10.0).round() / 10.0,
+                "up_bps": (data.traffic_up.max(0.0) * 10.0).round() / 10.0,
+                "connections": data.connections.len(),
+                "profile_present": self.paths.active_profile().is_some(),
+                "ws_traffic": data.ws_traffic,
+                "ws_connections": data.ws_connections,
+            },
+            "tun": {
+                "installed": self.tun_installed,
+                "service_running": self.tun_service_running,
+                "enabled": self.tun_enabled,
+                "wintun_ready": self.tun_wintun_ready,
+                "core_pid": self.tun_core_pid,
+                "last_error": sanitize_text(&self.tun_last_error),
+            },
+        })
+    }
+
+    fn handle_node_list(&self, id: u64, params: &Value) -> RpcResponse {
+        let region = match param_str(params, "region") {
+            Ok(value) => value
+                .map(|v| v.trim().to_ascii_uppercase())
+                .filter(|v| !v.is_empty()),
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        let query = match param_str(params, "query") {
+            Ok(value) => value
+                .map(|v| v.trim().to_lowercase())
+                .filter(|v| !v.is_empty()),
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        if query.as_ref().is_some_and(|q| q.chars().count() > 128) {
+            return RpcResponse::err(id, "BAD_PARAM", "query must be at most 128 characters");
+        }
+        let limit = match param_u64(params, "limit") {
+            Ok(Some(value)) if (1..=NODE_LIST_MAX).contains(&value) => value,
+            Ok(Some(_)) => {
+                return RpcResponse::err(id, "BAD_PARAM", "limit must be between 1 and 100");
+            }
+            Ok(None) => 20,
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        let offset = match param_u64(params, "offset") {
+            Ok(Some(value)) if value <= 1_000_000 => value,
+            Ok(Some(_)) => {
+                return RpcResponse::err(id, "BAD_PARAM", "offset must be <= 1000000");
+            }
+            Ok(None) => 0,
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        let proxies = self
+            .collector
+            .as_ref()
+            .map(|c| c.snapshot().proxies)
+            .unwrap_or_default();
+        let filtered: Vec<&ProxyNodeSnapshot> = proxies
+            .iter()
+            .filter(|proxy| {
+                let region_ok = region.as_ref().is_none_or(|wanted| {
+                    proxy.region.eq_ignore_ascii_case(wanted)
+                        || weir_contract::normalize_region(&proxy.region) == wanted.as_str()
+                });
+                let query_ok = query.as_ref().is_none_or(|q| {
+                    proxy.name.to_lowercase().contains(q)
+                        || proxy.group.to_lowercase().contains(q)
+                        || proxy.kind.to_lowercase().contains(q)
+                });
+                region_ok && query_ok
+            })
+            .collect();
+        let total = filtered.len();
+        let page: Vec<Value> = filtered
+            .iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .map(|proxy| {
+                json!({
+                    "name": sanitize_name(&proxy.name),
+                    "group": sanitize_name(&proxy.group),
+                    "kind": sanitize_external(&proxy.kind, 32),
+                    "region": sanitize_external(&proxy.region, 16),
+                    "active": proxy.active,
+                    "alive": proxy.alive,
+                    "tested": proxy.tested,
+                    "latency_ms": proxy.latency_ms,
+                })
+            })
+            .collect();
+        RpcResponse::ok(
+            id,
+            json!({
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "returned": page.len(),
+                "nodes": page,
+                "revision": self.revision,
+            }),
+        )
+    }
+
+    fn handle_connections_list(&self, id: u64, params: &Value) -> RpcResponse {
+        let query = match param_str(params, "query") {
+            Ok(value) => value
+                .map(|v| v.trim().to_lowercase())
+                .filter(|v| !v.is_empty()),
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        if query.as_ref().is_some_and(|q| q.chars().count() > 128) {
+            return RpcResponse::err(id, "BAD_PARAM", "query must be at most 128 characters");
+        }
+        let limit = match param_u64(params, "limit") {
+            Ok(Some(value)) if (1..=CONNECTIONS_MAX).contains(&value) => value,
+            Ok(Some(_)) => {
+                return RpcResponse::err(id, "BAD_PARAM", "limit must be between 1 and 100");
+            }
+            Ok(None) => 20,
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        let data = self
+            .collector
+            .as_ref()
+            .map(|c| c.snapshot())
+            .unwrap_or_default();
+        let total = data.connections.len();
+        let filtered: Vec<_> = data
+            .connections
+            .iter()
+            .filter(|conn| {
+                query.as_ref().is_none_or(|q| {
+                    conn.host.to_lowercase().contains(q)
+                        || conn.process.to_lowercase().contains(q)
+                        || conn.rule.to_lowercase().contains(q)
+                        || conn.network.to_lowercase().contains(q)
+                })
+            })
+            .collect();
+        let matched = filtered.len();
+        let page: Vec<Value> = filtered
+            .into_iter()
+            .take(limit as usize)
+            .map(|conn| {
+                json!({
+                    "id": connection_handle(&conn.id),
+                    "host": sanitize_text(&conn.host),
+                    "process": sanitize_external(&conn.process, 96),
+                    "rule": sanitize_rule(&conn.rule),
+                    "network": sanitize_external(&conn.network, 16),
+                    "upload": conn.upload,
+                    "download": conn.download,
+                    "duration_secs": conn.duration_secs,
+                })
+            })
+            .collect();
+        RpcResponse::ok(
+            id,
+            json!({
+                "total": total,
+                "matched": matched,
+                "limit": limit,
+                "returned": page.len(),
+                "connections": page,
+                "revision": self.revision,
+            }),
+        )
+    }
+
+    fn handle_config_inspect(&self, id: u64) -> RpcResponse {
+        let override_path = self.paths.active_override();
+        let file = if override_path == self.paths.override_yaml {
+            "runtime\\override.yaml"
+        } else {
+            "runtime\\override.json"
+        };
+        let raw = fs::read_to_string(&override_path).unwrap_or_default();
+        let parsed = serde_json::from_str::<Value>(&raw).ok();
+        let valid_json = parsed.is_some();
+        let keys: Vec<String> = parsed
+            .as_ref()
+            .and_then(Value::as_object)
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        let digest = Sha256::digest(raw.as_bytes());
+        let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let redacted = weir_diagnostics::redact_text(&raw);
+        let truncated = redacted.chars().count() > 12_000;
+        let content = sanitize_external(&redacted, 12_000);
+        RpcResponse::ok(
+            id,
+            json!({
+                "file": file,
+                "sha256": sha256,
+                "valid_json": valid_json,
+                "keys": keys,
+                "content": content,
+                "truncated": truncated,
+                "revision": self.revision,
+            }),
+        )
+    }
+
+    fn handle_config_validate(&self, id: u64) -> RpcResponse {
+        let cfg = self.pipeline_config(self.core_running && self.healthy);
+        let report = preflight_active(&self.paths, &self.slot_bin_path(), &cfg);
+        RpcResponse::ok(
+            id,
+            json!({
+                "valid": report.valid,
+                "issue": report.issue.as_ref().map(issue_json),
+                "duration_ms": report.duration_ms,
+                "revision": self.revision,
+            }),
+        )
+    }
+
+    fn handle_config_patch(&mut self, id: u64, params: &Value) -> RpcResponse {
+        for key in ["path", "file", "target", "filename", "source"] {
+            if params.get(key).is_some() {
+                return RpcResponse::err(
+                    id,
+                    "FORBIDDEN_PATH",
+                    "config patch only manages runtime/override.json; arbitrary paths are not accepted",
+                );
+            }
+        }
+        let dry_run = match param_bool(params, "dry_run") {
+            Ok(value) => value.unwrap_or(false),
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        let Some(partial) = params.get("partial").and_then(Value::as_object) else {
+            return RpcResponse::err(id, "BAD_PARAM", "partial must be a JSON object");
+        };
+        let encoded_len = serde_json::to_string(partial)
+            .map(|text| text.len())
+            .unwrap_or(usize::MAX);
+        if encoded_len > 64 * 1024 {
+            return RpcResponse::err(id, "BAD_PARAM", "partial is too large");
+        }
+        if self.paths.active_override() != self.paths.override_json {
+            return RpcResponse::err(
+                id,
+                "CONFIG_FORMAT",
+                "active override is not runtime/override.json; patch is read-only for YAML overrides",
+            );
+        }
+        let current_raw = match fs::read_to_string(&self.paths.override_json) {
+            Ok(raw) => raw,
+            Err(err) => {
+                return RpcResponse::err(
+                    id,
+                    "CONFIG_REJECTED",
+                    format!("cannot read runtime/override.json: {err}"),
+                );
+            }
+        };
+        let mut candidate_value: Value = match serde_json::from_str(&current_raw) {
+            Ok(value @ Value::Object(_)) => value,
+            Ok(_) => {
+                return RpcResponse::err(
+                    id,
+                    "CONFIG_REJECTED",
+                    "runtime/override.json must be a JSON object",
+                );
+            }
+            Err(err) => {
+                return RpcResponse::err(
+                    id,
+                    "CONFIG_REJECTED",
+                    format!(
+                        "runtime/override.json is not valid JSON: {}",
+                        sanitize_text(&err.to_string())
+                    ),
+                );
+            }
+        };
+        let before_obj = candidate_value.as_object().cloned().unwrap_or_default();
+        let before_sha = sha256_hex(current_raw.as_bytes());
+        merge_patch(&mut candidate_value, &Value::Object(partial.clone()));
+        let after_obj = candidate_value.as_object().cloned().unwrap_or_default();
+        let (added_raw, removed_raw, changed_raw) = diff_keys(&before_obj, &after_obj);
+        let changed_any =
+            !(added_raw.is_empty() && removed_raw.is_empty() && changed_raw.is_empty());
+        let clean_keys = |keys: Vec<String>| -> Vec<String> {
+            keys.into_iter()
+                .map(|key| sanitize_external(&key, 64))
+                .collect()
+        };
+        let added = clean_keys(added_raw);
+        let removed = clean_keys(removed_raw);
+        let changed = clean_keys(changed_raw);
+        let candidate_text = match serde_json::to_string_pretty(&candidate_value) {
+            Ok(text) => format!("{text}\n"),
+            Err(err) => {
+                return RpcResponse::err(id, "INTERNAL", format!("serialize failed: {err}"));
+            }
+        };
+        let after_sha = sha256_hex(candidate_text.as_bytes());
+        let cfg = self.pipeline_config(self.core_running && self.healthy);
+        let slot_bin = self.slot_bin_path();
+        let report = preflight_override_text(
+            &self.paths,
+            &slot_bin,
+            &candidate_text,
+            "override.json",
+            false,
+            &cfg,
+        );
+        let diff = json!({
+            "added": added,
+            "removed": removed,
+            "changed": changed,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+        });
+        let preflight = json!({
+            "valid": report.valid,
+            "duration_ms": report.duration_ms,
+            "issue": report.issue.as_ref().map(issue_json),
+        });
+        if dry_run {
+            return RpcResponse::ok(
+                id,
+                json!({
+                    "dry_run": true,
+                    "valid": report.valid,
+                    "changed": changed_any,
+                    "applied": false,
+                    "diff": diff,
+                    "preflight": preflight,
+                    "issue": report.issue.as_ref().map(issue_json),
+                    "revision": self.revision,
+                }),
+            );
+        }
+        if !report.valid {
+            let message = report
+                .issue
+                .as_ref()
+                .map(|issue| sanitize_text(&issue.summary))
+                .unwrap_or_else(|| "configuration preflight rejected".to_string());
+            return RpcResponse::err_data(
+                id,
+                "CONFIG_REJECTED",
+                message,
+                json!({
+                    "dry_run": false,
+                    "valid": false,
+                    "changed": changed_any,
+                    "applied": false,
+                    "diff": diff,
+                    "preflight": preflight,
+                    "issue": report.issue.as_ref().map(issue_json),
+                    "revision": self.revision,
+                }),
+            );
+        }
+        if !changed_any {
+            return RpcResponse::ok(
+                id,
+                json!({
+                    "dry_run": false,
+                    "valid": true,
+                    "changed": false,
+                    "applied": false,
+                    "diff": diff,
+                    "preflight": preflight,
+                    "issue": null,
+                    "revision": self.revision,
+                }),
+            );
+        }
+        let staged = self.paths.override_json.with_extension("json.tmp-agent");
+        if let Err(err) = fs::write(&staged, candidate_text.as_bytes()) {
+            return RpcResponse::err(id, "INTERNAL", format!("cannot stage override: {err}"));
+        }
+        if let Err(err) = fs::rename(&staged, &self.paths.override_json) {
+            let _ = fs::remove_file(&staged);
+            return RpcResponse::err(id, "INTERNAL", format!("cannot replace override: {err}"));
+        }
+        self.revalidate_config(true, true);
+        if !self.config.verified {
+            let failure = self.config.error.clone();
+            let restore_staged = self.paths.override_json.with_extension("json.tmp-restore");
+            let _ = fs::write(&restore_staged, &current_raw);
+            let _ = fs::rename(&restore_staged, &self.paths.override_json);
+            self.revalidate_config(true, true);
+            let message = failure
+                .as_ref()
+                .map(|issue| sanitize_text(&issue.summary))
+                .unwrap_or_else(|| "hot reload rejected; previous override restored".to_string());
+            return RpcResponse::err_data(
+                id,
+                "CONFIG_REJECTED",
+                message,
+                json!({
+                    "dry_run": false,
+                    "valid": false,
+                    "changed": changed_any,
+                    "applied": false,
+                    "diff": diff,
+                    "preflight": preflight,
+                    "issue": failure.as_ref().map(issue_json),
+                    "revision": self.revision,
+                }),
+            );
+        }
+        RpcResponse::ok(
+            id,
+            json!({
+                "dry_run": false,
+                "valid": true,
+                "changed": true,
+                "applied": true,
+                "diff": diff,
+                "preflight": preflight,
+                "issue": null,
+                "revision": self.revision,
+                "reload_count": self.config.reload_count,
+            }),
+        )
+    }
+
+    fn handle_diagnostics_export(&self, id: u64, source: &str) -> RpcResponse {
+        let out_dir = self.paths.home.join("diagnostics");
+        let dpi = if source == "mcp" { "mcp" } else { "cli" };
+        match weir_diagnostics::export_bundle(
+            &self.paths.home,
+            &out_dir,
+            weir_contract::build_info::DISPLAY_VERSION,
+            dpi,
+        ) {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "weir-diagnostics.json".to_string());
+                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                RpcResponse::ok(
+                    id,
+                    json!({
+                        "exported": true,
+                        "file": format!("runtime\\diagnostics\\{name}"),
+                        "name": name,
+                        "bytes": bytes,
+                        "revision": self.revision,
+                    }),
+                )
+            }
+            Err(err) => RpcResponse::err(id, "DIAGNOSTICS", sanitize_text(&err)),
+        }
+    }
+
+    fn pipeline_config(&self, core_running: bool) -> PipelineConfig {
+        PipelineConfig {
+            mixed_port: self.runtime.mixed_port,
+            api_port: self.runtime.api_port,
+            secret: self.runtime.secret.clone(),
+            mode: self.mode.clone(),
+            core_running,
+            tun_enabled: self.tun_enabled,
+        }
+    }
+
+    fn revalidate_config(&mut self, force: bool, _from_watcher: bool) {
+        self.revalidate_config_with_mode(force, true);
+    }
+
+    fn revalidate_config_with_mode(&mut self, force: bool, allow_hot_reload: bool) {
+        let override_path = self.paths.active_override();
+        let bytes = fs::read(&override_path).unwrap_or_default();
+        let hash = hash_bytes(&bytes);
+        let profile_hash = self
+            .paths
+            .active_profile()
+            .and_then(|profile| fs::read(profile).ok().map(|bytes| hash_bytes(&bytes)));
+        if !force && self.last_override_hash == Some(hash) && self.last_profile_hash == profile_hash
+        {
+            return;
+        }
+        self.last_override_hash = Some(hash);
+        self.last_profile_hash = profile_hash;
+
+        let slot_bin = self.slot_bin_path();
+        let hot_reload_core = hot_reload_allowed(allow_hot_reload, self.core_running, self.healthy);
+        let cfg = self.pipeline_config(hot_reload_core);
+        let result = run_pipeline(&self.paths, &slot_bin, &override_path, &cfg);
+        let hot_reloaded = result.hot_reloaded;
+        self.config.checked_at = now();
+        self.config.duration_ms = result.duration_ms.max(1);
+        self.config.seq = self.config.seq.saturating_add(1);
+        match result.issue {
+            Some(issue) => {
+                self.config.verified = false;
+                self.log(format!(
+                    "config rejected at {}:{}:{}: {} ({} ms) — previous healthy config stays active",
+                    issue.file, issue.line, issue.column, issue.summary, self.config.duration_ms
+                ));
+                self.config.error = Some(issue);
+            }
+            None => {
+                if result.hot_reloaded {
+                    self.config.reload_count = self.config.reload_count.saturating_add(1);
+                }
+                self.config.verified = true;
+                self.config.error = None;
+                self.config.last_good_at = now();
+                self.bump_revision();
+                if self.delay_runner.cancel_active() {
+                    self.log("active delay test cancelled after config reload");
+                }
+                self.log(format!(
+                    "config verified in {} ms (hot_reloaded={})",
+                    self.config.duration_ms, hot_reloaded
+                ));
+                if self.tun_enabled && self.tun_active_owner && hot_reloaded {
+                    self.sync_tun_runtime_best_effort();
+                }
+            }
+        }
+    }
+
+    fn tun_snapshot(&self) -> TunSnapshot {
+        TunSnapshot {
+            installed: self.tun_installed,
+            service_running: self.tun_service_running,
+            enabled: self.tun_enabled,
+            service_version: self.tun_service_version.clone(),
+            service_upgrade_required: self.tun_service_upgrade_required,
+            service_epoch: self.tun_service_epoch,
+            bundled_service_version: if self.tun_installed {
+                tun::BUNDLED_TUN_SERVICE_VERSION.to_string()
+            } else {
+                String::new()
+            },
+            service_alignment: self.tun_service_alignment.clone(),
+            core_pid: self.tun_core_pid,
+            active_owner: self.tun_active_owner,
+            wintun_ready: self.tun_wintun_ready,
+            wintun_detail: self.tun_wintun_detail.clone(),
+            last_error: self.tun_last_error.clone(),
+        }
+    }
+
+    /// Re-stages the effective config into weir_tun_service so its watchdog and
+    /// desired-state recovery converge on the same document as the live core.
+    fn sync_tun_runtime_best_effort(&mut self) {
+        let core_path = tun::installed_core_path();
+        let Ok(yaml) = fs::read_to_string(&self.paths.effective_config) else {
+            return;
+        };
+        match tun::stage_runtime(&self.paths, &yaml, &core_path.to_string_lossy()) {
+            Ok(Some(_session)) => {
+                self.tun_core_pid = tun::query_service_status(&self.paths)
+                    .ok()
+                    .and_then(|status| status.core_pid);
+                self.log("TUN runtime restaged with a service-side core restart");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.tun_last_error = err.message.clone();
+                self.log(format!("TUN runtime staging failed: {}", err.message));
+            }
+        }
+    }
+
+    #[allow(unused_assignments)]
+    fn probe_existing_core(&self) -> Result<ProbeInfo, ProbeFailure> {
+        let started = Instant::now();
+        let mut attempts = 0u32;
+        let mut last_error = String::new();
+        loop {
+            attempts += 1;
+            let tcp_ok = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], self.runtime.mixed_port)),
+                Duration::from_millis(150),
+            )
+            .is_ok();
+            match mihomo_api::get_version(
+                self.runtime.api_port,
+                &self.runtime.secret,
+                Duration::from_millis(350),
+            ) {
+                Ok(json) => {
+                    let meta = json.get("meta").and_then(Value::as_bool).unwrap_or(false);
+                    if tcp_ok && meta {
+                        return Ok(ProbeInfo {
+                            version: json
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            meta,
+                            probe_ms: started.elapsed().as_millis() as u64,
+                            attempts,
+                        });
+                    }
+                    last_error = if tcp_ok {
+                        "version endpoint did not report meta=true".to_string()
+                    } else {
+                        "api port reachable but mixed port not accepting".to_string()
+                    };
+                }
+                Err(err) => {
+                    last_error = if tcp_ok {
+                        format!("mixed port ready; API not ready: {err}")
+                    } else {
+                        format!("ports not ready: {err}")
+                    };
+                }
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= HEALTH_PROBE_LIMIT {
+                let reason = if last_error.is_empty() {
+                    "health probe timed out".to_string()
+                } else {
+                    last_error.clone()
+                };
+                return Err(ProbeFailure {
+                    reason: format!("{} after {} attempts", reason, attempts),
+                    probe_ms: elapsed.as_millis() as u64,
+                    attempts,
+                });
+            }
+            let remaining = HEALTH_PROBE_LIMIT.saturating_sub(elapsed);
+            std::thread::sleep(PROBE_INTERVAL.min(remaining));
+        }
+    }
+
+    /// Composes and writes the effective config for the requested TUN state
+    /// without hot reloading the currently running core.
+    fn apply_composed_config(&mut self, tun_enabled: bool) -> Result<(), TunError> {
+        let override_path = self.paths.active_override();
+        let slot_bin = self.slot_bin_path();
+        let mut cfg = self.pipeline_config(false);
+        cfg.tun_enabled = tun_enabled;
+        let result = run_pipeline(&self.paths, &slot_bin, &override_path, &cfg);
+        self.config.checked_at = now();
+        self.config.duration_ms = result.duration_ms.max(1);
+        self.config.seq = self.config.seq.saturating_add(1);
+        match result.issue {
+            Some(issue) => {
+                self.config.verified = false;
+                let summary = sanitize_text(&issue.summary);
+                self.log(format!(
+                    "config rejected during TUN transition at {}:{}:{}: {}",
+                    issue.file, issue.line, issue.column, summary
+                ));
+                self.config.error = Some(issue.clone());
+                Err(TunError::new(
+                    "CONFIG_REJECTED",
+                    format!("{}:{}:{} {}", issue.file, issue.line, issue.column, summary),
+                ))
+            }
+            None => {
+                self.config.verified = true;
+                self.config.error = None;
+                self.config.last_good_at = now();
+                Ok(())
+            }
+        }
+    }
+
+    /// Binds the built-in GLOBAL selector to the primary proxy group so global
+    /// mode actually follows the user's selected node (fresh cores default GLOBAL to DIRECT).
+    fn bind_global_selector(&self) -> Result<Option<String>, String> {
+        let value = mihomo_api::get_proxies(self.runtime.api_port, &self.runtime.secret)?;
+        let Some(target) = crate::data_plane::global_selector_target(&value) else {
+            return Ok(None);
+        };
+        mihomo_api::put_proxy(
+            self.runtime.api_port,
+            &self.runtime.secret,
+            "GLOBAL",
+            &target,
+        )?;
+        Ok(Some(target))
+    }
+
+    fn persist_mode(&self, mode: &str) {
+        if let Err(err) = fs::write(self.paths.run.join(MODE_STATE_FILE), mode) {
+            self.log(format!("persist mode failed: {err}"));
+        }
+    }
+
+    fn sync_global_selector_for_stage(&mut self, stage: &str) {
+        if self.mode != "global" {
+            return;
+        }
+        match self.bind_global_selector() {
+            Ok(Some(target)) => self.log(format!(
+                "GLOBAL selector bound to {} after {stage}",
+                sanitize_name(&target)
+            )),
+            Ok(None) => self.log(format!(
+                "GLOBAL selector binding skipped after {stage}: no selector group"
+            )),
+            Err(err) => self.log(format!(
+                "GLOBAL selector rebind failed after {stage}: {}",
+                sanitize_text(&err)
+            )),
+        }
+    }
+
+    fn restart_normal_core(&mut self) {
+        let slot = if self.paths.slot_binary_resolved(&self.slot).exists() {
+            self.slot.clone()
+        } else {
+            self.last_known_good.clone()
+        };
+        match self.spawn_and_probe(&slot) {
+            Ok(info) => {
+                self.mark_healthy(&slot, &info);
+                self.slot = slot.clone();
+                self.update_manifest_slot(&slot, true, &info);
+                self.log(format!(
+                    "normal core resumed slot={} probe_ms={}",
+                    slot, info.probe_ms
+                ));
+                if self.mode == "global" {
+                    self.sync_global_selector_for_stage("normal core resume");
+                }
+            }
+            Err(failure) => {
+                self.log(format!(
+                    "normal core resume failed slot={} reason={}",
+                    slot, failure.reason
+                ));
+            }
+        }
+    }
+
+    fn resume_core_for_explicit_takeover(&mut self) -> Result<(), String> {
+        let slot = self.manifest.last_known_good.clone();
+        match self.spawn_and_probe(&slot) {
+            Ok(info) => {
+                self.mark_healthy(&slot, &info);
+                self.slot = slot.clone();
+                self.update_manifest_slot(&slot, true, &info);
+                self.bump_revision();
+                self.log(format!(
+                    "core resumed before explicit takeover on {slot} in {} ms",
+                    info.probe_ms
+                ));
+                Ok(())
+            }
+            Err(failure) => Err(failure.reason),
+        }
+    }
+
+    fn set_system_proxy_request(&mut self, enabled: bool) -> Result<(), (&'static str, String)> {
+        if enabled {
+            if let Err(conflict) = crate::takeover::guard_enable_system_proxy(self.tun_enabled) {
+                return Err((conflict.code(), conflict.message().to_string()));
+            }
+            let was_paused = self.paused_takeover.remembered().is_some();
+            if !(self.core_running && self.healthy) {
+                if was_paused {
+                    self.resume_core_for_explicit_takeover().map_err(|reason| {
+                        (
+                            "CORE_UNHEALTHY",
+                            format!(
+                                weir_text!("后台核心恢复失败：{}", "Core recovery failed: {}"),
+                                sanitize_text(&reason)
+                            ),
+                        )
+                    })?;
+                    self.paused_takeover.clear();
+                } else {
+                    return Err((
+                        "CORE_UNHEALTHY",
+                        "core health probe has not passed".to_string(),
+                    ));
+                }
+            }
+            let endpoint = format!("127.0.0.1:{}", self.runtime.mixed_port);
+            match sysproxy_guard::enable_system_proxy(
+                &self.paths.sysproxy_receipt,
+                &endpoint,
+                self.runtime.mixed_port,
+            ) {
+                Ok(_) => {
+                    self.paused_takeover.clear();
+                    self.bump_revision();
+                    self.log(format!("system proxy enabled -> {endpoint}"));
+                    Ok(())
+                }
+                Err(err) => {
+                    self.log(format!("system proxy enable failed: {err}"));
+                    Err(("SYSPROXY", err))
+                }
+            }
+        } else {
+            let remembered = self.paused_takeover.remembered() == Some(TakeoverMode::SystemProxy);
+            match sysproxy_guard::restore_from_receipt_for_port(
+                &self.paths.sysproxy_receipt,
+                Some(self.runtime.mixed_port),
+            ) {
+                Ok(outcome) => {
+                    if remembered {
+                        self.paused_takeover.clear();
+                        self.log("paused system proxy memory cleared by explicit disable");
+                    }
+                    self.bump_revision();
+                    self.log(format!("system proxy disable: {}", outcome.detail));
+                    Ok(())
+                }
+                Err(err) => Err(("SYSPROXY", err)),
+            }
+        }
+    }
+
+    /// Master-switch pause: first safely remove any active takeover (TUN or
+    /// system proxy) so the host immediately returns to direct connectivity,
+    /// then stop the core and remember the removed mode for one-click resume.
+    fn pause_core_with_memory(&mut self) -> Result<(), (&'static str, String)> {
+        let system_proxy_enabled =
+            sysproxy_guard::snapshot(&self.paths.sysproxy_receipt, self.sysproxy_recovered).enabled;
+        let active = TakeoverMode::from_flags(system_proxy_enabled, self.tun_enabled);
+        if active == TakeoverMode::None && !(self.core_running && self.healthy) {
+            self.log("core pause requested; already paused, takeover memory preserved");
+            return Ok(());
+        }
+        match active {
+            TakeoverMode::Tun => {
+                if let Err(err) = self.set_tun_enabled(false) {
+                    if self.tun_enabled {
+                        return Err((err.code, sanitize_text(&err.message)));
+                    }
+                    // TUN itself is already reclaimed; finish pausing safely so
+                    // the host stays direct and the remembered mode is kept.
+                    self.log(format!(
+                        "TUN reclaimed during pause, normal core restart reported: {}",
+                        sanitize_text(&err.message)
+                    ));
+                }
+                self.stop_core();
+                self.paused_takeover.remember_on_pause(TakeoverMode::Tun);
+                self.bump_revision();
+                self.log(
+                    "core paused by master switch; TUN reclaimed, paused_takeover=tun remembered",
+                );
+                Ok(())
+            }
+            TakeoverMode::SystemProxy => {
+                match sysproxy_guard::restore_from_receipt_for_port(
+                    &self.paths.sysproxy_receipt,
+                    Some(self.runtime.mixed_port),
+                ) {
+                    Ok(outcome) => {
+                        self.log(format!(
+                            "system proxy restored for master pause: {}",
+                            outcome.detail
+                        ));
+                    }
+                    Err(err) => return Err(("SYSPROXY", sanitize_text(&err))),
+                }
+                self.stop_core();
+                self.paused_takeover
+                    .remember_on_pause(TakeoverMode::SystemProxy);
+                self.bump_revision();
+                self.log(
+                    "core paused by master switch; system proxy restored, paused_takeover=system_proxy remembered",
+                );
+                Ok(())
+            }
+            TakeoverMode::None => {
+                self.stop_core();
+                self.paused_takeover.remember_on_pause(TakeoverMode::None);
+                self.bump_revision();
+                self.log("core paused by master switch; no takeover active (dual stays dual)");
+                Ok(())
+            }
+        }
+    }
+
+    /// Master-switch resume: restore core health first, then re-apply the
+    /// remembered takeover in one step. If re-enabling that takeover fails,
+    /// stay in the healthy core-ready state and surface a warning string.
+    fn resume_core_with_memory(&mut self) -> Result<Option<String>, (&'static str, String)> {
+        if !(self.core_running && self.healthy) {
+            let slot = self.manifest.last_known_good.clone();
+            match self.spawn_and_probe(&slot) {
+                Ok(info) => {
+                    self.mark_healthy(&slot, &info);
+                    self.slot = slot.clone();
+                    self.update_manifest_slot(&slot, true, &info);
+                    self.bump_revision();
+                    self.log(format!("core resumed on {slot} in {} ms", info.probe_ms));
+                }
+                Err(failure) => return Err(("PROBE_FAILED", failure.reason)),
+            }
+        }
+        let Some(remembered) = self.paused_takeover.take_for_resume() else {
+            self.log("core resumed; no paused takeover memory");
+            return Ok(None);
+        };
+        match remembered {
+            TakeoverMode::SystemProxy => {
+                let endpoint = format!("127.0.0.1:{}", self.runtime.mixed_port);
+                match sysproxy_guard::enable_system_proxy(
+                    &self.paths.sysproxy_receipt,
+                    &endpoint,
+                    self.runtime.mixed_port,
+                ) {
+                    Ok(_) => {
+                        self.bump_revision();
+                        self.log(format!(
+                            "core resumed; remembered system proxy restored -> {endpoint}"
+                        ));
+                        Ok(None)
+                    }
+                    Err(err) => {
+                        let message = format!(
+                            weir_text!(
+                                "核心已恢复，但系统代理未能自动恢复：{}。已停留在核心就绪状态。",
+                                "Core resumed, but the system proxy could not be restored automatically: {}. Staying in core-ready state."
+                            ),
+                            sanitize_text(&err)
+                        );
+                        self.log(format!(
+                            "auto-resume system proxy failed: {}",
+                            sanitize_text(&err)
+                        ));
+                        self.bump_revision();
+                        Ok(Some(sanitize_text(&message)))
+                    }
+                }
+            }
+            TakeoverMode::Tun => match self.enable_tun() {
+                Ok(()) => {
+                    self.bump_revision();
+                    self.log("core resumed; remembered TUN restored one-click");
+                    Ok(None)
+                }
+                Err(err) => {
+                    if !(self.core_running && self.healthy) {
+                        self.restart_normal_core();
+                    }
+                    let core_ready = self.core_running && self.healthy;
+                    let suffix = if core_ready {
+                        weir_text!("已停留在核心就绪状态。", "Staying in core-ready state.")
+                    } else {
+                        weir_text!(
+                            "核心正在恢复，请稍候重试。",
+                            "Core is recovering; retry shortly."
+                        )
+                    };
+                    let message = format!(
+                        weir_text!(
+                            "核心已恢复，但虚拟网卡未能自动恢复：{}。{suffix}",
+                            "Core resumed, but the virtual adapter could not be restored automatically: {}. {suffix}"
+                        ),
+                        sanitize_text(&err.message),
+                        suffix = suffix
+                    );
+                    self.log(format!(
+                        "auto-resume TUN failed code={} message={} core_ready={core_ready}",
+                        err.code,
+                        sanitize_text(&err.message)
+                    ));
+                    self.bump_revision();
+                    Ok(Some(sanitize_text(&message)))
+                }
+            },
+            TakeoverMode::None => Ok(None),
+        }
+    }
+
+    fn set_tun_enabled(&mut self, enabled: bool) -> Result<(), TunError> {
+        self.delay_runner.cancel_active();
+        if enabled == self.tun_enabled {
+            if enabled {
+                self.paused_takeover.clear();
+            } else if self.paused_takeover.remembered() == Some(TakeoverMode::Tun) {
+                self.paused_takeover.clear();
+                self.log("paused TUN memory cleared by explicit disable");
+            }
+            return Ok(());
+        }
+        if enabled {
+            let system_proxy_enabled =
+                sysproxy_guard::snapshot(&self.paths.sysproxy_receipt, self.sysproxy_recovered)
+                    .enabled;
+            if let Err(conflict) = crate::takeover::guard_enable_tun(system_proxy_enabled) {
+                return Err(TunError::new(conflict.code(), conflict.message()));
+            }
+            let was_paused = self.paused_takeover.remembered().is_some();
+            if !(self.core_running && self.healthy) {
+                if was_paused {
+                    self.resume_core_for_explicit_takeover().map_err(|reason| {
+                        TunError::new(
+                            "TUN_START_FAILED",
+                            format!(
+                                weir_text!("后台核心恢复失败：{}", "Core recovery failed: {}"),
+                                sanitize_text(&reason)
+                            ),
+                        )
+                    })?;
+                    self.paused_takeover.clear();
+                    self.bump_revision();
+                } else {
+                    return Err(TunError::new(
+                        "TUN_START_FAILED",
+                        weir_text!(
+                            "后台核心尚未就绪，无法开启虚拟网卡",
+                            "Core is not ready yet; cannot enable the virtual adapter"
+                        ),
+                    ));
+                }
+            }
+            let result = self.enable_tun();
+            if result.is_ok() {
+                self.paused_takeover.clear();
+            }
+            result
+        } else {
+            let result = self.disable_tun();
+            if result.is_ok() {
+                self.paused_takeover.clear();
+            }
+            result
+        }
+    }
+
+    fn enable_tun(&mut self) -> Result<(), TunError> {
+        // Strict mutual exclusion: the system proxy must be turned off first.
+        let system_proxy_enabled =
+            sysproxy_guard::snapshot(&self.paths.sysproxy_receipt, self.sysproxy_recovered).enabled;
+        if let Err(conflict) = crate::takeover::guard_enable_tun(system_proxy_enabled) {
+            return Err(TunError::new(conflict.code(), conflict.message()));
+        }
+        let scm = tun::scm_state();
+        self.tun_installed = scm.installed;
+        self.tun_service_running = scm.running;
+        if !scm.installed {
+            return Err(TunError::new(
+                "TUN_SERVICE_NOT_INSTALLED",
+                weir_text!(
+                    "Weir TUN 服务尚未安装；请在“设置 → 虚拟网卡（TUN）服务”中安装（需要管理员授权）",
+                    "Weir TUN service is not installed; install it in Settings → Virtual adapter (TUN) service (administrator authorization required)"
+                ),
+            ));
+        }
+        if !scm.running {
+            return Err(TunError::new(
+                "TUN_SERVICE_UNAVAILABLE",
+                weir_text!(
+                    "Weir TUN 服务未运行；请重新安装或启动服务",
+                    "Weir TUN service is not running; reinstall or start the service"
+                ),
+            ));
+        }
+        let (ready, detail) = tun::wintun_self_check(&self.slot_bin_path());
+        self.tun_wintun_ready = ready;
+        self.tun_wintun_detail = detail.clone();
+        if !ready {
+            return Err(TunError::new("TUN_WINTUN_UNAVAILABLE", detail));
+        }
+        if !(self.core_running && self.healthy) {
+            return Err(TunError::new(
+                "TUN_START_FAILED",
+                weir_text!(
+                    "后台核心尚未就绪，无法开启虚拟网卡",
+                    "Core is not ready yet; cannot enable the virtual adapter"
+                ),
+            ));
+        }
+        tun::service_protocol()
+            .map_err(|err| TunError::new("TUN_SERVICE_UNAVAILABLE", err.message))?;
+        tun::ensure_owner_token(&self.paths)?;
+        // Preflight + write the TUN-enabled effective config before touching the live core.
+        self.apply_composed_config(true)?;
+        // The ProgramData cores directory is ACL-hardened for the service only;
+        // a non-elevated client must not stat into it. The service validates
+        // the approved core path itself and reports a clear error if missing.
+        let core_path = tun::installed_core_path();
+        let yaml = match fs::read_to_string(&self.paths.effective_config) {
+            Ok(text) => text,
+            Err(err) => {
+                let _ = self.apply_composed_config(false);
+                return Err(TunError::new(
+                    "TUN_START_FAILED",
+                    format!(
+                        weir_text!(
+                            "无法读取合成配置: {err}",
+                            "Cannot read the composed config: {err}"
+                        ),
+                        err = err
+                    ),
+                ));
+            }
+        };
+        let slot = self.slot.clone();
+        self.stop_core();
+        let core_path_text = core_path.to_string_lossy().to_string();
+        if let Err(err) = tun::start_clash(&self.paths, &yaml, &core_path_text) {
+            self.log(format!(
+                "tun start via service failed: {} ({})",
+                err.message, err.code
+            ));
+            self.tun_last_error = err.message.clone();
+            let _ = self.apply_composed_config(false);
+            self.restart_normal_core();
+            return Err(TunError::new("TUN_START_FAILED", err.message));
+        }
+        match self.probe_existing_core() {
+            Ok(info) => {
+                self.tun_enabled = true;
+                self.tun_active_owner = true;
+                self.tun_core_pid = tun::query_service_status(&self.paths)
+                    .ok()
+                    .and_then(|status| status.core_pid);
+                self.tun_last_error.clear();
+                self.mark_healthy(&slot, &info);
+                self.log(format!(
+                    "tun enabled via weir_tun_service version={} probe_ms={}",
+                    info.version, info.probe_ms
+                ));
+                if self.mode == "global" {
+                    self.sync_global_selector_for_stage("TUN core start");
+                }
+                Ok(())
+            }
+            Err(failure) => {
+                let _ = tun::stop_clash(&self.paths);
+                std::thread::sleep(Duration::from_millis(500));
+                self.tun_last_error = failure.reason.clone();
+                self.log(format!(
+                    "tun core failed probe after {} ms: {}",
+                    failure.probe_ms, failure.reason
+                ));
+                let _ = self.apply_composed_config(false);
+                self.restart_normal_core();
+                Err(TunError::new(
+                    "TUN_START_FAILED",
+                    format!(
+                        weir_text!(
+                            "TUN 内核健康探测失败：{}",
+                            "TUN core health probe failed: {}"
+                        ),
+                        failure.reason
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn disable_tun(&mut self) -> Result<(), TunError> {
+        let scm = tun::scm_state();
+        self.tun_installed = scm.installed;
+        self.tun_service_running = scm.running;
+        if let Err(err) = tun::stop_clash(&self.paths) {
+            self.tun_last_error = err.message.clone();
+            self.log(format!("tun stop failed: {} ({})", err.message, err.code));
+            return Err(TunError::new("TUN_STOP_FAILED", err.message));
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let status = tun::query_service_status(&self.paths).ok();
+            let inactive = status
+                .as_ref()
+                .is_some_and(|status| !status.is_active && status.core_pid.is_none());
+            let api_down = mihomo_api::get_version(
+                self.runtime.api_port,
+                &self.runtime.secret,
+                Duration::from_millis(200),
+            )
+            .is_err();
+            if inactive && api_down {
+                break;
+            }
+            if Instant::now() >= deadline {
+                self.tun_last_error = weir_text!(
+                    "TUN 服务内核未在 8 秒内退出",
+                    "TUN service core did not exit within 8 seconds"
+                )
+                .to_string();
+                return Err(TunError::new(
+                    "TUN_STOP_FAILED",
+                    self.tun_last_error.clone(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        self.tun_enabled = false;
+        self.tun_active_owner = false;
+        self.tun_core_pid = None;
+        self.tun_last_error.clear();
+        if let Err(err) = self.apply_composed_config(false) {
+            self.log(format!(
+                "tun disabled but config compose failed: {}",
+                err.message
+            ));
+            return Err(err);
+        }
+        self.restart_normal_core();
+        if self.core_running && self.healthy {
+            self.log("tun disabled; L1 core resumed on normal privileges");
+            Ok(())
+        } else {
+            Err(TunError::new(
+                "TUN_STOP_FAILED",
+                weir_text!(
+                    "TUN 已关闭，但普通权限后台内核重启失败；请检查配置或重启 Weir",
+                    "TUN is off, but the normal-privilege core failed to restart; check the config or restart Weir"
+                ),
+            ))
+        }
+    }
+
+    fn slot_bin_path(&self) -> std::path::PathBuf {
+        if self.paths.slot_binary_resolved(&self.slot).exists() {
+            self.paths.slot_binary_resolved(&self.slot)
+        } else {
+            self.paths.slot_binary_resolved(&self.last_known_good)
+        }
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn agent_control(&self) -> AgentControl {
+        let path = self.paths.home.join("settings.json");
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| {
+                value
+                    .get("agent_control")
+                    .and_then(Value::as_str)
+                    .map(AgentControl::parse)
+            })
+            .unwrap_or_default()
+    }
+
+    fn repick_runtime_ports_if_occupied(&mut self) -> Result<(), ProbeFailure> {
+        #[cfg(target_os = "windows")]
+        let api_busy = matches!(
+            mihomo_api::tcp_listener_owner(self.runtime.api_port),
+            Ok(Some(_))
+        );
+        #[cfg(not(target_os = "windows"))]
+        let api_busy = false;
+        let mixed_busy = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], self.runtime.mixed_port)),
+            Duration::from_millis(120),
+        )
+        .is_ok();
+        if !api_busy && !mixed_busy {
+            return Ok(());
+        }
+        let fail = |reason: String| ProbeFailure {
+            reason,
+            probe_ms: 0,
+            attempts: 0,
+        };
+        let mixed_port = pick_free_port().map_err(fail)?;
+        let mut api_port = pick_free_port().map_err(fail)?;
+        let mut guard = 0;
+        while api_port == mixed_port && guard < 8 {
+            api_port = pick_free_port().map_err(fail)?;
+            guard += 1;
+        }
+        if api_port == mixed_port {
+            return Err(fail(
+                "cannot pick distinct loopback runtime ports".to_string(),
+            ));
+        }
+        self.runtime.mixed_port = mixed_port;
+        self.runtime.api_port = api_port;
+        save_runtime_config(&self.paths, &self.runtime).map_err(fail)?;
+        self.log(format!(
+            "runtime ports were occupied; switched to mixed={} api={}",
+            mixed_port, api_port
+        ));
+        self.last_override_hash = None;
+        self.last_profile_hash = None;
+        self.revalidate_config_with_mode(true, false);
+        self.collector = None;
+        let profile_path = self
+            .paths
+            .active_profile()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.collector = Some(DataPlaneCollector::start(
+            self.runtime.api_port,
+            self.runtime.secret.clone(),
+            profile_path,
+        ));
+        Ok(())
+    }
+
+    fn spawn_and_probe(&mut self, slot: &str) -> Result<ProbeInfo, ProbeFailure> {
+        let bin = self.paths.slot_binary_resolved(slot);
+        if !bin.exists() {
+            return Err(ProbeFailure {
+                reason: format!("core binary missing at {}", bin.display()),
+                probe_ms: 0,
+                attempts: 0,
+            });
+        }
+        self.stop_core();
+        self.repick_runtime_ports_if_occupied()?;
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.paths.mihomo_log);
+        let Ok(log) = log else {
+            return Err(ProbeFailure {
+                reason: "cannot open mihomo log".to_string(),
+                probe_ms: 0,
+                attempts: 0,
+            });
+        };
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-d")
+            .arg(&self.paths.run)
+            .arg("-f")
+            .arg(&self.paths.effective_config)
+            .stdin(Stdio::null());
+        let go_defaults = apply_core_go_runtime_env(&mut cmd);
+        if !go_defaults.is_empty() {
+            let summary = go_defaults
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.log(format!("core go runtime defaults: {summary}"));
+        }
+        match log.try_clone() {
+            Ok(clone) => {
+                cmd.stdout(Stdio::from(clone)).stderr(Stdio::from(log));
+            }
+            Err(_) => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                return Err(ProbeFailure {
+                    reason: format!("spawn failed: {err}"),
+                    probe_ms: 0,
+                    attempts: 0,
+                });
+            }
+        };
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            if self.child_job.is_none() {
+                self.child_job = child_job::create_kill_on_close();
+                if self.child_job.is_none() {
+                    self.log(
+                        "warning: could not create child job object; force-kill may orphan core",
+                    );
+                }
+            }
+            if let Some(job) = self.child_job
+                && !child_job::assign(job, child.as_raw_handle().cast())
+            {
+                self.log("warning: could not assign core to kill-on-close job object");
+            }
+        }
+        let probe = self.probe_child(&mut child);
+        match probe {
+            Ok(info) => {
+                self.child = Some(child);
+                Ok(info)
+            }
+            Err(failure) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(failure)
+            }
+        }
+    }
+
+    #[allow(unused_assignments)]
+    fn probe_child(&self, child: &mut Child) -> Result<ProbeInfo, ProbeFailure> {
+        let started = Instant::now();
+        let mut attempts = 0u32;
+        let mut last_error = String::new();
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(ProbeFailure {
+                    reason: format!("core exited before healthy: {status}"),
+                    probe_ms: started.elapsed().as_millis() as u64,
+                    attempts,
+                });
+            }
+            attempts += 1;
+            let tcp_ok = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], self.runtime.mixed_port)),
+                Duration::from_millis(150),
+            )
+            .is_ok();
+            let mut api_owned_by_child = true;
+            #[cfg(target_os = "windows")]
+            {
+                match mihomo_api::tcp_listener_owner(self.runtime.api_port) {
+                    Ok(Some(owner)) if owner == child.id() => {}
+                    Ok(Some(owner)) => {
+                        return Err(ProbeFailure {
+                            reason: format!(
+                                "API port {} is owned by unexpected process pid={owner}",
+                                self.runtime.api_port
+                            ),
+                            probe_ms: started.elapsed().as_millis() as u64,
+                            attempts,
+                        });
+                    }
+                    Ok(None) => {
+                        last_error = format!(
+                            "API port {} is not yet owned by the spawned core",
+                            self.runtime.api_port
+                        );
+                        api_owned_by_child = false;
+                    }
+                    Err(err) => {
+                        last_error = format!("cannot verify API port ownership: {err}");
+                        api_owned_by_child = false;
+                    }
+                }
+            }
+            if api_owned_by_child {
+                let version = mihomo_api::get_version(
+                    self.runtime.api_port,
+                    &self.runtime.secret,
+                    Duration::from_millis(350),
+                );
+                match version {
+                    Ok(json) => {
+                        let meta = json.get("meta").and_then(Value::as_bool).unwrap_or(false);
+                        if tcp_ok && meta {
+                            return Ok(ProbeInfo {
+                                version: json
+                                    .get("version")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                meta,
+                                probe_ms: started.elapsed().as_millis() as u64,
+                                attempts,
+                            });
+                        }
+                        if tcp_ok && !meta {
+                            last_error = "version endpoint did not report meta=true".to_string();
+                        } else {
+                            last_error =
+                                "api port reachable but mixed port not accepting".to_string();
+                        }
+                    }
+                    Err(err) => {
+                        last_error = if tcp_ok {
+                            format!("mixed port ready; API not ready: {err}")
+                        } else {
+                            format!("ports not ready: {err}")
+                        };
+                    }
+                }
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= HEALTH_PROBE_LIMIT {
+                let reason = if last_error.is_empty() {
+                    "health probe timed out".to_string()
+                } else {
+                    last_error.clone()
+                };
+                return Err(ProbeFailure {
+                    reason: format!("{} after {} attempts", reason, attempts),
+                    probe_ms: elapsed.as_millis() as u64,
+                    attempts,
+                });
+            }
+            let remaining = HEALTH_PROBE_LIMIT.saturating_sub(elapsed);
+            std::thread::sleep(PROBE_INTERVAL.min(remaining));
+        }
+    }
+
+    fn mark_healthy(&mut self, slot: &str, info: &ProbeInfo) {
+        self.core_running = true;
+        self.healthy = true;
+        self.meta = info.meta;
+        self.version = info.version.clone();
+        self.slot = slot.to_string();
+        self.core_restart_attempts = 0;
+        self.next_core_restart_at = None;
+        self.core_watchdog_failed = false;
+    }
+
+    fn update_manifest_slot(&mut self, slot: &str, healthy: bool, info: &ProbeInfo) {
+        let entry = self
+            .manifest
+            .slots
+            .entry(slot.to_string())
+            .or_insert_with(|| SlotInfo {
+                installed_at: now(),
+                ..Default::default()
+            });
+        entry.version = info.version.clone();
+        entry.meta = info.meta;
+        entry.healthy = healthy;
+    }
+
+    fn switch_slot(&mut self, candidate: &str) -> Result<(), String> {
+        if !self.paths.slot_binary_resolved(candidate).exists() {
+            return Err(format!("candidate binary missing: {}", candidate));
+        }
+        if self.paused_takeover.clear().is_some() {
+            self.log("paused takeover memory cleared by explicit slot switch");
+        }
+        if self.sysproxy_receipt_owned() {
+            let _ = sysproxy_guard::restore_from_receipt_for_port(
+                &self.paths.sysproxy_receipt,
+                Some(self.runtime.mixed_port),
+            );
+            self.log("system proxy restored before slot switch");
+        }
+        let previous_lkg = self.last_known_good.clone();
+        self.log(format!(
+            "slot upgrade probe started: active={} candidate={} limit={}s",
+            self.slot,
+            candidate,
+            HEALTH_PROBE_LIMIT.as_secs()
+        ));
+        self.stop_core();
+        match self.spawn_and_probe(candidate) {
+            Ok(info) => {
+                self.mark_healthy(candidate, &info);
+                self.last_known_good = candidate.to_string();
+                self.update_manifest_slot(candidate, true, &info);
+                self.manifest.active_slot = candidate.to_string();
+                self.manifest.last_known_good = candidate.to_string();
+                let _ = self.manifest.save(&self.paths.manifest);
+                self.last_failover = None;
+                self.log(format!(
+                    "slot {} healthy in {} ms; promoted to last-known-good",
+                    candidate, info.probe_ms
+                ));
+                Ok(())
+            }
+            Err(failure) => {
+                self.log(format!(
+                    "slot {} failed 10s health probe after {} ms / {} attempts: {} — rolling back to {}",
+                    candidate, failure.probe_ms, failure.attempts, failure.reason, previous_lkg
+                ));
+                self.manifest
+                    .slots
+                    .entry(candidate.to_string())
+                    .or_insert_with(|| SlotInfo {
+                        installed_at: now(),
+                        ..Default::default()
+                    })
+                    .healthy = false;
+                self.slot = previous_lkg.clone();
+                let failover = FailoverSnapshot {
+                    at: now(),
+                    from_slot: candidate.to_string(),
+                    to_slot: previous_lkg.clone(),
+                    reason: failure.reason.clone(),
+                    probe_ms: failure.probe_ms,
+                    attempts: failure.attempts,
+                };
+                match self.spawn_and_probe(&previous_lkg) {
+                    Ok(info) => {
+                        self.mark_healthy(&previous_lkg, &info);
+                        self.update_manifest_slot(&previous_lkg, true, &info);
+                        self.manifest.active_slot = previous_lkg.clone();
+                        self.manifest.last_known_good = previous_lkg.clone();
+                        let _ = self.manifest.save(&self.paths.manifest);
+                        self.log(format!(
+                            "rollback complete: slot {} healthy in {} ms",
+                            previous_lkg, info.probe_ms
+                        ));
+                    }
+                    Err(second) => {
+                        self.log(format!(
+                            "rollback slot {} also failed: {}",
+                            previous_lkg, second.reason
+                        ));
+                    }
+                }
+                self.last_failover = Some(failover);
+                Ok(())
+            }
+        }
+    }
+
+    fn sysproxy_receipt_owned(&self) -> bool {
+        sysproxy_guard::read_receipt(&self.paths.sysproxy_receipt)
+            .map(|r| r.owned)
+            .unwrap_or(false)
+    }
+
+    fn stop_core(&mut self) {
+        self.delay_runner.cancel_active();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.core_running = false;
+        self.healthy = false;
+    }
+
+    fn refresh_tun_alignment(&mut self) {
+        let alignment = tun::probe_alignment(self.tun_installed, self.tun_service_running);
+        self.tun_service_version = if self.tun_installed {
+            if alignment.installed_version.is_empty() {
+                format!("weir-tun-service-ipc v{}", tun::BUNDLED_TUN_SERVICE_VERSION)
+            } else {
+                alignment.installed_version.clone()
+            }
+        } else {
+            String::new()
+        };
+        self.tun_service_epoch = alignment.epoch;
+        self.tun_service_upgrade_required = alignment.upgrade_required;
+        self.tun_service_alignment = alignment.detail.clone();
+        if alignment.upgrade_required {
+            self.log(format!(
+                "tun service upgrade required: {}",
+                sanitize_text(&alignment.detail)
+            ));
+        }
+    }
+
+    fn maybe_auto_refresh_subscription(&mut self) {
+        if self.subscriptions.is_busy() {
+            return;
+        }
+        if let Some(entry_id) = self.subscriptions.start_auto_refresh(None) {
+            self.log(format!("subscription auto refresh started id={entry_id}"));
+        }
+    }
+
+    fn harvest_worker_events(&mut self) {
+        loop {
+            match self.worker_rx.try_recv() {
+                Ok(WorkerEvent::ProfilePrepared { job, result }) => {
+                    self.profile_apply_inflight = false;
+                    self.finish_profile_job(job, result);
+                }
+                Ok(WorkerEvent::ConfigPrepared { kind, result }) => {
+                    self.config_apply_inflight = false;
+                    self.finish_config_job(kind, result);
+                }
+                Ok(WorkerEvent::TunFinished { kind, result }) => {
+                    self.tun_job_inflight = false;
+                    self.finish_tun_job(kind, result);
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn spawn_profile_worker(&mut self, job: ProfileJob, yaml: String) {
+        let paths = self.paths.clone();
+        let slot_bin = self.slot_bin_path();
+        let cfg = self.pipeline_config(false);
+        let tx = self.worker_tx.clone();
+        let worker_job = job.clone();
+        let spawned = std::thread::Builder::new()
+            .name("weir-profile-preflight".into())
+            .spawn(move || {
+                let result = prepare_profile_text_result(&paths, &slot_bin, &yaml, &cfg);
+                let _ = tx.send(WorkerEvent::ProfilePrepared {
+                    job: worker_job,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_) => self.profile_apply_inflight = true,
+            Err(err) => self.fail_profile_job(job, format!("cannot start profile worker: {err}")),
+        }
+    }
+
+    fn spawn_active_config_worker(&mut self, kind: ConfigJobKind) {
+        if self.config_apply_inflight || self.profile_apply_inflight {
+            return;
+        }
+        let paths = self.paths.clone();
+        let slot_bin = self.slot_bin_path();
+        let cfg = self.pipeline_config(false);
+        let tx = self.worker_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("weir-config-preflight".into())
+            .spawn(move || {
+                let override_path = paths.active_override();
+                let result = prepare_active_text(&paths, &slot_bin, &override_path, &cfg);
+                let _ = tx.send(WorkerEvent::ConfigPrepared { kind, result });
+            });
+        match spawned {
+            Ok(_) => self.config_apply_inflight = true,
+            Err(err) => self.log(format!("cannot start config worker: {err}")),
+        }
+    }
+
+    fn preflight_rejected_message(issue: &ConfigIssueSnapshot) -> String {
+        format!(
+            weir_text!(
+                "mihomo -t 预检未通过：{}；已保留上一份可用配置",
+                "mihomo -t preflight failed: {}; the last-good profile was kept"
+            ),
+            sanitize_text(&issue.summary)
+        )
+    }
+
+    fn fail_profile_job(&mut self, job: ProfileJob, err: String) {
+        match job {
+            ProfileJob::Subscription {
+                job: pending_job, ..
+            } => {
+                self.subscriptions
+                    .record_failure(Some(&pending_job), err.clone());
+                self.log(format!(
+                    "subscription apply failed id={} reason={}",
+                    pending_job.id,
+                    sanitize_text(&err)
+                ));
+            }
+            ProfileJob::LocalImport { .. } => {
+                self.subscriptions.note_error(err.clone());
+                self.log(format!(
+                    "local subscription rejected: {}",
+                    sanitize_text(&err)
+                ));
+            }
+            ProfileJob::Select { id, .. } => {
+                self.subscriptions.note_error(err.clone());
+                self.log(format!(
+                    "subscription switch failed id={id}: {}",
+                    sanitize_text(&err)
+                ));
+            }
+            ProfileJob::DeleteFallback { id, .. } => {
+                self.subscriptions.note_error(err.clone());
+                self.log(format!(
+                    "subscription delete fallback failed id={id}: {}",
+                    sanitize_text(&err)
+                ));
+            }
+        }
+    }
+
+    fn finish_profile_job(&mut self, job: ProfileJob, result: Result<String, ConfigIssueSnapshot>) {
+        if let ProfileJob::Subscription {
+            job: pending_job,
+            fetched,
+            affects_active: false,
+        } = &job
+        {
+            match result {
+                Ok(_) => {
+                    let skipped = fetched.cleaned.skipped_count();
+                    let total = fetched.cleaned.total_proxies;
+                    let id = pending_job.id.clone();
+                    let name_hint = pending_job.name_hint.clone();
+                    let fetched_owned = fetched.clone();
+                    let pending_owned = pending_job.clone();
+                    self.subscriptions
+                        .commit_success(&pending_owned, fetched_owned);
+                    self.bump_revision();
+                    self.log(format!(
+                        "subscription applied id={} name={} nodes={} skipped={} active=false",
+                        id,
+                        sanitize_name(&name_hint),
+                        total,
+                        skipped
+                    ));
+                }
+                Err(issue) => {
+                    let err = Self::preflight_rejected_message(&issue);
+                    self.fail_profile_job(job, err);
+                }
+            }
+            return;
+        }
+        let composed = match result {
+            Ok(composed) => composed,
+            Err(issue) => {
+                let err = Self::preflight_rejected_message(&issue);
+                self.fail_profile_job(job, err);
+                return;
+            }
+        };
+        let yaml = match &job {
+            ProfileJob::Subscription { fetched, .. } => fetched.cleaned.yaml.clone(),
+            ProfileJob::LocalImport { cleaned, .. } => cleaned.yaml.clone(),
+            ProfileJob::Select { yaml, .. } | ProfileJob::DeleteFallback { yaml, .. } => {
+                yaml.clone()
+            }
+        };
+        let profile_path = self.paths.profile_yaml.clone();
+        let previous = fs::read(&profile_path).ok();
+        let previous_last_good = fs::read(&self.paths.last_good_config).ok();
+        let staged = self
+            .paths
+            .run
+            .join(format!("profile.yaml.tmp-{}", std::process::id()));
+        if let Err(err) = fs::write(&staged, yaml.as_bytes()) {
+            let _ = fs::remove_file(&staged);
+            let message = format!(
+                weir_text!("无法暂存新配置：{}", "Cannot stage the new profile: {}"),
+                err
+            );
+            self.fail_profile_job(job, message);
+            return;
+        }
+        if let Err(err) = fs::rename(&staged, &profile_path) {
+            let _ = fs::remove_file(&staged);
+            let message = format!(
+                weir_text!(
+                    "无法替换配置文件：{}",
+                    "Cannot replace the profile file: {}"
+                ),
+                err
+            );
+            self.fail_profile_job(job, message);
+            return;
+        }
+        let _ = crate::tun::protect_private_file(&profile_path);
+        self.last_override_hash = fs::read(self.paths.active_override())
+            .ok()
+            .map(|bytes| hash_bytes(&bytes));
+        self.last_profile_hash = fs::read(&profile_path).ok().map(|bytes| hash_bytes(&bytes));
+        let cfg = self.pipeline_config(self.core_running && self.healthy);
+        let outcome = commit_composed_config(&self.paths, &composed, &cfg);
+        match outcome.issue {
+            Some(issue) => {
+                let summary = sanitize_text(&issue.summary);
+                match previous {
+                    Some(bytes) => {
+                        let _ = fs::write(&profile_path, bytes);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&profile_path);
+                    }
+                }
+                if let Some(bytes) = previous_last_good {
+                    let _ = fs::write(&self.paths.last_good_config, bytes);
+                }
+                let _ = crate::tun::protect_private_file(&profile_path);
+                let _ = crate::tun::protect_private_file(&self.paths.last_good_config);
+                self.last_profile_hash =
+                    fs::read(&profile_path).ok().map(|bytes| hash_bytes(&bytes));
+                self.config.checked_at = now();
+                self.config.duration_ms = outcome.duration_ms.max(1);
+                self.config.seq = self.config.seq.saturating_add(1);
+                self.config.verified = false;
+                self.config.error = Some(issue);
+                let err = format!(
+                    weir_text!(
+                        "热载被内核拒绝：{}；已恢复上一份可用配置",
+                        "Hot reload rejected: {}; the previous profile was restored"
+                    ),
+                    summary
+                );
+                self.fail_profile_job(job, err);
+            }
+            None => {
+                self.config.checked_at = now();
+                self.config.duration_ms = outcome.duration_ms.max(1);
+                self.config.seq = self.config.seq.saturating_add(1);
+                if outcome.hot_reloaded {
+                    self.config.reload_count = self.config.reload_count.saturating_add(1);
+                }
+                self.config.verified = true;
+                self.config.error = None;
+                self.config.last_good_at = now();
+                self.bump_revision();
+                if self.delay_runner.cancel_active() {
+                    self.log("active delay test cancelled after config reload");
+                }
+                self.log(format!(
+                    "config verified in {} ms (hot_reloaded={})",
+                    self.config.duration_ms, outcome.hot_reloaded
+                ));
+                if self.tun_enabled && self.tun_active_owner && outcome.hot_reloaded {
+                    self.sync_tun_runtime_best_effort();
+                }
+                self.complete_profile_job(job);
+            }
+        }
+    }
+
+    fn complete_profile_job(&mut self, job: ProfileJob) {
+        match job {
+            ProfileJob::Subscription { job, fetched, .. } => {
+                let skipped = fetched.cleaned.skipped_count();
+                let total = fetched.cleaned.total_proxies;
+                let id = job.id.clone();
+                let name = sanitize_name(&job.name_hint);
+                self.subscriptions.commit_success(&job, fetched);
+                self.bump_revision();
+                self.log(format!(
+                    "subscription applied id={} name={} nodes={} skipped={} active=true",
+                    id, name, total, skipped
+                ));
+            }
+            ProfileJob::LocalImport {
+                name,
+                raw_yaml,
+                cleaned,
+            } => {
+                if let Err(err) = self.subscriptions.commit_local(&name, &raw_yaml, &cleaned) {
+                    self.subscriptions
+                        .note_error(format!("cannot persist local profile: {err}"));
+                    self.log(format!(
+                        "local subscription persist failed: {}",
+                        sanitize_text(&err)
+                    ));
+                } else {
+                    self.bump_revision();
+                    self.log(format!(
+                        "local subscription applied nodes={} skipped={}",
+                        cleaned.total_proxies,
+                        cleaned.skipped_nodes.len()
+                    ));
+                }
+            }
+            ProfileJob::Select { id, .. } => {
+                self.subscriptions.commit_select(&id);
+                self.bump_revision();
+                self.log(format!("subscription switched id={id}"));
+            }
+            ProfileJob::DeleteFallback { id, .. } => {
+                self.bump_revision();
+                self.log(format!("subscription deleted id={id}"));
+            }
+        }
+    }
+
+    fn finish_config_job(
+        &mut self,
+        kind: ConfigJobKind,
+        result: Result<String, ConfigIssueSnapshot>,
+    ) {
+        match result {
+            Err(issue) => {
+                self.config.checked_at = now();
+                self.config.duration_ms = 1;
+                self.config.seq = self.config.seq.saturating_add(1);
+                self.config.verified = false;
+                self.log(format!(
+                    "config rejected at {}:{}:{}: {} — previous healthy config stays active",
+                    issue.file, issue.line, issue.column, issue.summary
+                ));
+                self.config.error = Some(issue);
+            }
+            Ok(composed) => {
+                let cfg = self.pipeline_config(self.core_running && self.healthy);
+                let outcome = commit_composed_config(&self.paths, &composed, &cfg);
+                self.config.checked_at = now();
+                self.config.duration_ms = outcome.duration_ms.max(1);
+                self.config.seq = self.config.seq.saturating_add(1);
+                match outcome.issue {
+                    Some(issue) => {
+                        self.config.verified = false;
+                        self.log(format!(
+                            "config rejected at {}:{}:{}: {} — previous healthy config stays active",
+                            issue.file, issue.line, issue.column, issue.summary
+                        ));
+                        self.config.error = Some(issue);
+                    }
+                    None => {
+                        if outcome.hot_reloaded {
+                            self.config.reload_count = self.config.reload_count.saturating_add(1);
+                        }
+                        self.config.verified = true;
+                        self.config.error = None;
+                        self.config.last_good_at = now();
+                        self.bump_revision();
+                        if self.delay_runner.cancel_active() {
+                            self.log("active delay test cancelled after background config reload");
+                        }
+                        let label = match kind {
+                            ConfigJobKind::Watch => "config verified in background",
+                            ConfigJobKind::AfterDelete => {
+                                "config verified after subscription delete"
+                            }
+                        };
+                        self.log(format!(
+                            "{label}: {} ms (hot_reloaded={})",
+                            self.config.duration_ms, outcome.hot_reloaded
+                        ));
+                        if self.tun_enabled && self.tun_active_owner && outcome.hot_reloaded {
+                            self.sync_tun_runtime_best_effort();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_tun_job(&mut self, kind: TunJobKind, result: Result<String, TunError>) {
+        match kind {
+            TunJobKind::Install | TunJobKind::Update => match result {
+                Ok(detail) => {
+                    let scm = tun::scm_state();
+                    self.tun_installed = scm.installed;
+                    self.tun_service_running = scm.running;
+                    let (ready, wd) = tun::wintun_self_check(&self.slot_bin_path());
+                    self.tun_wintun_ready = ready;
+                    self.tun_wintun_detail = wd;
+                    self.tun_last_error.clear();
+                    self.refresh_tun_alignment();
+                    self.log(format!(
+                        "tun service {}: {detail}",
+                        if kind == TunJobKind::Update {
+                            "updated"
+                        } else {
+                            "installed"
+                        }
+                    ));
+                    self.bump_revision();
+                }
+                Err(err) => {
+                    self.tun_last_error = err.message.clone();
+                    self.log(format!(
+                        "tun service {} failed: {} ({})",
+                        if kind == TunJobKind::Update {
+                            "update"
+                        } else {
+                            "install"
+                        },
+                        err.message,
+                        err.code
+                    ));
+                    self.bump_revision();
+                }
+            },
+            TunJobKind::Uninstall => match result {
+                Ok(detail) => {
+                    self.tun_installed = false;
+                    self.tun_service_running = false;
+                    self.tun_core_pid = None;
+                    self.tun_active_owner = false;
+                    self.tun_last_error.clear();
+                    self.log(format!("tun service uninstalled: {detail}"));
+                    self.bump_revision();
+                }
+                Err(err) => {
+                    self.tun_last_error = err.message.clone();
+                    self.log(format!(
+                        "tun service uninstall failed: {} ({})",
+                        err.message, err.code
+                    ));
+                    self.bump_revision();
+                }
+            },
+        }
+    }
+
+    fn check_core_watchdog(&mut self) {
+        if self.shutdown_requested || self.tun_enabled {
+            return;
+        }
+        if let Some(child) = self.child.as_mut() {
+            let exited = child.try_wait().ok().flatten();
+            if let Some(status) = exited {
+                self.child = None;
+                self.core_running = false;
+                self.healthy = false;
+                self.log(format!(
+                    "watchdog: mihomo exited unexpectedly ({status}); healthy=false"
+                ));
+                self.core_restart_attempts = 0;
+                self.next_core_restart_at = Some(Instant::now());
+                self.core_watchdog_failed = false;
+            }
+        }
+        if self.core_watchdog_failed {
+            return;
+        }
+        if let Some(due) = self.next_core_restart_at
+            && Instant::now() >= due
+        {
+            self.watchdog_restart_core();
+        }
+    }
+
+    fn watchdog_restart_core(&mut self) {
+        if self.core_restart_attempts >= CORE_RESTART_MAX_ATTEMPTS {
+            self.handle_core_restart_exhausted();
+            return;
+        }
+        self.next_core_restart_at = None;
+        self.core_restart_attempts = self.core_restart_attempts.saturating_add(1);
+        let slot = if self.paths.slot_binary_resolved(&self.slot).exists() {
+            self.slot.clone()
+        } else {
+            self.last_known_good.clone()
+        };
+        self.log(format!(
+            "watchdog: restarting core attempt {}/{} slot={slot}",
+            self.core_restart_attempts, CORE_RESTART_MAX_ATTEMPTS
+        ));
+        match self.spawn_and_probe(&slot) {
+            Ok(info) => {
+                self.mark_healthy(&slot, &info);
+                self.update_manifest_slot(&slot, true, &info);
+                self.bump_revision();
+                if self.mode == "global" {
+                    self.sync_global_selector_for_stage("watchdog restart");
+                }
+                self.log(format!(
+                    "watchdog: core restarted slot={slot} in {} ms",
+                    info.probe_ms
+                ));
+            }
+            Err(failure) => {
+                self.log(format!(
+                    "watchdog: core restart attempt {}/{} failed: {}",
+                    self.core_restart_attempts, CORE_RESTART_MAX_ATTEMPTS, failure.reason
+                ));
+                if self.core_restart_attempts >= CORE_RESTART_MAX_ATTEMPTS {
+                    self.handle_core_restart_exhausted();
+                } else {
+                    let delay = Duration::from_secs(1 << (self.core_restart_attempts - 1));
+                    self.next_core_restart_at = Some(Instant::now() + delay);
+                }
+            }
+        }
+    }
+
+    fn handle_core_restart_exhausted(&mut self) {
+        if self.core_watchdog_failed {
+            return;
+        }
+        self.core_watchdog_failed = true;
+        self.next_core_restart_at = None;
+        self.healthy = false;
+        self.core_running = false;
+        self.log(
+            "watchdog: core is unavailable after bounded restarts; restoring system proxy and reporting offline",
+        );
+        match sysproxy_guard::restore_from_receipt_for_port(
+            &self.paths.sysproxy_receipt,
+            Some(self.runtime.mixed_port),
+        ) {
+            Ok(outcome) => self.log(format!(
+                "watchdog: system proxy reconciliation: {}",
+                outcome.detail
+            )),
+            Err(err) => self.log(format!("watchdog: system proxy restore failed: {err}")),
+        }
+        self.bump_revision();
+    }
+
+    fn harvest_subscription(&mut self) {
+        if self.profile_apply_inflight {
+            return;
+        }
+        let Some(outcome) = self.subscriptions.poll() else {
+            return;
+        };
+        match outcome.result {
+            Ok(fetched) => {
+                let affects_active = outcome.job.kind == crate::subscription::JobKind::Add
+                    || self.subscriptions.active_id() == outcome.job.id
+                    || self.subscriptions.active_id().is_empty();
+                let worker_yaml = fetched.cleaned.yaml.clone();
+                let job = ProfileJob::Subscription {
+                    job: outcome.job,
+                    fetched,
+                    affects_active,
+                };
+                self.spawn_profile_worker(job, worker_yaml);
+            }
+            Err(err) => {
+                self.subscriptions
+                    .record_failure(Some(&outcome.job), err.clone());
+                self.log(format!(
+                    "subscription fetch failed id={} reason={}",
+                    outcome.job.id,
+                    sanitize_text(&err)
+                ));
+            }
+        }
+    }
+
+    fn harvest_delay_completions(&mut self) {
+        while let Some(event) = self.delay_runner.take_completion() {
+            self.bump_revision();
+            self.log(format!(
+                "delay test finished generation={} done={}/{} cancelled={}",
+                event.generation, event.done, event.total, event.cancelled
+            ));
+        }
+    }
+
+    fn snapshot(&self) -> SupervisorSnapshot {
+        let override_path = self.paths.active_override();
+        SupervisorSnapshot {
+            contract: CONTRACT_VERSION,
+            revision: self.revision,
+            supervisor_pid: std::process::id(),
+            core_running: self.core_running,
+            healthy: self.healthy,
+            meta: self.meta,
+            version: self.version.clone(),
+            slot: self.slot.clone(),
+            last_known_good: self.last_known_good.clone(),
+            mixed_port: self.runtime.mixed_port,
+            api_port: self.runtime.api_port,
+            mode: self.mode.clone(),
+            override_path: override_path.display().to_string(),
+            effective_path: self.paths.effective_config.display().to_string(),
+            config: self.config.clone(),
+            system_proxy: sysproxy_guard::snapshot(
+                &self.paths.sysproxy_receipt,
+                self.sysproxy_recovered,
+            ),
+            last_failover: self.last_failover.clone(),
+            started_at: self.started_at.clone(),
+            updated_at: now(),
+            profile_path: self
+                .paths
+                .active_profile()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            tun: self.tun_snapshot(),
+            paused_takeover: self
+                .paused_takeover
+                .remembered()
+                .map(|mode| mode.as_str().to_string()),
+            data: {
+                let mut data = self
+                    .collector
+                    .as_ref()
+                    .map(|c| c.snapshot())
+                    .unwrap_or_default();
+                data.delay_test = self.delay_runner.snapshot();
+                data
+            },
+            subscriptions: self.subscriptions.snapshot(),
+            app_whitelist: app_whitelist::load_for(&self.paths).snapshot(),
+        }
+    }
+
+    fn snapshot_value(&self) -> Value {
+        serde_json::to_value(self.snapshot()).unwrap_or(Value::Null)
+    }
+
+    fn log(&self, message: impl AsRef<str>) {
+        let clean = weir_diagnostics::redact_text(message.as_ref());
+        let line = format!("[{}] {}\n", now(), clean);
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.paths.supervisor_log)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn ui_token(&self) -> &str {
+        &self.ui_token
+    }
+
+    pub fn control_port(&self) -> u16 {
+        self.control_port
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(job) = self.child_job.take() {
+            child_job::close(job);
+        }
+    }
+}
+
+fn save_runtime_config(paths: &RuntimePaths, cfg: &RuntimeConfig) -> Result<(), String> {
+    let tmp = paths.runtime_file.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    {
+        let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    let _ = crate::tun::protect_private_file(&tmp);
+    fs::rename(&tmp, &paths.runtime_file).map_err(|e| e.to_string())?;
+    let _ = crate::tun::protect_private_file(&paths.runtime_file);
+    Ok(())
+}
+
+fn load_or_create_runtime(paths: &RuntimePaths) -> Result<RuntimeConfig, String> {
+    if let Ok(bytes) = fs::read(&paths.runtime_file)
+        && let Ok(mut cfg) = serde_json::from_slice::<RuntimeConfig>(&bytes)
+        && cfg.mixed_port > 0
+        && cfg.api_port > 0
+        && cfg.mixed_port != cfg.api_port
+        && is_lower_hex_64(&cfg.secret)
+    {
+        cfg.secret = random_secret_hex();
+        save_runtime_config(paths, &cfg)?;
+        return Ok(cfg);
+    }
+    let mixed_port = pick_free_port()?;
+    let mut api_port = pick_free_port()?;
+    let mut guard = 0;
+    while api_port == mixed_port && guard < 8 {
+        api_port = pick_free_port()?;
+        guard += 1;
+    }
+    let cfg = RuntimeConfig {
+        mixed_port,
+        api_port,
+        secret: random_secret_hex(),
+    };
+    save_runtime_config(paths, &cfg)?;
+    Ok(cfg)
+}
+
+fn load_or_bootstrap_manifest(paths: &RuntimePaths) -> Result<Manifest, String> {
+    if let Ok(bytes) = fs::read(&paths.manifest)
+        && let Ok(mut manifest) = serde_json::from_slice::<Manifest>(&bytes)
+    {
+        if manifest.slots.is_empty() {
+            for slot in ["slot-a", "slot-b"] {
+                if paths.slot_binary_resolved(slot).exists() {
+                    manifest.slots.insert(
+                        slot.to_string(),
+                        SlotInfo {
+                            installed_at: now(),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        if !paths.slot_binary_resolved(&manifest.active_slot).exists() {
+            if paths.slot_binary_resolved("slot-a").exists() {
+                manifest.active_slot = "slot-a".to_string();
+            } else if paths.slot_binary_resolved("slot-b").exists() {
+                manifest.active_slot = "slot-b".to_string();
+            }
+        }
+        if !paths
+            .slot_binary_resolved(&manifest.last_known_good)
+            .exists()
+        {
+            manifest.last_known_good = manifest.active_slot.clone();
+        }
+        return Ok(manifest);
+    }
+    let active = if paths.slot_binary_resolved("slot-a").exists() {
+        "slot-a"
+    } else if paths.slot_binary_resolved("slot-b").exists() {
+        "slot-b"
+    } else {
+        "slot-a"
+    };
+    let mut slots = BTreeMap::new();
+    for slot in ["slot-a", "slot-b"] {
+        if paths.slot_binary_resolved(slot).exists() {
+            slots.insert(
+                slot.to_string(),
+                SlotInfo {
+                    version: String::new(),
+                    meta: false,
+                    installed_at: now(),
+                    healthy: false,
+                },
+            );
+        }
+    }
+    let manifest = Manifest {
+        contract: CONTRACT_VERSION,
+        active_slot: active.to_string(),
+        last_known_good: active.to_string(),
+        slots,
+        updated_at: now(),
+    };
+    let tmp = paths.manifest.with_extension("json.tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &paths.manifest).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+fn param_str(params: &Value, key: &str) -> Result<Option<String>, &'static str> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err("parameter must be a string"),
+    }
+}
+
+fn param_u64(params: &Value, key: &str) -> Result<Option<u64>, &'static str> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or("parameter must be a non-negative integer"),
+    }
+}
+
+fn param_bool(params: &Value, key: &str) -> Result<Option<bool>, &'static str> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err("parameter must be a boolean"),
+    }
+}
+
+fn issue_json(issue: &ConfigIssueSnapshot) -> Value {
+    json!({
+        "file": sanitize_external(&issue.file, 96),
+        "line": issue.line,
+        "column": issue.column,
+        "summary": sanitize_text(&issue.summary),
+        "detail": sanitize_rule(&issue.detail),
+    })
+}
+
+fn audit_subject(op: &str, params: &Value) -> String {
+    match op {
+        "set_mode" => params
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "set_system_proxy" => {
+            if params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            }
+        }
+        "select_proxy" => params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "test_delays" => match params.get("names").and_then(Value::as_array) {
+            Some(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .take(4)
+                .collect::<Vec<_>>()
+                .join(","),
+            None => {
+                if params.get("active").and_then(Value::as_bool) == Some(true) {
+                    "active".to_string()
+                } else {
+                    "all".to_string()
+                }
+            }
+        },
+        "connection_close" => params
+            .get("handle")
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "config_patch" => match params.get("partial").and_then(Value::as_object) {
+            Some(map) => format!(
+                "override.json keys={}",
+                map.keys().take(8).cloned().collect::<Vec<_>>().join(",")
+            ),
+            None => "override.json".to_string(),
+        },
+        "revalidate_config" => "override.json".to_string(),
+        "set_tun_enabled" => {
+            if params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            }
+        }
+        "diagnostics_export" => "diagnostics".to_string(),
+        "subscription_add" => "[redacted-url]".to_string(),
+        "subscription_import_yaml" => params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("local-profile")
+            .to_string(),
+        "app_whitelist_set" => "app-whitelist".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn connection_handle(raw_id: &str) -> String {
+    let digest = Sha256::digest(raw_id.as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("conn_{hex}")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn merge_patch(target: &mut Value, patch: &Value) {
+    let Value::Object(patch_map) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    if let Some(target_map) = target.as_object_mut() {
+        for (key, value) in patch_map {
+            if value.is_null() {
+                target_map.remove(key);
+            } else if let Some(existing) = target_map.get_mut(key) {
+                merge_patch(existing, value);
+            } else {
+                target_map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+fn diff_keys(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    for (key, value) in after {
+        match before.get(key) {
+            None => added.push(key.clone()),
+            Some(old) if old != value => changed.push(key.clone()),
+            Some(_) => {}
+        }
+    }
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            removed.push(key.clone());
+        }
+    }
+    added.sort();
+    removed.sort();
+    changed.sort();
+    (added, removed, changed)
+}
+
+fn read_control_line(stream: &mut TcpStream) -> Result<String, String> {
+    let deadline = Instant::now() + CONTROL_READ_TIMEOUT;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("control request read timeout".to_string());
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|err| err.to_string())?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let received = chunk.get(..n).unwrap_or(&[]);
+                if let Some(pos) = received.iter().position(|byte| *byte == b'\n') {
+                    if buf.len().saturating_add(pos + 1) > CONTROL_MAX_LINE {
+                        return Err("control request line too large".to_string());
+                    }
+                    buf.extend_from_slice(received.get(..=pos).unwrap_or(&[]));
+                    break;
+                }
+                buf.extend_from_slice(received);
+                if buf.len() > CONTROL_MAX_LINE {
+                    return Err("control request line too large".to_string());
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err("control request read timeout".to_string());
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    if buf.len() > CONTROL_MAX_LINE {
+        return Err("control request line too large".to_string());
+    }
+    String::from_utf8(buf).map_err(|_| "control request is not valid UTF-8".to_string())
+}
+
+fn write_line(mut stream: TcpStream, response: &RpcResponse) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(response).unwrap_or_else(|_| "{}".to_string());
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use weir_contract::{rpc_call, rpc_call_from};
+
+    #[test]
+    fn core_go_runtime_env_defaults_and_respects_explicit_overrides() {
+        assert_eq!(CORE_DEFAULT_GOGC, "25");
+        assert_eq!(CORE_DEFAULT_GOMEMLIMIT, "40MiB");
+        assert_eq!(
+            core_go_runtime_env(|_| None),
+            vec![
+                ("GOGC", CORE_DEFAULT_GOGC),
+                ("GOMEMLIMIT", CORE_DEFAULT_GOMEMLIMIT)
+            ]
+        );
+        // Overriding only one variable keeps the default for the other.
+        assert_eq!(
+            core_go_runtime_env(|key| { (key == "GOGC").then(|| OsString::from("100")) }),
+            vec![("GOMEMLIMIT", CORE_DEFAULT_GOMEMLIMIT)]
+        );
+        assert_eq!(
+            core_go_runtime_env(|key| { (key == "GOMEMLIMIT").then(|| OsString::from("128MiB")) }),
+            vec![("GOGC", CORE_DEFAULT_GOGC)]
+        );
+        // Explicit values, including `off`, are passed through untouched.
+        assert!(
+            core_go_runtime_env(|key| Some(OsString::from(if key == "GOGC" {
+                "off"
+            } else {
+                "256MiB"
+            })))
+            .is_empty()
+        );
+        // Blank environment values are treated as unset.
+        assert_eq!(
+            core_go_runtime_env(|key| Some(OsString::from(if key == "GOGC" {
+                "   "
+            } else {
+                "256MiB"
+            }))),
+            vec![("GOGC", CORE_DEFAULT_GOGC)]
+        );
+    }
+
+    #[test]
+    fn merge_patch_merges_objects_deletes_null_and_replaces_scalars() {
+        let mut target =
+            json!({"dns": {"enable": true, "listen": "0.0.0.0:53"}, "rules": ["MATCH,DIRECT"]});
+        merge_patch(
+            &mut target,
+            &json!({"dns": {"enable": false}, "rules": ["MATCH,Proxy"], "sniffer": {"enable": true}}),
+        );
+        assert_eq!(target["dns"]["enable"], false);
+        assert_eq!(target["dns"]["listen"], "0.0.0.0:53");
+        assert_eq!(target["rules"], json!(["MATCH,Proxy"]));
+        assert_eq!(target["sniffer"]["enable"], true);
+        merge_patch(&mut target, &json!({"sniffer": null}));
+        assert!(target.get("sniffer").is_none());
+    }
+
+    #[test]
+    fn connection_handle_is_opaque_and_stable() {
+        let raw = "b3c36443-c925-423f-adf4-30eb2833f115";
+        let handle = connection_handle(raw);
+        assert!(handle.starts_with("conn_"));
+        assert_eq!(handle.len(), 5 + 16);
+        assert!(!handle.contains(raw));
+        assert_eq!(handle, connection_handle(raw));
+        assert_ne!(handle, connection_handle("another-id"));
+    }
+
+    #[test]
+    fn adopted_tun_core_skips_redundant_hot_reload() {
+        assert!(!hot_reload_allowed(false, true, true));
+        assert!(hot_reload_allowed(true, true, true));
+        assert!(!hot_reload_allowed(true, false, true));
+        assert!(!hot_reload_allowed(true, true, false));
+    }
+
+    #[test]
+    fn saved_mode_defaults_to_rule_and_accepts_known_modes() {
+        assert_eq!(saved_mode_or_rule(None), "rule");
+        assert_eq!(saved_mode_or_rule(Some("")), "rule");
+        assert_eq!(saved_mode_or_rule(Some("bogus")), "rule");
+        assert_eq!(saved_mode_or_rule(Some("global")), "global");
+        assert_eq!(saved_mode_or_rule(Some("GLOBAL\n")), "global");
+        assert_eq!(saved_mode_or_rule(Some("direct")), "direct");
+    }
+
+    #[test]
+    fn classify_op_gates_dry_run_separately_from_apply() {
+        assert_eq!(classify_op("node_list", &json!({})), OpAccess::Read);
+        assert_eq!(
+            classify_op("config_patch", &json!({"dry_run": true})),
+            OpAccess::Preflight
+        );
+        assert_eq!(
+            classify_op("config_patch", &json!({"dry_run": false})),
+            OpAccess::Write
+        );
+        assert_eq!(classify_op("config_patch", &json!({})), OpAccess::Write);
+        assert_eq!(
+            classify_op("diagnostics_export", &json!({})),
+            OpAccess::Export
+        );
+        assert!(maintenance_op("switch_slot"));
+        assert!(maintenance_op("snapshot"));
+        assert!(!maintenance_op("set_mode"));
+    }
+
+    #[derive(Default)]
+    struct FakeApiStats {
+        delays: AtomicUsize,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    fn fake_api_handle_conn(mut stream: TcpStream, delay_ms: u64, stats: Arc<FakeApiStats>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    if buf.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let first = head.lines().next().unwrap_or("");
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut have = buf.len().saturating_sub(header_end);
+        while have < content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => have += n,
+                Err(_) => break,
+            }
+        }
+        let is_delay = method == "GET" && path.starts_with("/proxies/") && path.contains("/delay");
+        if is_delay {
+            stats.delays.fetch_add(1, Ordering::Relaxed);
+            let now = stats.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            stats.max_in_flight.fetch_max(now, Ordering::AcqRel);
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            stats.in_flight.fetch_sub(1, Ordering::AcqRel);
+            let body = "{\"delay\":42}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        } else {
+            let response =
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(response.as_bytes());
+        }
+        let _ = stream.flush();
+    }
+
+    fn spawn_fake_mihomo_api(
+        delay_ms: u64,
+    ) -> (
+        u16,
+        Arc<FakeApiStats>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake core api");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake api");
+        let port = listener.local_addr().expect("fake api addr").port();
+        let stats = Arc::new(FakeApiStats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stats = stats.clone();
+        let thread_stop = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("fake-mihomo-api".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let stats = thread_stats.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("fake-mihomo-conn".into())
+                                .spawn(move || fake_api_handle_conn(stream, delay_ms, stats));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn fake api");
+        (port, stats, stop, handle)
+    }
+
+    fn build_stress_supervisor(home: &Path, api_port: u16, control_port: u16) -> Supervisor {
+        let paths = RuntimePaths::new(home.to_path_buf());
+        paths.ensure_dirs().expect("ensure runtime dirs");
+        fs::write(&paths.override_json, "{\n}\n").expect("write override");
+        let override_hash = hash_bytes(&fs::read(&paths.override_json).expect("read override"));
+        let mixed_port = if api_port == u16::MAX {
+            1
+        } else {
+            api_port + 1
+        };
+        let runtime = RuntimeConfig {
+            mixed_port,
+            api_port,
+            secret: "stress-secret".to_string(),
+        };
+        let manifest = Manifest {
+            contract: CONTRACT_VERSION,
+            active_slot: "slot-a".to_string(),
+            last_known_good: "slot-a".to_string(),
+            slots: BTreeMap::new(),
+            updated_at: now(),
+        };
+        let config = ConfigStatusSnapshot {
+            verified: true,
+            checked_at: now(),
+            duration_ms: 1,
+            error: None,
+            last_good_at: now(),
+            seq: 1,
+            reload_count: 0,
+        };
+        let subscriptions = SubscriptionManager::new(&paths);
+        let (worker_tx, worker_rx) = channel();
+        Supervisor {
+            paths,
+            runtime,
+            manifest,
+            child: None,
+            core_running: true,
+            healthy: true,
+            meta: true,
+            version: "v1.19.35".to_string(),
+            slot: "slot-a".to_string(),
+            last_known_good: "slot-a".to_string(),
+            mode: "rule".to_string(),
+            config,
+            last_failover: None,
+            sysproxy_recovered: false,
+            last_override_hash: Some(override_hash),
+            last_profile_hash: None,
+            collector: None,
+            delay_url: "http://127.0.0.1/generate_204".to_string(),
+            delay_runner: DelayTestRunner::new(),
+            subscriptions,
+            tun_service_version: String::new(),
+            tun_service_epoch: 0,
+            tun_service_upgrade_required: false,
+            tun_service_alignment: String::new(),
+            started_at: now(),
+            token: "stress-cli-token".to_string(),
+            ui_token: "stress-token".to_string(),
+            control_port,
+            shutdown_requested: false,
+            last_watch: Instant::now(),
+            revision: 0,
+            worker_tx,
+            worker_rx,
+            profile_apply_inflight: false,
+            config_apply_inflight: false,
+            tun_job_inflight: false,
+            core_restart_attempts: 0,
+            next_core_restart_at: None,
+            core_watchdog_failed: false,
+            tun_enabled: false,
+            tun_installed: false,
+            tun_service_running: false,
+            tun_core_pid: None,
+            tun_active_owner: false,
+            tun_wintun_ready: false,
+            tun_wintun_detail: String::new(),
+            tun_last_error: String::new(),
+            paused_takeover: PauseTakeoverMemory::default(),
+            last_tun_state_poll: Instant::now(),
+            #[cfg(target_os = "windows")]
+            child_job: None,
+        }
+    }
+
+    #[test]
+    fn delay_test_300_nodes_never_blocks_control_rpcs() {
+        const PROBE_MS: u64 = 60;
+        let (api_port, stats, stop_api, api_thread) = spawn_fake_mihomo_api(PROBE_MS);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind control listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let control_port = listener.local_addr().expect("control addr").port();
+        let home = std::env::temp_dir().join(format!(
+            "weir-delay-stress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sup = build_stress_supervisor(&home, api_port, control_port);
+        let sup_thread = std::thread::Builder::new()
+            .name("stress-supervisor".into())
+            .spawn(move || sup.run(listener))
+            .expect("spawn supervisor");
+
+        let mut seq = 1u64;
+        let mut call = |op: &str, params: Value, timeout_ms: u64| -> (f64, RpcResponse) {
+            let t = Instant::now();
+            let response = rpc_call(
+                control_port,
+                "stress-token",
+                seq,
+                op,
+                params,
+                Duration::from_millis(timeout_ms),
+            )
+            .unwrap_or_else(|err| panic!("rpc {op} failed: {err}"));
+            seq += 1;
+            (t.elapsed().as_secs_f64() * 1000.0, response)
+        };
+
+        let names: Vec<String> = (0..300).map(|ix| format!("node-{ix:03}")).collect();
+        let started = Instant::now();
+        let (accept_ms, accepted) = call(
+            "test_delays",
+            json!({ "names": names, "url": "http://127.0.0.1/generate_204" }),
+            4_000,
+        );
+        assert!(accepted.ok, "test_delays rejected: {:?}", accepted.error);
+        assert_eq!(accepted.data["accepted"], json!(true));
+        assert_eq!(accepted.data["total"], json!(300));
+        let generation = accepted
+            .data
+            .get("generation")
+            .and_then(Value::as_u64)
+            .expect("generation");
+        assert!(
+            accept_ms < 250.0,
+            "test_delays acceptance blocked for {accept_ms:.2} ms"
+        );
+
+        let mut snapshot_ms = Vec::new();
+        let mut select_ms = Vec::new();
+        let mut mode_ms = Vec::new();
+        let mut saw_running_snapshot = false;
+        for round in 0..6 {
+            let (ms, snap) = call("snapshot", json!({}), 2_000);
+            assert!(snap.ok);
+            snapshot_ms.push(ms);
+            let delay = &snap.data["data"]["delay_test"];
+            if delay["generation"].as_u64() == Some(generation)
+                && delay["running"].as_bool() == Some(true)
+            {
+                saw_running_snapshot = true;
+            }
+            let (ms, selected) = call(
+                "select_proxy",
+                json!({ "group": "PROXY", "name": format!("node-{:03}", round * 7 + 1) }),
+                4_000,
+            );
+            assert!(selected.ok, "select_proxy failed: {:?}", selected.error);
+            select_ms.push(ms);
+            let mode = if round % 2 == 0 { "direct" } else { "rule" };
+            let (ms, switched) = call("set_mode", json!({ "mode": mode }), 4_000);
+            assert!(switched.ok, "set_mode failed: {:?}", switched.error);
+            mode_ms.push(ms);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_running_snapshot,
+            "control RPCs did not overlap the running batch"
+        );
+
+        let mut status_ms = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let final_status = loop {
+            let (ms, status) = call("test_delays_status", json!({}), 2_000);
+            assert!(status.ok, "status failed: {:?}", status.error);
+            status_ms.push(ms);
+            let same_generation = status.data["generation"].as_u64() == Some(generation);
+            if same_generation && status.data["running"].as_bool() == Some(false) {
+                break status.data;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "300-node batch did not finish in time"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        let elapsed = started.elapsed();
+        assert_eq!(final_status["total"], json!(300));
+        assert_eq!(final_status["done"], json!(300));
+        assert_eq!(final_status["cancelled"], json!(false));
+        let results = final_status["results"].as_object().expect("results map");
+        assert_eq!(results.len(), 300);
+        assert_eq!(results["node-000"], json!(42));
+        assert_eq!(results["node-299"], json!(42));
+        let batch_seq = final_status["batch_seq"].as_u64().unwrap_or(0);
+        assert!(
+            (1..40).contains(&batch_seq),
+            "expected coalesced batches, got batch_seq={batch_seq}"
+        );
+        assert!(
+            final_status["revision"].as_u64().unwrap_or(0) >= 1,
+            "completed batch must bump revision"
+        );
+        assert_eq!(stats.delays.load(Ordering::Relaxed), 300);
+        let peak = stats.max_in_flight.load(Ordering::Acquire);
+        assert!(
+            (2..=delay_test::DELAY_TEST_CONCURRENCY).contains(&peak),
+            "bounded probe concurrency violated: peak={peak}"
+        );
+        for (label, values) in [
+            ("snapshot", &snapshot_ms),
+            ("select_proxy", &select_ms),
+            ("set_mode", &mode_ms),
+            ("status", &status_ms),
+        ] {
+            let max = values.iter().cloned().fold(0.0_f64, f64::max);
+            let avg = values.iter().sum::<f64>() / values.len() as f64;
+            println!(
+                "[delay-stress] {label}: calls={} avg_ms={avg:.2} max_ms={max:.2}",
+                values.len()
+            );
+            assert!(
+                max < 250.0,
+                "{label} RPC blocked during batch: max {max:.2} ms"
+            );
+        }
+        println!(
+            "[delay-stress] 300 nodes done in {} ms, accept_ms={accept_ms:.2}, peak_probe_concurrency={peak}, batch_seq={batch_seq}",
+            elapsed.as_millis()
+        );
+
+        let (_, after) = call("snapshot", json!({}), 2_000);
+        assert!(after.ok);
+        assert_eq!(after.data["data"]["delay_test"]["running"], json!(false));
+        assert_eq!(after.data["data"]["delay_test"]["done"], json!(300));
+
+        let (_, shutdown) = call("shutdown", json!({}), 2_000);
+        assert!(shutdown.ok);
+        sup_thread.join().expect("join supervisor");
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn control_credentials_separate_ui_and_cli_sources() {
+        let (api_port, _stats, stop_api, api_thread) = spawn_fake_mihomo_api(1);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind control listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let control_port = listener.local_addr().expect("control addr").port();
+        let home = std::env::temp_dir().join(format!(
+            "weir-token-isolation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sup = build_stress_supervisor(&home, api_port, control_port);
+        let sup_thread = std::thread::Builder::new()
+            .name("token-isolation-supervisor".into())
+            .spawn(move || sup.run(listener))
+            .expect("spawn supervisor");
+
+        let cli_as_ui = rpc_call_from(
+            control_port,
+            "stress-cli-token",
+            1,
+            "snapshot",
+            json!({}),
+            Duration::from_secs(2),
+            "ui",
+        )
+        .expect("rpc");
+        assert!(!cli_as_ui.ok);
+        assert_eq!(
+            cli_as_ui.error.as_ref().map(|e| e.code.as_str()),
+            Some("UNAUTHORIZED")
+        );
+
+        let ui_as_cli = rpc_call_from(
+            control_port,
+            "stress-token",
+            2,
+            "snapshot",
+            json!({}),
+            Duration::from_secs(2),
+            "cli",
+        )
+        .expect("rpc");
+        assert!(!ui_as_cli.ok);
+        assert_eq!(
+            ui_as_cli.error.as_ref().map(|e| e.code.as_str()),
+            Some("UNAUTHORIZED")
+        );
+
+        let internal = rpc_call_from(
+            control_port,
+            "stress-cli-token",
+            3,
+            "snapshot",
+            json!({}),
+            Duration::from_secs(2),
+            "internal",
+        )
+        .expect("rpc");
+        assert!(internal.ok);
+
+        let ui_ok = rpc_call_from(
+            control_port,
+            "stress-token",
+            4,
+            "snapshot",
+            json!({}),
+            Duration::from_secs(2),
+            "ui",
+        )
+        .expect("rpc");
+        assert!(ui_ok.ok);
+
+        let shutdown = rpc_call_from(
+            control_port,
+            "stress-token",
+            5,
+            "shutdown",
+            json!({}),
+            Duration::from_secs(2),
+            "ui",
+        )
+        .expect("rpc");
+        assert!(shutdown.ok);
+        sup_thread.join().expect("join supervisor");
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn watchdog_marks_core_unhealthy_and_schedules_bounded_restart() {
+        let home = std::env::temp_dir().join(format!(
+            "weir-watchdog-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy child");
+        sup.child = Some(child);
+        sup.core_running = true;
+        sup.healthy = true;
+        std::thread::sleep(Duration::from_millis(150));
+        sup.check_core_watchdog();
+        assert!(!sup.core_running);
+        assert!(!sup.healthy);
+        assert_eq!(sup.core_restart_attempts, 1);
+        assert!(sup.next_core_restart_at.is_some());
+        let _ = fs::remove_dir_all(&home);
+    }
+}

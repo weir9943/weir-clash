@@ -1,0 +1,59 @@
+name: Bug report
+description: Provide reproducible details. The feedback assistant in dev builds can prefill this form with the standard version string and a redacted environment summary.
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Do not upload subscription URLs, node credentials, passwords, controller secrets, or your local username.
+        Dev builds can use the `!` button in the bottom-right corner to generate a redacted diagnostics bundle and prefill this form.
+  - type: input
+    id: weir_version
+    attributes:
+      label: Standard version
+      description: Copy it from Settings -> version footer -> About Weir, or let the feedback assistant fill it in.
+      placeholder: Weir 0.2.0-dev-0 (0000000000, 2026-12-19) - mihomo Meta v1.19.35 - Windows
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      description: Pick the closest match.
+      options:
+        - Interface
+        - Cannot connect or drops
+        - Virtual adapter (TUN)
+        - Lag or crash
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What went wrong (brief)
+      description: Describe what you saw in one or two sentences. Do not enter placeholders such as "none" or "...".
+      placeholder: "Example: After enabling the virtual adapter, foreign sites keep loading while local sites work."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did (steps to reproduce)
+      description: List what you clicked and what you saw, in order.
+      placeholder: |
+        1. Open Weir and switch to ...
+        2. Click ...
+        3. Wait a few seconds and observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & redaction check
+      description: Filled by the feedback assistant with the standard version, OS/DPI, core version, and redaction state. Confirm it contains no real credentials or username.
+      placeholder: "Version - Weir 0.2.0-dev-0 (...) - OS - Windows / x64 - DPI 150% - Redaction - diagnostics generated"
+    validations:
+      required: true

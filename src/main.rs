@@ -1,0 +1,288 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
+#[cfg(all(feature = "lang-zh", feature = "lang-en"))]
+compile_error!("features `lang-zh` and `lang-en` are mutually exclusive");
+#[cfg(not(any(feature = "lang-zh", feature = "lang-en")))]
+compile_error!("exactly one of `lang-zh` or `lang-en` must be enabled");
+
+mod about;
+mod app;
+mod bridge;
+mod command;
+mod config;
+mod console;
+mod console_ui;
+mod feedback;
+mod mock;
+mod os_integration;
+mod overview;
+mod prefs;
+mod proxies;
+mod radial;
+mod runtime;
+mod settings;
+mod sub_ui;
+mod theme;
+mod traffic;
+mod ui_diff;
+mod update;
+mod whitelist_ui;
+mod widgets;
+
+pub(crate) static PROCESS_START: std::sync::OnceLock<std::time::Instant> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn start_elapsed_ms() -> u128 {
+    PROCESS_START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+}
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::*;
+
+use crate::app::{
+    GoOverview, GoProxies, GoSettings, GoTraffic, LaunchOptions, OpenCommandPalette, Page, WeirApp,
+};
+use crate::theme::apply_theme;
+
+fn parse_page(value: &str) -> Page {
+    match value.to_ascii_lowercase().as_str() {
+        "proxies" | "nodes" => Page::Proxies,
+        "traffic" | "connections" => Page::Traffic,
+        "settings" | "preferences" => Page::Settings,
+        _ => Page::Overview,
+    }
+}
+
+struct WeirAssets;
+
+impl gpui_kit::AssetSource for WeirAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path == "weir.png" {
+            return Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/weir.png"
+            ))));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        let mut items = gpui_kit::assets::Assets.list(path)?;
+        if "weir.png".starts_with(path) {
+            items.push("weir.png".into());
+        }
+        Ok(items)
+    }
+}
+
+fn parse_args() -> LaunchOptions {
+    let mut options = LaunchOptions::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--page=") {
+            options.page = parse_page(value);
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--theme=") {
+            options.dark = matches!(value, "ink" | "dark");
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--size=") {
+            options.compact = matches!(value, "compact" | "small");
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--node=") {
+            options.node_id = value.parse().ok();
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--console-sandbox=") {
+            options.open_console = true;
+            options.console_sandbox = Some(value.to_string());
+            continue;
+        }
+        match arg.as_str() {
+            "--open-about" => options.open_about = true,
+            "--open-feedback" => options.open_feedback = true,
+            "--ink" | "--dark" => options.dark = true,
+            "--paper" | "--light" => options.dark = false,
+            "--compact" | "--small" => options.compact = true,
+            "--main" | "--large" => options.compact = false,
+            "--open-command" => options.open_command = true,
+            "--open-sheet" => options.open_sheet = true,
+            "--open-config" => options.open_config = true,
+            "--open-advanced" => options.open_advanced = true,
+            "--open-subscriptions" => options.open_subscriptions = true,
+            "--open-whitelist" => options.open_whitelist = true,
+            "--config-error" => options.simulate_config_error = true,
+            "--mock" => options.mock = true,
+            "--minimized" => options.minimized = true,
+            "--console" => options.open_console = true,
+            "--console-sandbox" => {
+                if let Some(value) = args.next() {
+                    options.open_console = true;
+                    options.console_sandbox = Some(value);
+                }
+            }
+            "--page" => {
+                if let Some(value) = args.next() {
+                    options.page = parse_page(&value);
+                }
+            }
+            "--theme" => {
+                if let Some(value) = args.next() {
+                    options.dark = matches!(value.as_str(), "ink" | "dark");
+                }
+            }
+            "--size" => {
+                if let Some(value) = args.next() {
+                    options.compact = matches!(value.as_str(), "compact" | "small");
+                }
+            }
+            "--node" => {
+                if let Some(value) = args.next() {
+                    options.node_id = value.parse().ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    if options.console_sandbox.is_none()
+        && let Ok(value) = std::env::var("WEIR_CONSOLE_SANDBOX")
+        && !value.trim().is_empty()
+    {
+        options.console_sandbox = Some(value.trim().to_string());
+    }
+    options
+}
+
+fn main() {
+    PROCESS_START.get_or_init(std::time::Instant::now);
+    runtime::init_logging();
+    let home = weir_contract::resolve_home();
+    let exe = std::env::current_exe().unwrap_or_default();
+    let version = weir_contract::build_info::DISPLAY_VERSION;
+    if !runtime::acquire_single_instance() {
+        tracing::info!(target: "weir::shell", "existing instance summoned; exiting duplicate shell");
+        return;
+    }
+    runtime::clear_stale_quit_marker();
+    let boot = weir_updater::boot_guard::startup_check(&home, &exe, version);
+    if matches!(boot, weir_updater::StartupOutcome::RolledBack(_)) {
+        tracing::warn!(target: "weir::boot_guard", "rolled back to previous release; relaunching cleanly");
+        runtime::relaunch_shell();
+        std::process::exit(0);
+    }
+    weir_updater::boot_guard::mark_healthy_after(home.clone(), version.to_string());
+    let mut launch = parse_args();
+    if let Some(notice) = weir_updater::take_rollback_notice(&home) {
+        launch.rollback_notice = Some(format!("v{} → v{}", notice.from_version, notice.to_version));
+        tracing::warn!(target: "weir::boot_guard", from = %notice.from_version, to = %notice.to_version, "rollback notice surfaced to shell");
+    }
+    let clean_home = home.clone();
+    let app = gpui_kit::application().with_assets(WeirAssets);
+
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        let quit_home = clean_home.clone();
+        cx.on_app_quit(move |_| {
+            let quit_home = quit_home.clone();
+            async move {
+                weir_updater::boot_guard::mark_clean_exit(&quit_home);
+            }
+        })
+        .detach();
+        // Lock built-in component locale to the compiled language so system
+        // locale cannot leak Chinese component labels into an English build.
+        gpui_kit::component::set_locale(weir_contract::weir_text!("zh-CN", "en"));
+        apply_theme(launch.dark, cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        tracing::info!(target: "weir::shell", "Weir shell starting (contract v1)");
+        cx.bind_keys([
+            KeyBinding::new("ctrl-k", OpenCommandPalette, None),
+            KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
+            KeyBinding::new("ctrl-1", GoOverview, None),
+            KeyBinding::new("ctrl-2", GoProxies, None),
+            KeyBinding::new("ctrl-3", GoTraffic, None),
+            KeyBinding::new("ctrl-4", GoSettings, None),
+        ]);
+
+        let (width, height) = if launch.compact {
+            (800., 640.)
+        } else {
+            (1120., 740.)
+        };
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(
+                None,
+                size(px(width), px(height)),
+                cx,
+            )),
+            window_min_size: Some(size(px(800.), px(640.))),
+            // Created hidden first; WeirApp presents it after a short warm-up
+            // (first snapshot or 150 ms) so the first visible frame is complete.
+            show: false,
+            ..TitleBar::window_options()
+        };
+
+        let initial_title = if launch.open_console {
+            weir_contract::weir_text!("Weir 控制台", "Weir Console")
+        } else {
+            "Weir"
+        };
+        gpui_kit::open_window(window_options, cx, move |window, cx| {
+            window.set_window_title(initial_title);
+
+            let mut app_launch = Some(launch.clone());
+            let entity = cx.new(|cx| WeirApp::new(window, cx, app_launch.take().expect("launch")));
+            let deferred = entity.clone();
+            window.defer(cx, move |window, cx| {
+                deferred.update(cx, |app, cx| {
+                    let start_minimized = launch.minimized && app.settings.start_minimized;
+                    app.apply_launch_overlay(window, cx);
+                    if launch.open_sheet {
+                        let id = app.active_node_id;
+                        app.open_node_sheet(id, window, cx);
+                    }
+                    if launch.open_config {
+                        app.open_config_sheet(window, cx);
+                    }
+                    if launch.open_advanced {
+                        app.open_advanced_sheet(window, cx);
+                    }
+                    if launch.open_command {
+                        app.open_command_palette(window, cx);
+                    }
+                    if launch.open_about {
+                        app.open_about_dialog(window, cx);
+                    }
+                    if launch.open_feedback {
+                        app.open_feedback_dialog(window, cx);
+                    }
+                    if launch.open_subscriptions {
+                        app.open_subscription_sheet(window, cx);
+                    }
+                    if launch.open_whitelist {
+                        app.open_whitelist_sheet(window, cx);
+                    }
+                    if start_minimized {
+                        app.present_minimized(window, cx);
+                    } else {
+                        app.begin_presentation(window, cx);
+                    }
+                });
+            });
+            entity
+        })
+        .detach_and_log_err(cx);
+    });
+}

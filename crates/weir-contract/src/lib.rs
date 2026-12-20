@@ -1,0 +1,1267 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+
+#[cfg(all(feature = "lang-zh", feature = "lang-en"))]
+compile_error!("features `lang-zh` and `lang-en` are mutually exclusive");
+#[cfg(not(any(feature = "lang-zh", feature = "lang-en")))]
+compile_error!("exactly one of `lang-zh` or `lang-en` must be enabled");
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub mod build_info;
+
+pub const CONTRACT_VERSION: u32 = 1;
+pub const DEFAULT_CONTROL_PORT: u16 = 47811;
+pub const RUNTIME_DIR_NAME: &str = "runtime";
+pub const BIN_DIR_NAME: &str = "bin";
+/// Single visible GUI entry point at the portable root.
+pub const UI_EXE_NAME: &str = "Weir.exe";
+/// Legacy GUI binary name kept only for development-tree fallbacks.
+pub const LEGACY_UI_EXE_NAME: &str = "weir-prototype.exe";
+/// CLI, MCP and L1 supervisor live inside `bin/`.
+pub const CORE_EXE_NAME: &str = "weir.exe";
+
+/// Compile-time language selection for human-facing copy. Both branches are
+/// required at every call site, while the unselected literal is not emitted
+/// into the binary.
+#[cfg(feature = "lang-zh")]
+#[macro_export]
+macro_rules! weir_text {
+    ($zh:expr, $en:expr $(,)?) => {
+        $zh
+    };
+}
+#[cfg(feature = "lang-en")]
+#[macro_export]
+macro_rules! weir_text {
+    ($zh:expr, $en:expr $(,)?) => {
+        $en
+    };
+}
+
+pub const REGION_ORDER: [&str; 8] = ["HK", "JP", "SG", "US", "TW", "UK", "KR", "DE"];
+pub const OTHER_REGION: &str = "OTHER";
+/// Written by the L1 tray before an intentional full quit so the UI never
+/// auto-respawns the supervisor; cleared when a fresh shell starts.
+pub const SHELL_QUIT_MARKER: &str = "shell-quit-intent";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentControl {
+    Off,
+    #[default]
+    ReadOnly,
+    Full,
+}
+
+impl AgentControl {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "read-only",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "off" => Self::Off,
+            "full" => Self::Full,
+            _ => Self::ReadOnly,
+        }
+    }
+
+    pub fn allows_reads(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn allows_writes(self) -> bool {
+        self == Self::Full
+    }
+}
+
+/// Maps free-form node names to a stable region code. Anything not confidently
+/// recognized is grouped under `OTHER` instead of being guessed.
+pub fn infer_region(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_token = |wanted: &[&str]| tokens.iter().any(|t| wanted.contains(t));
+    let has_text = |wanted: &[&str]| wanted.iter().any(|w| lower.contains(w));
+
+    if has_token(&["hk", "hkg"]) || has_text(&["hong kong", "hongkong", "香港"]) {
+        "HK"
+    } else if has_token(&["jp", "jpn"])
+        || has_text(&["tokyo", "osaka", "japan", "东京", "大阪", "日本"])
+    {
+        "JP"
+    } else if has_token(&["sg", "sgp"]) || has_text(&["singapore", "新加坡"]) {
+        "SG"
+    } else if has_token(&["tw", "twn"]) || has_text(&["taiwan", "taipei", "台湾", "台北"]) {
+        "TW"
+    } else if has_token(&["uk", "gbr"])
+        || has_text(&[
+            "london",
+            "britain",
+            "england",
+            "united kingdom",
+            "英国",
+            "伦敦",
+        ])
+    {
+        "UK"
+    } else if has_token(&["us", "usa"])
+        || has_text(&[
+            "united states",
+            "america",
+            "los angeles",
+            "new york",
+            "seattle",
+            "chicago",
+            "dallas",
+            "ashburn",
+            "silicon valley",
+            "san jose",
+            "美国",
+            "洛杉矶",
+        ])
+    {
+        "US"
+    } else if has_token(&["kr", "kor"]) || has_text(&["seoul", "korea", "韩国", "首尔"]) {
+        "KR"
+    } else if has_token(&["de", "deu"]) || has_text(&["germany", "frankfurt", "德国", "法兰克福"])
+    {
+        "DE"
+    } else {
+        OTHER_REGION
+    }
+}
+
+pub fn normalize_region(raw: &str) -> &'static str {
+    let upper = raw.trim().to_ascii_uppercase();
+    for region in REGION_ORDER {
+        if upper == region {
+            return region;
+        }
+    }
+    OTHER_REGION
+}
+
+pub const PROTECTED_FIELDS: &[&str] = &[
+    "mixed-port",
+    "port",
+    "socks-port",
+    "redir-port",
+    "tproxy-port",
+    "listeners",
+    "external-controller",
+    "external-controller-tls",
+    "external-controller-pipe",
+    "external-controller-unix",
+    "external-doh-server",
+    "external-ui",
+    "external-ui-url",
+    "secret",
+    "bind-address",
+    "allow-lan",
+    "authentication",
+    "tunnels",
+    "external-controller-cors",
+];
+
+pub const ALLOWED_OVERRIDE_FIELDS: &[&str] = &[
+    "dns",
+    "sniffer",
+    "rules",
+    "rule-providers",
+    "proxies",
+    "proxy-groups",
+    "proxy-providers",
+    "tun",
+    "hosts",
+    "unified-delay",
+    "tcp-concurrent",
+    "find-process-mode",
+    "global-client-fingerprint",
+    "keep-alive-interval",
+    "geox-url",
+    "geodata-loader",
+];
+
+/// True when `dir` is the portable `bin/` subdirectory.
+pub fn is_bin_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(BIN_DIR_NAME))
+}
+
+/// Portable application root for an executable. Both `Weir.exe` at the root
+/// and `bin/weir.exe` resolve to the same directory.
+pub fn app_root_for(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if is_bin_dir(dir) {
+        dir.parent().map(Path::to_path_buf)
+    } else {
+        Some(dir.to_path_buf())
+    }
+}
+
+/// Finds a sibling tool following the portable layout: `bin/<name>` from the
+/// root, the current directory when running inside `bin/`, or the flat
+/// development target directory. `WEIR_BIN_DIR` overrides discovery.
+pub fn resolve_bin_tool(name: &str) -> Option<PathBuf> {
+    if let Ok(override_dir) = std::env::var("WEIR_BIN_DIR")
+        && !override_dir.trim().is_empty()
+    {
+        let candidate = PathBuf::from(override_dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let mut candidates = Vec::with_capacity(3);
+    if is_bin_dir(dir) {
+        candidates.push(dir.join(name));
+    } else {
+        candidates.push(dir.join(BIN_DIR_NAME).join(name));
+        candidates.push(dir.join(name));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// Resolves the GUI shell binary from an L1 process running in `bin/` (or the
+/// flat development directory).
+pub fn resolve_ui_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if is_bin_dir(dir) {
+        if let Some(root) = dir.parent() {
+            for name in [UI_EXE_NAME, LEGACY_UI_EXE_NAME] {
+                let candidate = root.join(name);
+                if candidate.is_file() && candidate != exe {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+    for name in [UI_EXE_NAME, LEGACY_UI_EXE_NAME] {
+        let candidate = dir.join(name);
+        if candidate.is_file() && candidate != exe {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Pure resolver used by `resolve_home` and unit tests.
+pub fn resolve_home_from(exe: Option<&Path>, env_home: Option<&str>) -> PathBuf {
+    if let Some(value) = env_home.map(str::trim).filter(|value| !value.is_empty()) {
+        return PathBuf::from(value);
+    }
+    if let Some(exe) = exe
+        && let Some(exe_dir) = exe.parent()
+    {
+        // A binary inside `bin/` always maps to `<root>/runtime`; never create
+        // `bin/runtime` by accident.
+        if is_bin_dir(exe_dir)
+            && let Some(root) = exe_dir.parent()
+        {
+            return root.join(RUNTIME_DIR_NAME);
+        }
+        // Cargo workspace development tree: target/<profile>/binary.
+        if let Some(root) = exe_dir.parent().and_then(|p| p.parent())
+            && root.join("Cargo.toml").exists()
+        {
+            return root.join(RUNTIME_DIR_NAME);
+        }
+        return exe_dir.join(RUNTIME_DIR_NAME);
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Weir");
+    }
+    PathBuf::from(RUNTIME_DIR_NAME)
+}
+
+pub fn resolve_home() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let env_home = std::env::var("WEIR_HOME").ok();
+    resolve_home_from(exe.as_deref(), env_home.as_deref())
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimePaths {
+    pub home: PathBuf,
+    pub manifest: PathBuf,
+    pub override_json: PathBuf,
+    pub override_yaml: PathBuf,
+    pub profile_yaml: PathBuf,
+    pub profile_json: PathBuf,
+    pub cores: PathBuf,
+    pub run: PathBuf,
+    pub tmp: PathBuf,
+    pub preflight_data: PathBuf,
+    pub control_file: PathBuf,
+    pub runtime_file: PathBuf,
+    pub effective_config: PathBuf,
+    pub last_good_config: PathBuf,
+    pub receipts: PathBuf,
+    pub sysproxy_receipt: PathBuf,
+    pub logs: PathBuf,
+    pub supervisor_log: PathBuf,
+    pub mihomo_log: PathBuf,
+}
+
+impl RuntimePaths {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        let home = home.into();
+        let cores = home.join("cores");
+        let run = home.join("run");
+        let receipts = home.join("receipts");
+        let logs = home.join("logs");
+        Self {
+            manifest: home.join("manifest.json"),
+            override_json: home.join("override.json"),
+            override_yaml: home.join("override.yaml"),
+            profile_yaml: home.join("profile.yaml"),
+            profile_json: home.join("profile.json"),
+            cores,
+            run: run.clone(),
+            tmp: run.join("tmp"),
+            preflight_data: run.join("preflight"),
+            control_file: run.join("control.json"),
+            runtime_file: run.join("runtime.json"),
+            effective_config: run.join("config.json"),
+            last_good_config: run.join("last-good.json"),
+            sysproxy_receipt: receipts.join("sysproxy-original.json"),
+            receipts,
+            logs: logs.clone(),
+            supervisor_log: logs.join("supervisor.log"),
+            mihomo_log: logs.join("mihomo.log"),
+            home,
+        }
+    }
+
+    pub fn slot_dir(&self, slot: &str) -> PathBuf {
+        self.cores.join(slot)
+    }
+
+    pub fn slot_binary(&self, slot: &str) -> PathBuf {
+        self.cores.join(slot).join("mihomo.exe")
+    }
+
+    /// Core bundled under `<root>/bin/mihomo.exe` in the portable layout.
+    pub fn bundled_core_binary(&self) -> Option<PathBuf> {
+        if let Ok(dir) = std::env::var("WEIR_BIN_DIR")
+            && !dir.trim().is_empty()
+        {
+            let candidate = PathBuf::from(dir).join("mihomo.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let exe = std::env::current_exe().ok()?;
+        let root = app_root_for(&exe)?;
+        let candidate = root.join(BIN_DIR_NAME).join("mihomo.exe");
+        candidate.is_file().then_some(candidate)
+    }
+
+    /// Resolves the slot binary, falling back to the bundled `bin/mihomo.exe`
+    /// for slot-a so a clean portable tree needs no `runtime/cores` copy.
+    pub fn slot_binary_resolved(&self, slot: &str) -> PathBuf {
+        let slot_path = self.slot_binary(slot);
+        if slot_path.exists() {
+            return slot_path;
+        }
+        if slot == "slot-a"
+            && let Some(bundled) = self.bundled_core_binary()
+        {
+            return bundled;
+        }
+        slot_path
+    }
+
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        fs::create_dir_all(&self.home)?;
+        fs::create_dir_all(&self.cores)?;
+        fs::create_dir_all(&self.run)?;
+        fs::create_dir_all(&self.tmp)?;
+        fs::create_dir_all(&self.preflight_data)?;
+        fs::create_dir_all(&self.receipts)?;
+        fs::create_dir_all(&self.logs)?;
+        Ok(())
+    }
+
+    pub fn active_override(&self) -> PathBuf {
+        if self.override_json.exists() {
+            self.override_json.clone()
+        } else if self.override_yaml.exists() {
+            self.override_yaml.clone()
+        } else {
+            self.override_json.clone()
+        }
+    }
+
+    pub fn active_profile(&self) -> Option<PathBuf> {
+        if self.profile_yaml.exists() {
+            Some(self.profile_yaml.clone())
+        } else if self.profile_json.exists() {
+            Some(self.profile_json.clone())
+        } else {
+            None
+        }
+    }
+}
+
+pub fn normalize_slot(value: &str) -> Option<String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "a" | "slot-a" | "slota" => Some("slot-a".to_string()),
+        "b" | "slot-b" | "slotb" => Some("slot-b".to_string()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlInfo {
+    pub contract: u32,
+    pub port: u16,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ConfigIssueSnapshot {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub summary: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConfigStatusSnapshot {
+    pub verified: bool,
+    pub checked_at: String,
+    pub duration_ms: u32,
+    pub error: Option<ConfigIssueSnapshot>,
+    pub last_good_at: String,
+    pub seq: u64,
+    pub reload_count: u64,
+}
+
+impl Default for ConfigStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            verified: true,
+            checked_at: String::new(),
+            duration_ms: 0,
+            error: None,
+            last_good_at: String::new(),
+            seq: 0,
+            reload_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SystemProxySnapshot {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub receipt_present: bool,
+    pub recovered_on_startup: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct FailoverSnapshot {
+    pub at: String,
+    pub from_slot: String,
+    pub to_slot: String,
+    pub reason: String,
+    pub probe_ms: u64,
+    pub attempts: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct ProxyNodeSnapshot {
+    pub name: String,
+    pub group: String,
+    pub kind: String,
+    pub region: String,
+    pub active: bool,
+    pub alive: bool,
+    pub tested: bool,
+    pub latency_ms: Option<u16>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct ProxyGroupSnapshot {
+    pub name: String,
+    pub kind: String,
+    pub now: String,
+    #[serde(default)]
+    pub nodes: Vec<ProxyNodeSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct TunSnapshot {
+    pub installed: bool,
+    pub service_running: bool,
+    pub enabled: bool,
+    #[serde(default)]
+    pub service_version: String,
+    /// True when the installed service protocol/version/hash does not match
+    /// the bundled `bin/` service and an in-place service update is advised.
+    #[serde(default)]
+    pub service_upgrade_required: bool,
+    #[serde(default)]
+    pub service_epoch: u16,
+    #[serde(default)]
+    pub bundled_service_version: String,
+    #[serde(default)]
+    pub service_alignment: String,
+    #[serde(default)]
+    pub core_pid: Option<u32>,
+    #[serde(default)]
+    pub active_owner: bool,
+    #[serde(default)]
+    pub wintun_ready: bool,
+    #[serde(default)]
+    pub wintun_detail: String,
+    #[serde(default)]
+    pub last_error: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct ConnectionSnapshot {
+    pub id: String,
+    pub host: String,
+    pub process: String,
+    pub rule: String,
+    pub network: String,
+    pub upload: u64,
+    pub download: u64,
+    pub duration_secs: u64,
+}
+
+/// Background delay-test progress and the most recent coalesced result batch.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct DelayTestSnapshot {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub done: u32,
+    #[serde(default)]
+    pub batch_seq: u64,
+    #[serde(default)]
+    pub results: std::collections::BTreeMap<String, Option<u16>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct SubscriptionUsage {
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub expire: u64,
+}
+
+impl SubscriptionUsage {
+    pub fn used(&self) -> u64 {
+        self.upload.saturating_add(self.download)
+    }
+
+    pub fn remaining(&self) -> Option<u64> {
+        (self.total > 0).then(|| self.total.saturating_sub(self.used()))
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.total > 0 || self.expire > 0 || self.used() > 0
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct SubscriptionEntry {
+    pub id: String,
+    pub name: String,
+    /// Host-only display form; path/query tokens are never exposed.
+    pub host: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub skipped_nodes: u32,
+    #[serde(default)]
+    pub total_nodes: u32,
+    #[serde(default)]
+    pub usage: SubscriptionUsage,
+    #[serde(default)]
+    pub has_saved: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct SubscriptionSnapshot {
+    #[serde(default)]
+    pub entries: Vec<SubscriptionEntry>,
+    #[serde(default)]
+    pub active_id: String,
+    #[serde(default)]
+    pub has_profile: bool,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub busy_action: String,
+    #[serde(default)]
+    pub last_notice: String,
+    #[serde(default)]
+    pub last_notice_error: bool,
+}
+
+/// Per-application whitelist proxy configuration (TUN mode only).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct AppWhitelistEntry {
+    /// Executable name (`PROCESS-NAME`) or directory prefix (`PROCESS-PATH`).
+    pub value: String,
+    /// `name` or `path`.
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct AppWhitelistSnapshot {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub target_group: String,
+    #[serde(default)]
+    pub apps: Vec<AppWhitelistEntry>,
+    #[serde(default)]
+    pub tun_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DataPlaneSnapshot {
+    pub traffic_down: f64,
+    pub traffic_up: f64,
+    pub connections: Vec<ConnectionSnapshot>,
+    pub proxies: Vec<ProxyNodeSnapshot>,
+    #[serde(default)]
+    pub groups: Vec<ProxyGroupSnapshot>,
+    pub group: String,
+    pub profile_path: String,
+    pub ws_traffic: bool,
+    pub ws_connections: bool,
+    #[serde(default)]
+    pub proxy_rev: u64,
+    #[serde(default)]
+    pub connections_rev: u64,
+    #[serde(default)]
+    pub delay_test: DelayTestSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SupervisorSnapshot {
+    pub contract: u32,
+    #[serde(default)]
+    pub revision: u64,
+    pub supervisor_pid: u32,
+    pub core_running: bool,
+    pub healthy: bool,
+    pub meta: bool,
+    pub version: String,
+    pub slot: String,
+    pub last_known_good: String,
+    pub mixed_port: u16,
+    pub api_port: u16,
+    pub mode: String,
+    pub override_path: String,
+    pub effective_path: String,
+    pub config: ConfigStatusSnapshot,
+    pub system_proxy: SystemProxySnapshot,
+    pub last_failover: Option<FailoverSnapshot>,
+    pub started_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub profile_path: String,
+    #[serde(default)]
+    pub tun: TunSnapshot,
+    /// Takeover mode that was active when the master switch paused the core:
+    /// `"tun"` or `"system_proxy"`. Cleared on one-click resume, explicit
+    /// takeover changes, and direct takeover-mode switches.
+    #[serde(default)]
+    pub paused_takeover: Option<String>,
+    #[serde(default)]
+    pub data: DataPlaneSnapshot,
+    #[serde(default)]
+    pub subscriptions: SubscriptionSnapshot,
+    #[serde(default)]
+    pub app_whitelist: AppWhitelistSnapshot,
+}
+
+impl SupervisorSnapshot {
+    pub fn core_label(&self) -> String {
+        if self.core_running && self.healthy && !self.version.is_empty() {
+            format!(
+                "{} · {} · {}",
+                self.version,
+                if self.meta { "meta" } else { "non-meta" },
+                self.slot
+            )
+        } else if !self.version.is_empty() {
+            format!("{} · {}", self.version, self.slot)
+        } else {
+            "Core offline".to_string()
+        }
+    }
+
+    pub fn local_proxy(&self) -> String {
+        format!("127.0.0.1:{}", self.mixed_port)
+    }
+}
+
+fn default_rpc_source() -> String {
+    "ui".to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub v: u32,
+    pub id: u64,
+    pub auth: String,
+    pub op: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default = "default_rpc_source")]
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub v: u32,
+    pub id: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub data: Value,
+    #[serde(default)]
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    pub fn ok(id: u64, data: Value) -> Self {
+        Self {
+            v: CONTRACT_VERSION,
+            id,
+            ok: true,
+            data,
+            error: None,
+        }
+    }
+
+    pub fn err(id: u64, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            v: CONTRACT_VERSION,
+            id,
+            ok: false,
+            data: Value::Null,
+            error: Some(RpcError {
+                code: code.to_string(),
+                message: message.into(),
+            }),
+        }
+    }
+
+    pub fn err_data(id: u64, code: &str, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            v: CONTRACT_VERSION,
+            id,
+            ok: false,
+            data,
+            error: Some(RpcError {
+                code: code.to_string(),
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+pub fn write_control_info(path: &Path, info: &ControlInfo) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(info).unwrap_or_default())?;
+    fs::rename(&tmp, path)
+}
+
+pub fn read_control_info(path: &Path) -> Option<ControlInfo> {
+    let bytes = fs::read(path).ok()?;
+    let info: ControlInfo = serde_json::from_slice(&bytes).ok()?;
+    (info.contract == CONTRACT_VERSION).then_some(info)
+}
+
+pub fn rpc_call(
+    port: u16,
+    token: &str,
+    id: u64,
+    op: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<RpcResponse, String> {
+    rpc_call_from(port, token, id, op, params, timeout, "ui")
+}
+
+pub fn rpc_call_from(
+    port: u16,
+    token: &str,
+    id: u64,
+    op: &str,
+    params: Value,
+    timeout: Duration,
+    source: &str,
+) -> Result<RpcResponse, String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = RpcRequest {
+        v: CONTRACT_VERSION,
+        id,
+        auth: token.to_string(),
+        op: op.to_string(),
+        params,
+        source: source.to_string(),
+    };
+    let mut line = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut response_line = String::new();
+    reader
+        .read_line(&mut response_line)
+        .map_err(|e| e.to_string())?;
+    if response_line.trim().is_empty() {
+        return Err("empty response".to_string());
+    }
+    serde_json::from_str(&response_line).map_err(|e| e.to_string())
+}
+
+static REGISTERED_URLS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+/// Registers a subscription URL (or any temporary user-entered URL) so every
+/// log, diagnostics bundle and feedback rendering replaces it with the
+/// canonical `[redacted-url]` marker, including its token/query payload.
+pub fn register_redacted_url(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.len() < 8 {
+        return;
+    }
+    let registry = REGISTERED_URLS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut urls) = registry.lock()
+        && !urls.iter().any(|existing| existing == trimmed)
+    {
+        urls.push(trimmed.to_string());
+    }
+}
+
+pub fn registered_redacted_urls() -> Vec<String> {
+    REGISTERED_URLS
+        .get()
+        .and_then(|registry| registry.lock().ok().map(|urls| urls.clone()))
+        .unwrap_or_default()
+}
+
+/// Replaces registered URLs and any other `http(s)://` span with
+/// `[redacted-url]` before the credential scanner runs.
+pub fn redact_urls_pass(input: &str) -> String {
+    let mut working = input.to_string();
+    for url in registered_redacted_urls() {
+        if !url.is_empty() {
+            working = working.replace(&url, "[redacted-url]");
+        }
+    }
+    let bytes = working.as_bytes();
+    let len = bytes.len();
+    let lower = working.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        let scheme_len = if lower_bytes
+            .get(i..)
+            .is_some_and(|tail| tail.starts_with(b"https://"))
+        {
+            Some(8)
+        } else if lower_bytes
+            .get(i..)
+            .is_some_and(|tail| tail.starts_with(b"http://"))
+        {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(scheme_len) = scheme_len
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            out.push_str("[redacted-url]");
+            let mut j = i + scheme_len;
+            while j < len && !is_url_end(bytes[j]) {
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        let ch = working[i..].chars().next().unwrap_or('\0');
+        if ch == '\0' {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn redact_sensitive(input: &str) -> String {
+    let prepared = redact_urls_pass(input);
+    let input = prepared.as_str();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        // UUID (8-4-4-4-12)
+        if i + 36 <= len
+            && let Some(candidate) = input.get(i..i + 36)
+        {
+            let boundary_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+            let end_ok = i + 36 == len || !is_word_byte(bytes[i + 36]);
+            if boundary_ok && end_ok && is_uuid(candidate) {
+                out.push_str("[uuid-redacted]");
+                i += 36;
+                continue;
+            }
+        }
+        // Standalone bearer tokens ("Bearer <token>")
+        let boundary_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+        if boundary_ok
+            && i + 7 <= len
+            && input
+                .get(i..i + 7)
+                .is_some_and(|chunk| chunk.eq_ignore_ascii_case("bearer "))
+        {
+            out.push_str("Bearer [secret-redacted]");
+            let mut j = i + 7;
+            while j < len {
+                let b = bytes[j];
+                if b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+                {
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // key=value / key: value / JSON "key": "value"
+        if boundary_ok && let Some((value_start, value_end)) = sensitive_value_span(&input[i..]) {
+            let candidate = &input[i + value_start..i + value_end];
+            let already_redacted =
+                candidate.starts_with("[secret-redacted") || candidate.starts_with("[redacted-url");
+            if !already_redacted {
+                out.push_str(&input[i..i + value_start]);
+                out.push_str("[secret-redacted]");
+                i += value_end;
+                continue;
+            }
+        }
+        // Long hex token (secrets, controller tokens)
+        if bytes[i].is_ascii_hexdigit() {
+            let boundary_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let end_ok = j == len || !is_word_byte(bytes[j]);
+            if boundary_ok && end_ok && j - i >= 32 {
+                out.push_str("[secret-redacted]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_url_end(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+}
+
+fn is_uuid(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    for (ix, b) in s.bytes().enumerate() {
+        if matches!(ix, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn sensitive_value_span(s: &str) -> Option<(usize, usize)> {
+    const KEYS: &[&str] = &[
+        "subscription-url",
+        "subscription_url",
+        "subscription",
+        "authorization",
+        "password",
+        "secret",
+        "token",
+        "uuid",
+    ];
+    let bytes = s.as_bytes();
+    for key in KEYS {
+        if bytes.len() <= key.len() || !s.is_char_boundary(key.len()) {
+            continue;
+        }
+        if !s[..key.len()].eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let next = bytes[key.len()];
+        if !(next.is_ascii_whitespace() || matches!(next, b'"' | b'\'' | b':' | b'=')) {
+            continue;
+        }
+        let mut j = key.len();
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+            j += 1;
+        }
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || !matches!(bytes[j], b':' | b'=') {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+            let q = bytes[j];
+            j += 1;
+            Some(q)
+        } else {
+            None
+        };
+        let value_start = j;
+        while j < bytes.len() {
+            if let Some(q) = quote {
+                if bytes[j] == q {
+                    break;
+                }
+            } else if bytes[j].is_ascii_whitespace()
+                || matches!(bytes[j], b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')')
+            {
+                break;
+            }
+            j += 1;
+        }
+        if j > value_start {
+            if quote.is_none() && s[value_start..j].eq_ignore_ascii_case("bearer") {
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                while k < bytes.len() {
+                    let b = bytes[k];
+                    if b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'"' | b'\'') {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k > j {
+                    return Some((value_start, k));
+                }
+            }
+            return Some((value_start, j));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentControl, redact_sensitive};
+
+    #[test]
+    fn redacts_uuid_url_secret_and_hex_tokens() {
+        let raw = "node=550e8400-e29b-41d4-a716-446655440000 subscription=https://sub.example.com/link?token=abc123 secret=topsecret token: xyz789 \"uuid\": \"123e4567-e89b-12d3-a456-426614174000\" hex=0123456789abcdef0123456789abcdef0123456789abcdef";
+        let clean = redact_sensitive(raw);
+        assert!(clean.contains("[uuid-redacted]"), "{clean}");
+        assert!(clean.contains("subscription=[redacted-url]"), "{clean}");
+        assert!(clean.contains("secret=[secret-redacted]"), "{clean}");
+        assert!(clean.contains("token: [secret-redacted]"), "{clean}");
+        assert!(clean.contains("hex=[secret-redacted]"), "{clean}");
+        assert!(clean.contains("[redacted-url]"), "{clean}");
+        assert!(!clean.contains("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!clean.contains("sub.example.com"));
+        assert!(!clean.contains("topsecret"));
+        assert!(!clean.contains("abc123"));
+    }
+
+    #[test]
+    fn redacts_plain_urls_to_scheme_only() {
+        let clean = redact_sensitive("fetch https://example.com/very/secret.json?key=1 now");
+        assert_eq!(clean, "fetch [redacted-url] now");
+    }
+
+    #[test]
+    fn contract_v1_regression_surface_is_locked() {
+        assert_eq!(super::CONTRACT_VERSION, 1);
+        assert_eq!(super::DEFAULT_CONTROL_PORT, 47811);
+        assert!(super::PROTECTED_FIELDS.contains(&"mixed-port"));
+        assert!(super::PROTECTED_FIELDS.contains(&"secret"));
+        assert!(super::PROTECTED_FIELDS.contains(&"external-controller"));
+        assert!(super::ALLOWED_OVERRIDE_FIELDS.contains(&"dns"));
+        assert!(super::ALLOWED_OVERRIDE_FIELDS.contains(&"rules"));
+        assert!(super::ALLOWED_OVERRIDE_FIELDS.contains(&"proxies"));
+        assert!(super::ALLOWED_OVERRIDE_FIELDS.contains(&"geodata-loader"));
+    }
+
+    #[test]
+    fn registered_subscription_urls_are_replaced_with_canonical_marker() {
+        let url = "https://sub.example.test/api/v1/client/subscribe?token=VerySecretToken123";
+        super::register_redacted_url(url);
+        let raw = format!("fetched {url} and token=othersecret");
+        let clean = redact_sensitive(&raw);
+        assert!(!clean.contains("VerySecretToken123"), "{clean}");
+        assert!(!clean.contains("sub.example.test"), "{clean}");
+        assert!(clean.contains("fetched [redacted-url] and"), "{clean}");
+        assert!(clean.contains("token=[secret-redacted]"), "{clean}");
+    }
+
+    #[test]
+    fn redaction_handles_non_ascii_text() {
+        let clean = redact_sensitive("中文日志 secret=abc https://例子.测试/path 你好");
+        assert!(!clean.contains("abc"));
+        assert!(clean.contains("中文日志"));
+    }
+
+    #[test]
+    fn redaction_keeps_json_lines_parseable() {
+        let line = r#"{"subject":"secret=topsecret123","result":"error"}"#;
+        let clean = redact_sensitive(line);
+        assert!(!clean.contains("topsecret123"), "{clean}");
+        let parsed: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert_eq!(parsed["subject"], "secret=[secret-redacted]");
+        assert_eq!(parsed["result"], "error");
+        let twice = redact_sensitive(&clean);
+        assert_eq!(twice, clean, "redaction must be idempotent");
+        let bearer = redact_sensitive("Authorization: Bearer topsecret123");
+        assert_eq!(redact_sensitive(&bearer), bearer);
+    }
+
+    #[test]
+    fn snapshot_paused_takeover_is_additive_and_backward_compatible() {
+        let mut value = serde_json::to_value(super::SupervisorSnapshot::default()).unwrap();
+        assert!(value.get("paused_takeover").is_some());
+        assert!(value["paused_takeover"].is_null());
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("paused_takeover")
+            .expect("field present");
+        let legacy: super::SupervisorSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.paused_takeover, None);
+
+        let remembered = super::SupervisorSnapshot {
+            paused_takeover: Some("tun".to_string()),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&remembered).unwrap();
+        assert_eq!(encoded["paused_takeover"], "tun");
+    }
+
+    #[test]
+    fn home_resolution_handles_portable_bin_layout_and_env_override() {
+        use std::path::{Path, PathBuf};
+        let root = Path::new(r"C:\Apps\Weir");
+        let bin_exe = root.join("bin").join("weir.exe");
+        assert_eq!(
+            super::resolve_home_from(Some(&bin_exe), None),
+            root.join("runtime"),
+            "bin/weir.exe must never create bin/runtime"
+        );
+        let ui_exe = root.join("Weir.exe");
+        assert_eq!(
+            super::resolve_home_from(Some(&ui_exe), None),
+            root.join("runtime")
+        );
+        assert_eq!(
+            super::resolve_home_from(Some(&bin_exe), Some(r"D:\isolated-home")),
+            PathBuf::from(r"D:\isolated-home")
+        );
+        assert_eq!(super::app_root_for(&bin_exe).unwrap(), root.to_path_buf());
+        assert_eq!(super::app_root_for(&ui_exe).unwrap(), root.to_path_buf());
+    }
+
+    #[test]
+    fn agent_control_and_regions_are_stable() {
+        assert_eq!(AgentControl::default(), AgentControl::ReadOnly);
+        assert_eq!(AgentControl::parse("off"), AgentControl::Off);
+        assert_eq!(AgentControl::parse("FULL"), AgentControl::Full);
+        assert_eq!(AgentControl::parse("garbage"), AgentControl::ReadOnly);
+        assert!(AgentControl::ReadOnly.allows_reads());
+        assert!(!AgentControl::ReadOnly.allows_writes());
+        assert!(AgentControl::Full.allows_writes());
+        assert_eq!(super::infer_region("Tokyo-15"), "JP");
+        assert_eq!(super::infer_region("Osaka-65"), "JP");
+        assert_eq!(super::infer_region("London-180"), "UK");
+        assert_eq!(super::infer_region("Australia Plus"), "OTHER");
+        assert_eq!(super::infer_region("mystery node"), "OTHER");
+        assert_eq!(super::normalize_region("jp"), "JP");
+        assert_eq!(super::normalize_region("LO"), "OTHER");
+    }
+}

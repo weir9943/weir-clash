@@ -1,0 +1,50 @@
+[workspace]
+members = ["crates/weir-contract", "crates/weir-core", "crates/updater", "crates/diagnostics"]
+exclude = [
+    "vendor/gpui-kit",
+    "vendor/sysproxy-rs",
+    "vendor/weir-tun-service",
+    "vendor/gpui_platform_windows",
+]
+resolver = "3"
+
+[package]
+name = "weir-prototype"
+version = "0.2.0"
+license = "GPL-3.0-only"
+edition = "2024"
+publish = false
+
+[features]
+default = ["lang-zh"]
+lang-zh = ["weir-contract/lang-zh", "weir-diagnostics/lang-zh", "weir-updater/lang-zh"]
+lang-en = ["weir-contract/lang-en", "weir-diagnostics/lang-en", "weir-updater/lang-en", "gpui-kit/lang-en"]
+
+[dependencies]
+auto-launch = "0.6.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+gpui-kit = { path = "vendor/gpui-kit/crates/kit" }
+kode-bridge = { version = "0.6.1", features = ["full"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+single-instance = "0.3.3"
+smol = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+weir-contract = { path = "crates/weir-contract", default-features = false }
+weir-diagnostics = { path = "crates/diagnostics", default-features = false }
+weir-updater = { path = "crates/updater", default-features = false }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+strip = "symbols"
+
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+
+[patch."https://github.com/zzzgydi/sysproxy-rs.git"]
+sysproxy = { path = "vendor/sysproxy-rs" }

@@ -1,0 +1,2114 @@
+//! Pure-Rust probe primitives shared by `weir audit` and `weir ai`: standard
+//! HTTP/HTTPS via ureq, UDP STUN Binding Requests (RFC 5389), a minimal UDP
+//! DNS query, system resolver discovery and redacted progress/report helpers.
+//! No WebView, no Node.js, no telemetry, no third-party AGPL code.
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+use serde_json::{Value, json};
+use weir_contract::{
+    DEFAULT_CONTROL_PORT, RuntimePaths, SupervisorSnapshot, read_control_info, rpc_call_from,
+};
+
+use crate::agent::sanitize_external;
+
+pub const WEIR_UA: &str = "Weir/0.2 (+local audit; no telemetry)";
+
+#[derive(Clone, Debug)]
+pub struct HttpResult {
+    pub status: u16,
+    pub ttfb_ms: u64,
+    pub total_ms: u64,
+    pub body: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeErrorKind {
+    Timeout,
+    Dns,
+    Tls,
+    Connection,
+    Proxy,
+    Protocol,
+    Other,
+}
+
+impl ProbeErrorKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Dns => "dns",
+            Self::Tls => "tls",
+            Self::Connection => "connection",
+            Self::Proxy => "proxy",
+            Self::Protocol => "protocol",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeError {
+    pub kind: ProbeErrorKind,
+    pub message: String,
+    pub elapsed_ms: u64,
+}
+
+impl ProbeError {
+    pub fn new(kind: ProbeErrorKind, message: impl Into<String>, elapsed_ms: u64) -> Self {
+        Self {
+            kind,
+            message: sanitize_external(&message.into(), 200),
+            elapsed_ms,
+        }
+    }
+}
+
+fn tls_config() -> Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
+
+struct ParsedUrl {
+    https: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_url(url: &str) -> Option<ParsedUrl> {
+    let (scheme, rest) = url.split_once("://")?;
+    let https = match scheme.to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" => false,
+        _ => return None,
+    };
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..split];
+    let path = if split >= rest.len() {
+        "/".to_string()
+    } else if rest[split..].starts_with('?') {
+        format!("/{}", &rest[split..])
+    } else {
+        rest[split..].to_string()
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let default_port = if https { 443 } else { 80 };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port_text))
+            if !port_text.is_empty()
+                && port_text.chars().all(|c| c.is_ascii_digit())
+                && !host.ends_with(']') =>
+        {
+            (host.to_string(), port_text.parse::<u16>().ok()?)
+        }
+        _ => (authority.to_string(), default_port),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(ParsedUrl {
+        https,
+        host,
+        port,
+        path,
+    })
+}
+
+fn host_header(parsed: &ParsedUrl) -> String {
+    let default_port = if parsed.https { 443 } else { 80 };
+    if parsed.port == default_port {
+        parsed.host.clone()
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    }
+}
+
+fn remaining_timeout(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(50))
+}
+
+fn deadline_remaining(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    (!remaining.is_zero()).then_some(remaining)
+}
+
+fn ip_is_forbidden(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || octets == [255, 255, 255, 255]
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return ip_is_forbidden(IpAddr::V4(mapped));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn host_is_local_name(host: &str) -> bool {
+    let lower = host
+        .trim_matches(|ch| ch == '[' || ch == ']')
+        .to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local")
+}
+
+pub(crate) fn static_host_forbidden(host: &str) -> bool {
+    let trimmed = host.trim_matches(|ch| ch == '[' || ch == ']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip_is_forbidden(ip);
+    }
+    host_is_local_name(host)
+}
+
+fn resolve_public_first(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    allow_restricted: bool,
+    started: Instant,
+) -> Result<SocketAddr, ProbeError> {
+    let trimmed = host.trim_matches(|ch| ch == '[' || ch == ']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if !allow_restricted && ip_is_forbidden(ip) {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Protocol,
+                "blocked non-public target address",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        let addr = SocketAddr::new(ip, port);
+        return Ok(addr);
+    }
+    if !allow_restricted && host_is_local_name(host) {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "blocked local target host",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    let remaining = deadline_remaining(deadline).ok_or_else(|| {
+        ProbeError::new(
+            ProbeErrorKind::Timeout,
+            "dns resolution deadline exceeded",
+            started.elapsed().as_millis() as u64,
+        )
+    })?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<SocketAddr>, String>>(1);
+    let lookup_host = host.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("weir-probe-dns".into())
+        .spawn(move || {
+            let result = (lookup_host.as_str(), port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.collect::<Vec<_>>())
+                .map_err(|err| err.to_string());
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Dns,
+            format!("cannot start resolver for {host}"),
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    let resolved = match rx.recv_timeout(remaining) {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(err)) => {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Dns,
+                format!("resolve {host}: {err}"),
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        Err(_) => {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Timeout,
+                format!("dns resolution for {host} timed out"),
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+    };
+    if resolved.is_empty() {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Dns,
+            format!("no address for {host}"),
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    if !allow_restricted && resolved.iter().any(|addr| ip_is_forbidden(addr.ip())) {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "resolved address is not public",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    resolved
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| resolved.first())
+        .copied()
+        .ok_or_else(|| {
+            ProbeError::new(
+                ProbeErrorKind::Dns,
+                format!("no address for {host}"),
+                started.elapsed().as_millis() as u64,
+            )
+        })
+}
+
+fn connect_with_timeout(
+    addr: SocketAddr,
+    timeout: Duration,
+    started: Instant,
+) -> Result<TcpStream, ProbeError> {
+    TcpStream::connect_timeout(&addr, timeout).map_err(|err| {
+        let kind = if matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            ProbeErrorKind::Timeout
+        } else {
+            ProbeErrorKind::Connection
+        };
+        ProbeError::new(
+            kind,
+            format!("connect {addr}: {err}"),
+            started.elapsed().as_millis() as u64,
+        )
+    })
+}
+
+fn io_probe_error(err: &std::io::Error, elapsed_ms: u64) -> ProbeError {
+    let lower = err.to_string().to_ascii_lowercase();
+    let kind = if matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || lower.contains("timed out")
+        || lower.contains("timeout")
+    {
+        ProbeErrorKind::Timeout
+    } else if lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("handshake")
+        || lower.contains("alert")
+        || lower.contains("peer")
+    {
+        ProbeErrorKind::Tls
+    } else {
+        ProbeErrorKind::Connection
+    };
+    ProbeError::new(kind, err.to_string(), elapsed_ms)
+}
+
+fn read_connect_response(stream: &mut TcpStream, deadline: Instant) -> Result<(), ProbeError> {
+    let started = Instant::now();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let Some(remaining) = deadline_remaining(deadline) else {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Timeout,
+                "proxy CONNECT deadline exceeded",
+                started.elapsed().as_millis() as u64,
+            ));
+        };
+        let _ = stream.set_read_timeout(Some(remaining));
+        let n = stream.read(&mut chunk).map_err(|err| {
+            ProbeError::new(
+                ProbeErrorKind::Proxy,
+                format!("proxy CONNECT read failed: {err}"),
+                started.elapsed().as_millis() as u64,
+            )
+        })?;
+        if n == 0 {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Proxy,
+                "proxy closed connection during CONNECT",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            let head = String::from_utf8_lossy(&buf[..pos]);
+            let status_line = head.lines().next().unwrap_or("");
+            let status = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok())
+                .unwrap_or(0);
+            if status == 200 {
+                return Ok(());
+            }
+            return Err(ProbeError::new(
+                ProbeErrorKind::Proxy,
+                format!("proxy CONNECT rejected with HTTP {status}"),
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        if buf.len() > 16 * 1024 {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Proxy,
+                "proxy CONNECT response too large",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn decode_chunked(raw: &[u8], max_body: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut ix = 0usize;
+    while ix < raw.len() && out.len() <= max_body {
+        let Some(line_end) = raw[ix..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&raw[ix..ix + line_end]);
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_text, 16) else {
+            break;
+        };
+        ix += line_end + 2;
+        if size == 0 {
+            break;
+        }
+        let end = ix.saturating_add(size).min(raw.len());
+        out.extend_from_slice(&raw[ix..end]);
+        ix = end.saturating_add(2).min(raw.len());
+        if end < ix && ix >= raw.len() {
+            break;
+        }
+    }
+    out.truncate(max_body);
+    out
+}
+
+struct RawHttp {
+    status: u16,
+    location: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    truncated: bool,
+    ttfb_ms: u64,
+}
+
+trait TimedRead: Read {
+    fn apply_read_deadline(&self, deadline: Instant) -> bool;
+}
+
+impl TimedRead for TcpStream {
+    fn apply_read_deadline(&self, deadline: Instant) -> bool {
+        let Some(remaining) = deadline_remaining(deadline) else {
+            return false;
+        };
+        let _ = self.set_read_timeout(Some(remaining));
+        true
+    }
+}
+
+impl TimedRead for StreamOwned<ClientConnection, TcpStream> {
+    fn apply_read_deadline(&self, deadline: Instant) -> bool {
+        let Some(remaining) = deadline_remaining(deadline) else {
+            return false;
+        };
+        let _ = self.sock.set_read_timeout(Some(remaining));
+        true
+    }
+}
+
+fn read_http_response<S: TimedRead>(
+    stream: &mut S,
+    started: Instant,
+    deadline: Instant,
+    max_body: usize,
+) -> Result<RawHttp, ProbeError> {
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut ttfb_ms: Option<u64> = None;
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if !stream.apply_read_deadline(deadline) {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Timeout,
+                "response header deadline exceeded",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|err| io_probe_error(&err, started.elapsed().as_millis() as u64))?;
+        if n == 0 {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Connection,
+                "connection closed before response headers",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        if ttfb_ms.is_none() {
+            ttfb_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 64 * 1024 {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Protocol,
+                "response headers too large",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            ProbeError::new(
+                ProbeErrorKind::Protocol,
+                format!("bad status line: {}", sanitize_external(status_line, 80)),
+                started.elapsed().as_millis() as u64,
+            )
+        })?;
+    let mut location: Option<String> = None;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        headers.push((name_lower.clone(), value.to_string()));
+        match name_lower.as_str() {
+            "location" => location = Some(value.to_string()),
+            "content-length" => content_length = value.parse::<usize>().ok(),
+            "transfer-encoding" => {
+                chunked = value.to_ascii_lowercase().contains("chunked");
+            }
+            _ => {}
+        }
+    }
+    let mut raw = buf[header_end + 4..].to_vec();
+    let raw_cap = max_body.saturating_mul(2).saturating_add(16 * 1024);
+    while raw.len() < raw_cap {
+        if !stream.apply_read_deadline(deadline) {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Timeout,
+                "response body deadline exceeded",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    return Err(io_probe_error(&err, started.elapsed().as_millis() as u64));
+                }
+                break;
+            }
+        }
+    }
+    let mut body = if chunked {
+        decode_chunked(&raw, max_body.saturating_add(1))
+    } else if let Some(length) = content_length {
+        raw.truncate(length.min(raw.len()));
+        raw
+    } else {
+        raw
+    };
+    let truncated = body.len() > max_body;
+    body.truncate(max_body);
+    Ok(RawHttp {
+        status,
+        location,
+        headers,
+        body,
+        truncated,
+        ttfb_ms: ttfb_ms.unwrap_or(0),
+    })
+}
+
+fn http_hop(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+) -> Result<RawHttp, ProbeError> {
+    http_hop_with(url, proxy, timeout_ms, max_body, WEIR_UA, &[], false, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_hop_with(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+    user_agent: &str,
+    extra_headers: &[(&str, &str)],
+    strict_public: bool,
+    allow_loopback_test: bool,
+) -> Result<RawHttp, ProbeError> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
+    let parsed = parse_url(url)
+        .ok_or_else(|| ProbeError::new(ProbeErrorKind::Protocol, "invalid http url", 0))?;
+    let connect_timeout =
+        (timeout_ms.clamp(500, 5_000)).min(remaining_timeout(deadline).as_millis().max(1) as u64);
+    let allow_restricted_target = !strict_public || allow_loopback_test;
+    let mut stream = if let Some(proxy_url) = proxy {
+        let proxy_stripped = proxy_url
+            .strip_prefix("http://")
+            .unwrap_or(proxy_url)
+            .trim_end_matches('/');
+        let (proxy_host, proxy_port) = proxy_stripped
+            .rsplit_once(':')
+            .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
+            .unwrap_or_else(|| (proxy_stripped.to_string(), 80));
+        if strict_public {
+            resolve_public_first(
+                &parsed.host,
+                parsed.port,
+                deadline,
+                allow_restricted_target,
+                started,
+            )?;
+        }
+        let proxy_addr = resolve_public_first(&proxy_host, proxy_port, deadline, true, started)
+            .map_err(|err| ProbeError::new(ProbeErrorKind::Proxy, err.message, err.elapsed_ms))?;
+        let mut stream =
+            connect_with_timeout(proxy_addr, Duration::from_millis(connect_timeout), started)
+                .map_err(|err| {
+                    ProbeError::new(ProbeErrorKind::Proxy, err.message, err.elapsed_ms)
+                })?;
+        let _ = stream.set_write_timeout(Some(remaining_timeout(deadline)));
+        let connect_req = format!(
+            "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: {}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            parsed.host, parsed.port, parsed.host, parsed.port, user_agent
+        );
+        stream
+            .write_all(connect_req.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|err| {
+                ProbeError::new(
+                    ProbeErrorKind::Proxy,
+                    format!("proxy CONNECT write failed: {err}"),
+                    started.elapsed().as_millis() as u64,
+                )
+            })?;
+        read_connect_response(&mut stream, deadline)?;
+        stream
+    } else {
+        let addr = resolve_public_first(
+            &parsed.host,
+            parsed.port,
+            deadline,
+            allow_restricted_target,
+            started,
+        )?;
+        connect_with_timeout(addr, Duration::from_millis(connect_timeout), started)?
+    };
+    let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)));
+    let _ = stream.set_write_timeout(Some(remaining_timeout(deadline)));
+    let request_path = if !parsed.https && proxy.is_some() {
+        url.to_string()
+    } else {
+        parsed.path.clone()
+    };
+    let mut request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        request_path,
+        host_header(&parsed),
+        user_agent
+    );
+    for (name, value) in extra_headers {
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    if parsed.https {
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|_| ProbeError::new(ProbeErrorKind::Protocol, "invalid tls server name", 0))?;
+        let connection = ClientConnection::new(tls_config(), server_name).map_err(|err| {
+            ProbeError::new(
+                ProbeErrorKind::Tls,
+                format!("tls init failed: {err}"),
+                started.elapsed().as_millis() as u64,
+            )
+        })?;
+        let mut tls = StreamOwned::new(connection, stream);
+        tls.write_all(request.as_bytes())
+            .and_then(|_| tls.flush())
+            .map_err(|err| io_probe_error(&err, started.elapsed().as_millis() as u64))?;
+        read_http_response(&mut tls, started, deadline, max_body)
+    } else {
+        stream
+            .write_all(request.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|err| io_probe_error(&err, started.elapsed().as_millis() as u64))?;
+        read_http_response(&mut stream, started, deadline, max_body)
+    }
+}
+
+/// Raw HTTP response used by subscription download: preserves response headers
+/// (notably `Subscription-Userinfo`), binary body and custom request UA while
+/// sharing the same rustls/TCP transport as probes.
+#[derive(Clone, Debug)]
+pub struct FetchedHttp {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+    pub ttfb_ms: u64,
+    pub truncated: bool,
+}
+
+impl FetchedHttp {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let wanted = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(key, _)| key == &wanted)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// Performs one GET with a custom User-Agent, keeping headers and raw body.
+/// Follows up to four redirects; connection/read/write timeouts all derive
+/// from `timeout_ms`.
+pub fn http_get_custom(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+    user_agent: &str,
+) -> Result<FetchedHttp, ProbeError> {
+    http_get_custom_policy(url, proxy, timeout_ms, max_body, user_agent, false)
+}
+
+#[cfg(test)]
+pub(crate) fn http_get_custom_for_test(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+    user_agent: &str,
+) -> Result<FetchedHttp, ProbeError> {
+    http_get_custom_policy(url, proxy, timeout_ms, max_body, user_agent, true)
+}
+
+fn http_get_custom_policy(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+    user_agent: &str,
+    allow_loopback_test: bool,
+) -> Result<FetchedHttp, ProbeError> {
+    let started = Instant::now();
+    let mut current = url.to_string();
+    let mut first_ttfb: Option<u64> = None;
+    for _hop in 0..4 {
+        let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        if remaining < 100 {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Timeout,
+                "subscription fetch deadline exceeded",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        let raw = http_hop_with(
+            &current,
+            proxy,
+            remaining,
+            max_body,
+            user_agent,
+            &[],
+            true,
+            allow_loopback_test,
+        )?;
+        if first_ttfb.is_none() {
+            first_ttfb = Some(raw.ttfb_ms);
+        }
+        if matches!(raw.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = raw.location.as_deref()
+        {
+            let next = absolute_redirect(&current, location);
+            if current.to_ascii_lowercase().starts_with("https://")
+                && !next.to_ascii_lowercase().starts_with("https://")
+            {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    "refused https to http redirect",
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
+            if next.starts_with("https://") || next.starts_with("http://") {
+                let parsed = parse_url(&next).ok_or_else(|| {
+                    ProbeError::new(ProbeErrorKind::Protocol, "invalid redirect url", 0)
+                })?;
+                resolve_public_first(
+                    &parsed.host,
+                    parsed.port,
+                    Instant::now() + Duration::from_millis(remaining.max(100)),
+                    allow_loopback_test,
+                    started,
+                )?;
+                current = next;
+                continue;
+            }
+            return Err(ProbeError::new(
+                ProbeErrorKind::Protocol,
+                "refused unsupported redirect scheme",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        return Ok(FetchedHttp {
+            status: raw.status,
+            body: raw.body,
+            headers: raw.headers,
+            ttfb_ms: first_ttfb.unwrap_or(raw.ttfb_ms),
+            truncated: raw.truncated,
+        });
+    }
+    Err(ProbeError::new(
+        ProbeErrorKind::Protocol,
+        "too many redirects",
+        started.elapsed().as_millis() as u64,
+    ))
+}
+
+/// Performs one HTTP GET with an optional explicit HTTP proxy. Uses a
+/// dedicated rustls client with correct CONNECT tunnels and origin-form
+/// requests (unlike ureq's proxy path, which sends absolute-form URIs inside
+/// TLS tunnels). Status >= 400 is returned as a normal `HttpResult` so callers
+/// can classify 401/403/429.
+pub fn http_probe(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+) -> Result<HttpResult, ProbeError> {
+    let started = Instant::now();
+    let mut current = url.to_string();
+    let mut first_ttfb: Option<u64> = None;
+    for _hop in 0..4 {
+        let raw = http_hop(&current, proxy, timeout_ms, max_body)?;
+        if first_ttfb.is_none() {
+            first_ttfb = Some(raw.ttfb_ms);
+        }
+        if matches!(raw.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = raw.location.as_deref()
+        {
+            let next = absolute_redirect(&current, location);
+            if next.starts_with("https://") || next.starts_with("http://") {
+                current = next;
+                continue;
+            }
+        }
+        return Ok(HttpResult {
+            status: raw.status,
+            ttfb_ms: first_ttfb.unwrap_or(raw.ttfb_ms),
+            total_ms: started.elapsed().as_millis() as u64,
+            body: String::from_utf8_lossy(&raw.body).to_string(),
+            truncated: raw.truncated,
+        });
+    }
+    Err(ProbeError::new(
+        ProbeErrorKind::Protocol,
+        "too many redirects",
+        started.elapsed().as_millis() as u64,
+    ))
+}
+
+fn absolute_redirect(base: &str, location: &str) -> String {
+    let mut location = location.trim();
+    if let Some((cut, _)) = location.match_indices("http").nth(1) {
+        location = location[..cut].trim_end();
+    }
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_string();
+    }
+    let scheme = if base.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    if let Some(rest) = location.strip_prefix("//") {
+        return format!("{scheme}://{rest}");
+    }
+    let host = base
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    if location.starts_with('/') {
+        format!("{scheme}://{host}{location}")
+    } else {
+        format!("{scheme}://{host}/{location}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STUN (RFC 5389) over raw UDP
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct StunResult {
+    pub server: String,
+    pub mapped_ip: String,
+    pub mapped_port: u16,
+    pub rtt_ms: u64,
+}
+
+const STUN_MAGIC: u32 = 0x2112_A442;
+
+fn pseudo_random_bytes(len: usize) -> Vec<u8> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut state = (nanos as u64) ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push((state & 0xff) as u8);
+    }
+    out
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    pseudo_random_bytes(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Sends a STUN Binding Request to `server` (`host:port`) and decodes the
+/// mapped address. Pure UDP, system resolver.
+pub fn stun_probe(server: &str, timeout_ms: u64) -> Result<StunResult, ProbeError> {
+    let started = Instant::now();
+    let target = if server.contains(':') {
+        server.to_string()
+    } else {
+        format!("{server}:3478")
+    };
+    let addrs: Vec<SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|err| ProbeError::new(ProbeErrorKind::Dns, err.to_string(), 0))?
+        .collect();
+    let Some(addr) = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+    else {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Dns,
+            "no address resolved",
+            started.elapsed().as_millis() as u64,
+        ));
+    };
+    let bind = if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind)
+        .map_err(|err| ProbeError::new(ProbeErrorKind::Connection, err.to_string(), 0))?;
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+    let mut txid = [0u8; 12];
+    txid.copy_from_slice(&pseudo_random_bytes(12));
+    let mut request = Vec::with_capacity(20);
+    request.extend_from_slice(&0x0001u16.to_be_bytes());
+    request.extend_from_slice(&0u16.to_be_bytes());
+    request.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+    request.extend_from_slice(&txid);
+    socket
+        .send_to(&request, addr)
+        .map_err(|err| ProbeError::new(ProbeErrorKind::Connection, err.to_string(), 0))?;
+
+    let deadline = started + Duration::from_millis(timeout_ms);
+    let mut buf = [0u8; 512];
+    loop {
+        match socket.recv_from(&mut buf) {
+            Ok((len, from)) => {
+                if let Some((ip, port)) = parse_stun_response(&buf[..len], &txid) {
+                    return Ok(StunResult {
+                        server: server.to_string(),
+                        mapped_ip: ip,
+                        mapped_port: port,
+                        rtt_ms: started.elapsed().as_millis() as u64,
+                    });
+                }
+                // Wrong transaction: keep waiting for our own response.
+                let _ = from;
+                if Instant::now() >= deadline {
+                    return Err(ProbeError::new(
+                        ProbeErrorKind::Timeout,
+                        "stun response mismatch / timeout",
+                        started.elapsed().as_millis() as u64,
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Timeout,
+                    format!("stun recv: {err}"),
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
+        }
+    }
+}
+
+fn parse_stun_response(data: &[u8], txid: &[u8; 12]) -> Option<(String, u16)> {
+    if data.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([data[0], data[1]]);
+    if msg_type != 0x0101 {
+        return None;
+    }
+    if u32::from_be_bytes([data[4], data[5], data[6], data[7]]) != STUN_MAGIC {
+        return None;
+    }
+    if &data[8..20] != txid {
+        return None;
+    }
+    let mut ix = 20usize;
+    let mut mapped: Option<(String, u16)> = None;
+    while ix + 4 <= data.len() {
+        let attr = u16::from_be_bytes([data[ix], data[ix + 1]]);
+        let len = u16::from_be_bytes([data[ix + 2], data[ix + 3]]) as usize;
+        let start = ix + 4;
+        let end = start.checked_add(len)?;
+        if end > data.len() {
+            break;
+        }
+        let value = &data[start..end];
+        match attr {
+            0x0020 if value.len() >= 8 && value[1] == 0x01 => {
+                let port = u16::from_be_bytes([value[2], value[3]]) ^ 0x2112;
+                let magic = STUN_MAGIC.to_be_bytes();
+                let ip = [
+                    value[4] ^ magic[0],
+                    value[5] ^ magic[1],
+                    value[6] ^ magic[2],
+                    value[7] ^ magic[3],
+                ];
+                mapped = Some((std::net::Ipv4Addr::from(ip).to_string(), port));
+            }
+            0x0001 if value.len() >= 8 && value[1] == 0x01 => {
+                let port = u16::from_be_bytes([value[2], value[3]]);
+                let ip = [value[4], value[5], value[6], value[7]];
+                mapped = Some((std::net::Ipv4Addr::from(ip).to_string(), port));
+            }
+            _ => {}
+        }
+        let padded = (len + 3) & !3;
+        ix = start.saturating_add(padded);
+    }
+    mapped
+}
+
+// ---------------------------------------------------------------------------
+// Minimal UDP DNS query + system resolver discovery
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct DnsUdpProbe {
+    pub server: String,
+    pub qname: String,
+    pub responded: bool,
+    pub from: Option<String>,
+    pub rcode: Option<u8>,
+    pub rtt_ms: u64,
+}
+
+pub fn system_dns_servers() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_dns_servers()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut servers = Vec::new();
+        if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("nameserver") {
+                    let addr = rest.trim();
+                    if !addr.is_empty() {
+                        servers.push(addr.to_string());
+                    }
+                }
+            }
+        }
+        servers.truncate(6);
+        servers
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_dns_servers() -> Vec<String> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct IpAddrString {
+        next: *mut IpAddrString,
+        ip_address: [u8; 16],
+        ip_mask: [u8; 16],
+        context: u32,
+    }
+
+    #[repr(C)]
+    struct FixedInfo {
+        host_name: [u8; 132],
+        domain_name: [u8; 132],
+        current_dns_server: *mut IpAddrString,
+        dns_server_list: IpAddrString,
+        node_type: u32,
+        scope_id: [u8; 260],
+        enable_routing: u32,
+        enable_proxy: u32,
+        enable_dns: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetNetworkParams(info: *mut c_void, size: *mut u32) -> u32;
+    }
+
+    let mut servers = Vec::new();
+    let mut buffer = Box::new([0u64; 1024]);
+    let mut size = (buffer.len() * std::mem::size_of::<u64>()) as u32;
+    let rc =
+        unsafe { GetNetworkParams(buffer.as_mut_ptr().cast::<c_void>(), &mut size as *mut u32) };
+    if rc != 0 {
+        return servers;
+    }
+    let info = unsafe { &*(buffer.as_ptr() as *const FixedInfo) };
+    let mut cursor: *const IpAddrString = &info.dns_server_list;
+    let mut guard = 0usize;
+    while !cursor.is_null() && guard < 16 {
+        guard += 1;
+        let entry = unsafe { &*cursor };
+        let raw = &entry.ip_address;
+        let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+        if let Ok(text) = std::str::from_utf8(&raw[..end]) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && trimmed != "0.0.0.0" && !servers.iter().any(|s| s == trimmed)
+            {
+                servers.push(trimmed.to_string());
+            }
+        }
+        cursor = entry.next;
+    }
+    servers.truncate(6);
+    servers
+}
+
+fn encode_dns_name(name: &str, out: &mut Vec<u8>) {
+    for label in name.trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        let len = bytes.len().min(63);
+        out.push(len as u8);
+        out.extend_from_slice(&bytes[..len]);
+    }
+    out.push(0);
+}
+
+/// Sends a standard recursive DNS query (A/IN) over UDP to `server:53`.
+pub fn dns_udp_probe(server: &str, qname: &str, timeout_ms: u64) -> DnsUdpProbe {
+    let started = Instant::now();
+    let mut result = DnsUdpProbe {
+        server: server.to_string(),
+        qname: qname.to_string(),
+        responded: false,
+        from: None,
+        rcode: None,
+        rtt_ms: 0,
+    };
+    let host = server.split(':').next().unwrap_or(server);
+    let addr_str = format!("{host}:53");
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return result;
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+    let id_bytes = pseudo_random_bytes(2);
+    let id = u16::from_be_bytes([id_bytes[0], id_bytes[1]]);
+    let mut query = Vec::with_capacity(64);
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, recursion desired
+    query.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    query.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    query.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    query.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    encode_dns_name(qname, &mut query);
+    query.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
+    query.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+    if socket.send_to(&query, &addr_str).is_err() {
+        return result;
+    }
+    let mut buf = [0u8; 512];
+    match socket.recv_from(&mut buf) {
+        Ok((len, from)) => {
+            result.rtt_ms = started.elapsed().as_millis() as u64;
+            result.from = Some(from.ip().to_string());
+            if len >= 4 && u16::from_be_bytes([buf[0], buf[1]]) == id {
+                result.responded = true;
+                result.rcode = Some(buf[3] & 0x0f);
+            }
+        }
+        Err(_) => {
+            result.rtt_ms = started.elapsed().as_millis() as u64;
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Default browser helper (never a WebView)
+// ---------------------------------------------------------------------------
+
+pub fn open_default_browser(url: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("only http(s) URLs can be opened".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        cmd.creation_flags(0x0800_0000);
+        cmd.spawn().map(|_| ()).map_err(|err| err.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime context, egress IP/geo, redacted report & progress
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct RuntimeContext {
+    pub supervisor_online: bool,
+    pub core_running: bool,
+    pub healthy: bool,
+    pub mode: String,
+    pub mixed_port: Option<u16>,
+    pub system_proxy_enabled: bool,
+    pub tun_enabled: bool,
+    pub takeover: &'static str,
+    pub proxy_url: Option<String>,
+}
+
+impl RuntimeContext {
+    pub fn proxy_usable(&self) -> Option<&str> {
+        self.proxy_url.as_deref()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "supervisor_online": self.supervisor_online,
+            "core_running": self.core_running,
+            "healthy": self.healthy,
+            "takeover": self.takeover,
+            "mode": sanitize_external(&self.mode, 24),
+            "proxy": self.proxy_url.clone(),
+            "mixed_port": self.mixed_port,
+        })
+    }
+}
+
+pub fn snapshot_if_online(home: &Path) -> Option<SupervisorSnapshot> {
+    let paths = RuntimePaths::new(home);
+    let control = read_control_info(&paths.control_file)?;
+    let port = if control.port == 0 {
+        DEFAULT_CONTROL_PORT
+    } else {
+        control.port
+    };
+    let response = rpc_call_from(
+        port,
+        &control.token,
+        1,
+        "snapshot",
+        json!({}),
+        Duration::from_millis(1_500),
+        "internal",
+    )
+    .ok()?;
+    if !response.ok {
+        return None;
+    }
+    serde_json::from_value(response.data).ok()
+}
+
+pub fn runtime_context(home: &Path) -> RuntimeContext {
+    let Some(snapshot) = snapshot_if_online(home) else {
+        return RuntimeContext {
+            supervisor_online: false,
+            core_running: false,
+            healthy: false,
+            mode: String::new(),
+            mixed_port: None,
+            system_proxy_enabled: false,
+            tun_enabled: false,
+            takeover: "none",
+            proxy_url: None,
+        };
+    };
+    let healthy_core = snapshot.core_running && snapshot.healthy;
+    let takeover = if snapshot.tun.enabled {
+        "tun"
+    } else if snapshot.system_proxy.enabled {
+        "system_proxy"
+    } else {
+        "none"
+    };
+    RuntimeContext {
+        supervisor_online: true,
+        core_running: snapshot.core_running,
+        healthy: snapshot.healthy,
+        mode: snapshot.mode.clone(),
+        mixed_port: Some(snapshot.mixed_port),
+        system_proxy_enabled: snapshot.system_proxy.enabled,
+        tun_enabled: snapshot.tun.enabled,
+        takeover,
+        proxy_url: healthy_core.then(|| format!("http://127.0.0.1:{}", snapshot.mixed_port)),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AuditConfig {
+    pub dns_echo_url: String,
+    pub ip_echo_urls: Vec<String>,
+    pub geo_urls: Vec<String>,
+    pub stun_servers: Vec<String>,
+    pub stun_baseline_servers: Vec<String>,
+    pub domestic_urls: Vec<String>,
+    pub overseas_urls: Vec<String>,
+    pub ai_urls: Vec<String>,
+    pub dns_probe_domain: String,
+    pub timeout_ms: u64,
+    pub cache_ttl_secs: u64,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            dns_echo_url: "https://edns.ip-api.com/json".to_string(),
+            ip_echo_urls: vec![
+                "https://api.ipify.org?format=json".to_string(),
+                "https://www.cloudflare.com/cdn-cgi/trace".to_string(),
+            ],
+            geo_urls: vec![
+                "https://ipwho.is/".to_string(),
+                "https://ipinfo.io/json".to_string(),
+                "https://api.ip.sb/geoip".to_string(),
+            ],
+            stun_servers: vec![
+                "stun.cloudflare.com:3478".to_string(),
+                "stun.l.google.com:19302".to_string(),
+                "stun1.l.google.com:19302".to_string(),
+            ],
+            stun_baseline_servers: vec!["stun.miwifi.com:3478".to_string()],
+            domestic_urls: vec![
+                "https://www.baidu.com/".to_string(),
+                "https://www.qq.com/".to_string(),
+            ],
+            overseas_urls: vec![
+                "https://www.gstatic.com/generate_204".to_string(),
+                "https://www.cloudflare.com/cdn-cgi/trace".to_string(),
+            ],
+            ai_urls: vec![
+                "https://api.openai.com/v1/models".to_string(),
+                "https://api.anthropic.com/v1/messages".to_string(),
+                "https://generativelanguage.googleapis.com/v1beta/models".to_string(),
+            ],
+            dns_probe_domain: "example.com".to_string(),
+            timeout_ms: 4_500,
+            cache_ttl_secs: 600,
+        }
+    }
+}
+
+fn valid_http_url(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.len() <= 300 && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+}
+
+fn string_list(value: Option<&Value>, fallback: &[String], cap: usize) -> Vec<String> {
+    let Some(Value::Array(items)) = value else {
+        return fallback.to_vec();
+    };
+    let mut out: Vec<String> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.truncate(cap);
+    if out.is_empty() {
+        fallback.to_vec()
+    } else {
+        out
+    }
+}
+
+pub fn load_audit_config(home: &Path) -> AuditConfig {
+    let mut cfg = AuditConfig::default();
+    let raw = std::fs::read_to_string(RuntimePaths::new(home).home.join("audit.json")).ok();
+    let Some(value) = raw.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
+        return cfg;
+    };
+    let Some(map) = value.as_object() else {
+        return cfg;
+    };
+    if let Some(url) = map.get("dns_echo_url").and_then(Value::as_str)
+        && valid_http_url(url)
+    {
+        cfg.dns_echo_url = url.trim().to_string();
+    }
+    let urls = |key: &str| -> Vec<String> {
+        string_list(map.get(key), &[], 8)
+            .into_iter()
+            .filter(|u| valid_http_url(u))
+            .collect()
+    };
+    let ip_urls = urls("ip_echo_urls");
+    if !ip_urls.is_empty() {
+        cfg.ip_echo_urls = ip_urls;
+    }
+    let geo_urls = urls("geo_urls");
+    if !geo_urls.is_empty() {
+        cfg.geo_urls = geo_urls;
+    }
+    let domestic = urls("domestic_urls");
+    if !domestic.is_empty() {
+        cfg.domestic_urls = domestic;
+    }
+    let overseas = urls("overseas_urls");
+    if !overseas.is_empty() {
+        cfg.overseas_urls = overseas;
+    }
+    let ai_urls = urls("ai_urls");
+    if !ai_urls.is_empty() {
+        cfg.ai_urls = ai_urls;
+    }
+    let stun = string_list(map.get("stun_servers"), &[], 6);
+    if !stun.is_empty() {
+        cfg.stun_servers = stun;
+    }
+    let baseline = string_list(
+        map.get("stun_baseline_servers"),
+        &cfg.stun_baseline_servers,
+        4,
+    );
+    cfg.stun_baseline_servers = baseline;
+    if let Some(domain) = map.get("dns_probe_domain").and_then(Value::as_str) {
+        let clean = domain.trim().trim_matches('.');
+        if !clean.is_empty()
+            && clean.len() <= 120
+            && clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            cfg.dns_probe_domain = clean.to_string();
+        }
+    }
+    if let Some(timeout) = map.get("timeout_ms").and_then(Value::as_u64) {
+        cfg.timeout_ms = timeout.clamp(1_000, 15_000);
+    }
+    if let Some(ttl) = map.get("cache_ttl_secs").and_then(Value::as_u64) {
+        cfg.cache_ttl_secs = ttl.clamp(30, 86_400);
+    }
+    cfg
+}
+
+/// Extracts the egress IP from common JSON (`{"ip": "..."}`) or Cloudflare
+/// `cdn-cgi/trace` (`ip=...`) responses.
+pub fn parse_ip_echo(body: &str) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(ip) = value.get("ip").and_then(Value::as_str)
+    {
+        let clean = ip.trim();
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
+    }
+    for line in body.lines() {
+        if let Some(rest) = line.trim().strip_prefix("ip=") {
+            let clean = rest.trim();
+            if !clean.is_empty() && clean.len() <= 64 {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    let trimmed = body.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':')
+        && trimmed.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Fetches the egress IP using the configured echo URLs.
+pub fn fetch_ip_echo(
+    urls: &[String],
+    proxy: Option<&str>,
+    timeout_ms: u64,
+) -> Result<(String, String), ProbeError> {
+    let mut last_err = ProbeError::new(ProbeErrorKind::Other, "no ip echo configured", 0);
+    for url in urls {
+        match http_probe(url, proxy, timeout_ms, 8 * 1024) {
+            Ok(result) if (200..400).contains(&result.status) => {
+                if let Some(ip) = parse_ip_echo(&result.body) {
+                    return Ok((ip, host_of(url)));
+                }
+                last_err = ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    format!("unrecognized ip echo response from {}", host_of(url)),
+                    result.total_ms,
+                );
+            }
+            Ok(result) => {
+                last_err = ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    format!("ip echo HTTP {} from {}", result.status, host_of(url)),
+                    result.total_ms,
+                );
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+/// Masks the host part of an IP address so shareable diagnostics never reveal
+/// a full public address (which could coincide with a node server endpoint).
+pub fn mask_ip(ip: &str) -> String {
+    let trimmed = ip.trim();
+    if trimmed.contains('*') || trimmed == "hidden" {
+        return trimmed.to_string();
+    }
+    if let Ok(v4) = trimmed.parse::<std::net::Ipv4Addr>() {
+        let o = v4.octets();
+        return format!("{}.{}.*.*", o[0], o[1]);
+    }
+    if trimmed.contains(':') {
+        let groups: Vec<&str> = trimmed.split(':').filter(|g| !g.is_empty()).collect();
+        if groups.len() >= 2 {
+            return format!("{}:{}:*:*:*:*:*:*", groups[0], groups[1]);
+        }
+        return "IPv6:*".to_string();
+    }
+    "hidden".to_string()
+}
+
+pub fn host_of(url: &str) -> String {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme)
+        .to_string()
+}
+
+/// Masks every non-loopback IPv4 literal inside free-form text. Idempotent:
+/// already-masked forms (`a.b.*.*`) are left untouched.
+pub fn mask_ips_in_text(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut j = i;
+            let mut dots = 0usize;
+            while j < len {
+                let b = bytes[j];
+                if b.is_ascii_digit() {
+                    j += 1;
+                } else if b == b'.' {
+                    dots += 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let prev_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'.');
+            let next_ok = j == len || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'.');
+            let candidate = &input[start..j];
+            let octets_ok = dots == 3
+                && candidate.ends_with(|c: char| c.is_ascii_digit())
+                && candidate
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.len() <= 3 && part.parse::<u16>().is_ok());
+            if prev_ok
+                && next_ok
+                && octets_ok
+                && let Ok(v4) = candidate.parse::<std::net::Ipv4Addr>()
+            {
+                let o = v4.octets();
+                if o[0] == 127 || v4.is_unspecified() {
+                    out.push_str(candidate);
+                } else {
+                    out.push_str(&mask_ip(candidate));
+                }
+                i = j;
+                continue;
+            }
+            out.push_str(&input[start..j]);
+            i = j;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        if ch == '\0' {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn clean_field(value: &str, max: usize) -> String {
+    sanitize_external(value.trim(), max)
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EgressGeo {
+    pub ip: String,
+    pub country: String,
+    pub country_code: String,
+    pub region: String,
+    pub city: String,
+    pub asn: String,
+    pub org: String,
+    pub isp: String,
+    pub source: String,
+}
+
+impl EgressGeo {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ip": clean_field(&self.ip, 64),
+            "country": clean_field(&self.country, 64),
+            "country_code": clean_field(&self.country_code, 8),
+            "region": clean_field(&self.region, 64),
+            "city": clean_field(&self.city, 64),
+            "asn": clean_field(&self.asn, 32),
+            "org": clean_field(&self.org, 120),
+            "isp": clean_field(&self.isp, 120),
+            "source": clean_field(&self.source, 64),
+        })
+    }
+}
+
+fn value_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn normalize_asn(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.to_ascii_uppercase().starts_with("AS") {
+        return trimmed.to_ascii_uppercase();
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return format!("AS{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+fn parse_geo_body(body: &str, source: &str) -> Option<EgressGeo> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let connection = value.get("connection");
+    let ip = value_text(value.get("ip").or_else(|| value.get("query")));
+    if ip.is_empty() {
+        return None;
+    }
+    let country = value_text(value.get("country").or_else(|| value.get("country_name")));
+    let mut country_code = value_text(
+        value
+            .get("country_code")
+            .or_else(|| value.get("countryCode")),
+    );
+    if country_code.is_empty()
+        && country.len() == 2
+        && country.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        country_code = country.to_ascii_uppercase();
+    }
+    let region = value_text(value.get("region").or_else(|| value.get("regionName")));
+    let city = value_text(value.get("city"));
+    let mut asn = value_text(value.get("asn"));
+    let mut org = value_text(value.get("org").or_else(|| value.get("organization")));
+    let mut isp = value_text(value.get("isp"));
+    if let Some(conn) = connection {
+        if asn.is_empty() {
+            asn = value_text(conn.get("asn"));
+        }
+        if org.is_empty() {
+            org = value_text(conn.get("org").or_else(|| conn.get("asn_organization")));
+        }
+        if isp.is_empty() {
+            isp = value_text(conn.get("isp"));
+        }
+    }
+    if org.is_empty() {
+        org = value_text(value.get("asn_organization"));
+    }
+    // ipinfo style: org = "AS64496 EXAMPLE TRANSIT"
+    if let Some(rest) = org.strip_prefix("AS") {
+        let mut parts = rest.splitn(2, ' ');
+        if let Some(number) = parts.next()
+            && !number.is_empty()
+            && number.chars().all(|c| c.is_ascii_digit())
+        {
+            if asn.is_empty() {
+                asn = format!("AS{number}");
+            }
+            if let Some(name) = parts.next() {
+                org = name.trim().to_string();
+            }
+        }
+    }
+    Some(EgressGeo {
+        ip,
+        country,
+        country_code: country_code.to_ascii_uppercase(),
+        region,
+        city,
+        asn: normalize_asn(&asn),
+        org,
+        isp,
+        source: source.to_string(),
+    })
+}
+
+/// Fetches exit IP + geo/ASN/org through the configured providers.
+pub fn fetch_ip_geo(
+    urls: &[String],
+    proxy: Option<&str>,
+    timeout_ms: u64,
+) -> Result<EgressGeo, ProbeError> {
+    let mut last_err = ProbeError::new(ProbeErrorKind::Other, "no geo provider configured", 0);
+    for url in urls {
+        match http_probe(url, proxy, timeout_ms, 32 * 1024) {
+            Ok(result) if (200..300).contains(&result.status) => {
+                if let Some(mut geo) = parse_geo_body(&result.body, &host_of(url)) {
+                    geo.source = geo.source.clone();
+                    return Ok(geo);
+                }
+                last_err = ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    format!("unrecognized geo response from {}", host_of(url)),
+                    result.total_ms,
+                );
+            }
+            Ok(result) => {
+                last_err = ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    format!("geo provider HTTP {} from {}", result.status, host_of(url)),
+                    result.total_ms,
+                );
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+/// Heuristic: does this resolver geo/ASN look like a local Chinese ISP resolver?
+pub fn resolver_looks_local(china_geo: &str, resolver_ip: &str, baseline_ip: &str) -> bool {
+    let lower = china_geo.to_ascii_lowercase();
+    let keywords = [
+        "china",
+        "chinatelecom",
+        "china unicom",
+        "unicom",
+        "cmnet",
+        "china mobile",
+        "cernet",
+        "cnnic",
+        "beijing",
+        "shanghai",
+        "guangdong",
+        "zhejiang",
+        "jiangsu",
+    ];
+    if keywords.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    !resolver_ip.is_empty() && !baseline_ip.is_empty() && resolver_ip == baseline_ip
+}
+
+pub fn now_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn stamp_compact() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub struct Progress {
+    enabled: bool,
+    op: &'static str,
+    seq: u64,
+}
+
+impl Progress {
+    pub fn new(enabled: bool, op: &'static str) -> Self {
+        Self {
+            enabled,
+            op,
+            seq: 0,
+        }
+    }
+
+    pub fn emit(&mut self, stage: &str, status: &str, message: &str) {
+        if !self.enabled {
+            return;
+        }
+        self.seq = self.seq.saturating_add(1);
+        let event = json!({
+            "event": "progress",
+            "op": self.op,
+            "seq": self.seq,
+            "stage": sanitize_external(stage, 48),
+            "status": sanitize_external(status, 16),
+            "message": sanitize_external(&mask_ips_in_text(message), 320),
+        });
+        if let Ok(line) = serde_json::to_string(&event) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// Writes a fully redacted report under `<home>/<dir>/<prefix>-<stamp>.json`
+/// and returns the stable display path `runtime\<dir>\<name>`.
+pub fn write_redacted_report(home: &Path, dir: &str, prefix: &str, data: &Value) -> Option<String> {
+    let out_dir = RuntimePaths::new(home).home.join(dir);
+    std::fs::create_dir_all(&out_dir).ok()?;
+    let name = format!("{prefix}-{}.json", stamp_compact());
+    let text = serde_json::to_string_pretty(data).ok()?;
+    let clean = weir_diagnostics::redact_text(&text);
+    std::fs::write(out_dir.join(&name), clean.as_bytes()).ok()?;
+    Some(format!("runtime\\{dir}\\{name}"))
+}
+
+pub fn append_log_line(home: &Path, log_name: &str, line: &str) {
+    let log_path = RuntimePaths::new(home).logs.join(log_name);
+    let clean = weir_diagnostics::redact_text(&format!("[{}] {line}\n", now_string()));
+    let _ = weir_diagnostics::append_rotating(&log_path, clean.as_bytes(), 1024 * 1024, 3);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ip_echo_supports_json_trace_and_plain() {
+        assert_eq!(
+            parse_ip_echo(r#"{"ip":"203.0.113.9"}"#).as_deref(),
+            Some("203.0.113.9")
+        );
+        assert_eq!(
+            parse_ip_echo("fl=1\nip=198.51.100.7\nts=1\n").as_deref(),
+            Some("198.51.100.7")
+        );
+        assert_eq!(
+            parse_ip_echo(" 2001:db8::1 \n").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert!(parse_ip_echo("not an ip 123").is_none());
+    }
+
+    #[test]
+    fn parse_geo_handles_ipwho_ipinfo_and_ipsb_shapes() {
+        let who: Value = serde_json::from_str(
+            r#"{"ip":"203.0.113.10","success":true,"country":"United States","country_code":"US","region":"Virginia","city":"Ashburn","connection":{"asn":64496,"org":"Example Transit AS","isp":"Example Transit AS"}}"#,
+        )
+        .unwrap();
+        let geo = parse_geo_body(&who.to_string(), "ipwho.is").unwrap();
+        assert_eq!(geo.ip, "203.0.113.10");
+        assert_eq!(geo.country_code, "US");
+        assert_eq!(geo.asn, "AS64496");
+        assert_eq!(geo.org, "Example Transit AS");
+
+        let info: Value = serde_json::from_str(
+            r#"{"ip":"203.0.113.1","city":"Frankfurt","country":"DE","org":"AS24940 Hetzner Online GmbH"}"#,
+        )
+        .unwrap();
+        let geo = parse_geo_body(&info.to_string(), "ipinfo.io").unwrap();
+        assert_eq!(geo.country_code, "DE");
+        assert_eq!(geo.asn, "AS24940");
+        assert_eq!(geo.org, "Hetzner Online GmbH");
+
+        let sb: Value = serde_json::from_str(
+            r#"{"ip":"198.51.100.2","country":"Japan","country_code":"JP","asn":"AS9009","asn_organization":"M247","isp":"M247"}"#,
+        )
+        .unwrap();
+        let geo = parse_geo_body(&sb.to_string(), "api.ip.sb").unwrap();
+        assert_eq!(geo.country_code, "JP");
+        assert_eq!(geo.asn, "AS9009");
+        assert_eq!(geo.org, "M247");
+    }
+
+    #[test]
+    fn resolver_heuristic_flags_chinese_isps_and_baseline_match() {
+        assert!(resolver_looks_local(
+            "China - Example Telecom",
+            "203.0.113.20",
+            ""
+        ));
+        assert!(resolver_looks_local("CN - China Unicom", "1.2.3.4", ""));
+        assert!(!resolver_looks_local(
+            "United States - Example DNS",
+            "203.0.113.53",
+            ""
+        ));
+        assert!(resolver_looks_local("Unknown", "10.0.0.1", "10.0.0.1"));
+        assert!(!resolver_looks_local("Unknown", "10.0.0.1", "10.0.0.2"));
+    }
+
+    #[test]
+    fn parse_url_handles_schemes_ports_and_paths() {
+        let a = parse_url("https://api.openai.com/v1/models").unwrap();
+        assert!(a.https);
+        assert_eq!(a.host, "api.openai.com");
+        assert_eq!(a.port, 443);
+        assert_eq!(a.path, "/v1/models");
+        let b = parse_url("http://127.0.0.1:8080/x?y=1").unwrap();
+        assert!(!b.https);
+        assert_eq!(b.port, 8080);
+        assert_eq!(b.path, "/x?y=1");
+        assert_eq!(host_header(&a), "api.openai.com");
+        assert_eq!(host_header(&b), "127.0.0.1:8080");
+        assert!(parse_url("not a url").is_none());
+    }
+
+    #[test]
+    fn decode_chunked_reads_sizes_and_stops_at_terminal_chunk() {
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(raw, 100), b"hello world");
+        assert_eq!(decode_chunked(raw, 5), b"hello");
+        let mut raw2 = b"4;ext=1\r\nWiki\r\n0\r\n\r\n".to_vec();
+        assert_eq!(decode_chunked(&raw2, 100), b"Wiki");
+        raw2.clear();
+        assert_eq!(decode_chunked(&raw2, 100), b"");
+    }
+
+    #[test]
+    fn absolute_redirect_repairs_concatenated_locations() {
+        assert_eq!(
+            absolute_redirect(
+                "https://edns.ip-api.com/json",
+                "https://abc.edns.ip-api.com/json"
+            ),
+            "https://abc.edns.ip-api.com/json"
+        );
+        assert_eq!(
+            absolute_redirect(
+                "https://edns.ip-api.com/json",
+                "https://abc.edns.ip-api.com/jsonhttps://edns.ip-api.com/json"
+            ),
+            "https://abc.edns.ip-api.com/json"
+        );
+        assert_eq!(
+            absolute_redirect("https://example.com/a/b", "/next"),
+            "https://example.com/next"
+        );
+        assert_eq!(
+            absolute_redirect("https://example.com/a", "//cdn.example.com/x"),
+            "https://cdn.example.com/x"
+        );
+    }
+
+    #[test]
+    fn dns_packet_encoder_builds_standard_qname() {
+        let mut out = Vec::new();
+        encode_dns_name("weir-abc.example.com", &mut out);
+        assert_eq!(
+            out,
+            vec![
+                8, b'w', b'e', b'i', b'r', b'-', b'a', b'b', b'c', 7, b'e', b'x', b'a', b'm', b'p',
+                b'l', b'e', 3, b'c', b'o', b'm', 0
+            ]
+        );
+    }
+
+    #[test]
+    fn mask_ip_hides_host_but_keeps_prefix_and_is_idempotent() {
+        assert_eq!(mask_ip("203.0.113.10"), "203.0.*.*");
+        assert_eq!(mask_ip("198.51.100.20"), "198.51.*.*");
+        assert_eq!(mask_ip("203.0.*.*"), "203.0.*.*");
+        assert_eq!(mask_ip("2001:db8:1:2:3:4:5:6"), "2001:db8:*:*:*:*:*:*");
+        assert_eq!(mask_ip("not-an-ip"), "hidden");
+    }
+
+    #[test]
+    fn mask_ips_in_text_keeps_loopback_and_masks_public_addresses() {
+        let raw = "exit 203.0.113.10:34537 via http://127.0.0.1:54134 resolver 198.51.100.53 (198.18.0.2)";
+        let masked = mask_ips_in_text(raw);
+        assert_eq!(
+            masked,
+            "exit 203.0.*.*:34537 via http://127.0.0.1:54134 resolver 198.51.*.* (198.18.*.*)"
+        );
+        assert_eq!(mask_ips_in_text(&masked), masked, "idempotent");
+        assert_eq!(
+            mask_ips_in_text("ts 2026-12-19 20:00:00 v1.19.35"),
+            "ts 2026-12-19 20:00:00 v1.19.35"
+        );
+    }
+
+    #[test]
+    fn host_of_strips_scheme_and_path() {
+        assert_eq!(
+            host_of("https://api.openai.com/v1/models"),
+            "api.openai.com"
+        );
+        assert_eq!(
+            host_of("https://api.ipify.org?format=json"),
+            "api.ipify.org"
+        );
+    }
+
+    #[test]
+    fn audit_config_ignores_bad_overrides() {
+        let dir = std::env::temp_dir().join(format!("weir-audit-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("audit.json"),
+            r#"{"dns_echo_url":"javascript:alert(1)","timeout_ms":999999,"cache_ttl_secs":1,"dns_probe_domain":"bad domain!","stun_servers":["stun.example.com:3478"]}"#,
+        )
+        .unwrap();
+        let cfg = load_audit_config(&dir);
+        assert_eq!(cfg.dns_echo_url, "https://edns.ip-api.com/json");
+        assert_eq!(cfg.timeout_ms, 15_000);
+        assert_eq!(cfg.cache_ttl_secs, 30);
+        assert_eq!(cfg.dns_probe_domain, "example.com");
+        assert_eq!(cfg.stun_servers, vec!["stun.example.com:3478"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssrf_policy_blocks_non_public_literal_and_local_hosts() {
+        for host in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "[::1]",
+            "localhost",
+            "printer.local",
+        ] {
+            assert!(static_host_forbidden(host), "{host}");
+        }
+        assert!(!static_host_forbidden("1.1.1.1"));
+        assert!(!static_host_forbidden("example.com"));
+        assert!(!static_host_forbidden("2606:4700:4700::1111"));
+    }
+
+    #[test]
+    fn public_target_resolution_rejects_loopback_unless_test_switch_is_on() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let started = Instant::now();
+        assert!(resolve_public_first("127.0.0.1", 80, deadline, false, started).is_err());
+        assert!(resolve_public_first("10.0.0.1", 80, deadline, false, started).is_err());
+        assert!(resolve_public_first("127.0.0.1", 80, deadline, true, started).is_ok());
+        let err = http_get_custom("http://127.0.0.1:9/sub", None, 200, 1024, WEIR_UA)
+            .expect_err("loopback subscription fetch must be blocked");
+        assert!(
+            err.message.contains("non-public") || err.message.contains("blocked"),
+            "{}",
+            err.message
+        );
+    }
+}

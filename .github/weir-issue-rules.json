@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "version_regex": "Weir\\s+\\d+\\.\\d+\\.\\d+(?:-dev-\\d+)?\\s+\\([0-9a-f]{10}(?:-dirty)?,\\s*\\d{4}-\\d{2}-\\d{2}\\)",
+  "summary_min_chars": 6,
+  "steps_min_chars": 10,
+  "environment_min_chars": 8,
+  "placeholder_values": [
+    "...",
+    "none",
+    "n/a",
+    "na",
+    "nothing",
+    "skip",
+    "idk",
+    "whatever",
+    "test",
+    "testing",
+    "111",
+    "aaa",
+    "asdf",
+    "null"
+  ],
+  "categories": [
+    "Interface",
+    "Cannot connect or drops",
+    "Virtual adapter (TUN)",
+    "Lag or crash",
+    "Other"
+  ],
+  "fields": {
+    "version": {
+      "id": "weir_version",
+      "label": "Standard version"
+    },
+    "category": {
+      "id": "category",
+      "label": "Category"
+    },
+    "summary": {
+      "id": "summary",
+      "label": "What went wrong (brief)"
+    },
+    "steps": {
+      "id": "steps",
+      "label": "What you did (steps to reproduce)"
+    },
+    "environment": {
+      "id": "environment",
+      "label": "Environment & redaction check"
+    }
+  },
+  "labels": {
+    "invalid": "invalid",
+    "needs_info": "needs-info"
+  },
+  "url_max_length": 1800
+}

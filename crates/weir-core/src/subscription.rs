@@ -1,0 +1,1773 @@
+//! Consumer subscription lifecycle: download with a Clash-compatible UA,
+//! `Subscription-Userinfo` parsing, tolerant cleaning before `mihomo -t`,
+//! multi-subscription storage and last-good retention.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use serde_yaml::Value as YamlValue;
+use sha2::{Digest, Sha256};
+use weir_contract::{
+    RuntimePaths, SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage,
+    register_redacted_url, weir_text,
+};
+
+use crate::probe;
+
+pub const SUBSCRIPTION_UA: &str = "clash.meta mihomo/1.19.35 (Weir)";
+pub const SUBSCRIPTION_FETCH_TIMEOUT_MS: u64 = 15_000;
+pub const SUBSCRIPTION_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const AUTO_UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const STORE_FILE: &str = "subscriptions.json";
+const SUB_DIR: &str = "subscriptions";
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct StoredSubscription {
+    id: String,
+    name: String,
+    url: String,
+    #[serde(default)]
+    auto_update: bool,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    last_attempt_at: String,
+    #[serde(default)]
+    last_error: String,
+    #[serde(default)]
+    last_success_unix: u64,
+    #[serde(default)]
+    skipped_nodes: u32,
+    #[serde(default)]
+    total_nodes: u32,
+    #[serde(default)]
+    usage: SubscriptionUsage,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SubscriptionStore {
+    #[serde(default = "store_version")]
+    version: u32,
+    #[serde(default)]
+    active_id: String,
+    #[serde(default)]
+    entries: Vec<StoredSubscription>,
+}
+
+fn store_version() -> u32 {
+    1
+}
+
+impl Default for SubscriptionStore {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            active_id: String::new(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CleanOutcome {
+    pub yaml: String,
+    pub total_proxies: usize,
+    pub skipped_nodes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl CleanOutcome {
+    pub fn skipped_count(&self) -> u32 {
+        self.skipped_nodes.len() as u32
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FetchedSubscription {
+    pub cleaned: CleanOutcome,
+    pub usage: SubscriptionUsage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobKind {
+    Add,
+    Refresh,
+    AutoRefresh,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingJob {
+    pub id: String,
+    pub url: String,
+    pub name_hint: String,
+    pub auto_update: bool,
+    pub kind: JobKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobOutcome {
+    pub job: PendingJob,
+    pub result: Result<FetchedSubscription, String>,
+}
+
+pub struct SubscriptionManager {
+    paths: RuntimePaths,
+    store: SubscriptionStore,
+    pending: Option<PendingJob>,
+    tx: Sender<JobOutcome>,
+    rx: Receiver<JobOutcome>,
+    busy_action: String,
+    last_notice: String,
+    last_notice_error: bool,
+    last_auto_sweep: Instant,
+}
+
+impl SubscriptionManager {
+    pub fn new(paths: &RuntimePaths) -> Self {
+        let store = load_store(&paths.home);
+        let (tx, rx) = channel();
+        Self {
+            paths: paths.clone(),
+            store,
+            pending: None,
+            tx,
+            rx,
+            busy_action: String::new(),
+            last_notice: String::new(),
+            last_notice_error: false,
+            last_auto_sweep: Instant::now(),
+        }
+    }
+
+    pub fn snapshot(&self) -> SubscriptionSnapshot {
+        let busy = self.pending.is_some();
+        let entries = self
+            .store
+            .entries
+            .iter()
+            .map(|entry| SubscriptionEntry {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                host: url_host(&entry.url),
+                active: entry.id == self.store.active_id,
+                auto_update: entry.auto_update,
+                updated_at: entry.updated_at.clone(),
+                last_error: entry.last_error.clone(),
+                skipped_nodes: entry.skipped_nodes,
+                total_nodes: entry.total_nodes,
+                usage: entry.usage.clone(),
+                has_saved: saved_path(&self.paths.home, &entry.id).is_file(),
+            })
+            .collect();
+        SubscriptionSnapshot {
+            entries,
+            active_id: self.store.active_id.clone(),
+            has_profile: self.paths.active_profile().is_some(),
+            busy,
+            busy_action: if busy {
+                self.busy_action.clone()
+            } else {
+                String::new()
+            },
+            last_notice: self.last_notice.clone(),
+            last_notice_error: self.last_notice_error,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn clear_notice(&mut self) {
+        self.last_notice.clear();
+        self.last_notice_error = false;
+    }
+
+    pub fn start_add(
+        &mut self,
+        url: &str,
+        name: Option<String>,
+        proxy: Option<String>,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err(weir_text!(
+                "已有订阅任务在进行中，请稍候",
+                "Another subscription task is already running"
+            )
+            .to_string());
+        }
+        let url = validate_subscription_url(url)?;
+        register_redacted_url(&url);
+        let id = subscription_id(&url);
+        let existing = self.store.entries.iter().find(|entry| entry.id == id);
+        let name_hint = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .or_else(|| existing.map(|e| e.name.clone()))
+            .unwrap_or_else(|| default_name(&url));
+        let job = PendingJob {
+            id,
+            url,
+            name_hint,
+            auto_update: existing.map(|e| e.auto_update).unwrap_or(true),
+            kind: if existing.is_some() {
+                JobKind::Refresh
+            } else {
+                JobKind::Add
+            },
+        };
+        self.spawn(job, proxy, "add");
+        Ok(())
+    }
+
+    pub fn start_refresh(&mut self, id: &str, proxy: Option<String>) -> Result<(), String> {
+        if self.is_busy() {
+            return Err(weir_text!(
+                "已有订阅任务在进行中，请稍候",
+                "Another subscription task is already running"
+            )
+            .to_string());
+        }
+        let Some(entry) = self.store.entries.iter().find(|entry| entry.id == id) else {
+            return Err(weir_text!("订阅不存在", "Subscription not found").to_string());
+        };
+        register_redacted_url(&entry.url);
+        let job = PendingJob {
+            id: entry.id.clone(),
+            url: entry.url.clone(),
+            name_hint: entry.name.clone(),
+            auto_update: entry.auto_update,
+            kind: JobKind::Refresh,
+        };
+        self.spawn(job, proxy, "refresh");
+        Ok(())
+    }
+
+    pub fn start_auto_refresh(&mut self, proxy: Option<String>) -> Option<String> {
+        if self.is_busy() || self.last_auto_sweep.elapsed() < Duration::from_secs(60) {
+            return None;
+        }
+        self.last_auto_sweep = Instant::now();
+        let now = now_unix();
+        let due = self
+            .store
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.auto_update
+                    && (entry.last_success_unix == 0
+                        || now.saturating_sub(entry.last_success_unix) >= AUTO_UPDATE_INTERVAL_SECS)
+            })
+            .cloned()?;
+        register_redacted_url(&due.url);
+        let id = due.id.clone();
+        let job = PendingJob {
+            id: due.id,
+            url: due.url,
+            name_hint: due.name,
+            auto_update: true,
+            kind: JobKind::AutoRefresh,
+        };
+        self.spawn(job, proxy, "auto refresh");
+        Some(id)
+    }
+
+    fn spawn(&mut self, job: PendingJob, proxy: Option<String>, action: &str) {
+        let worker_job = job.clone();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("weir-subscription".into())
+            .spawn(move || {
+                let result = fetch_subscription(&worker_job.url, proxy.as_deref());
+                let _ = tx.send(JobOutcome {
+                    job: worker_job,
+                    result,
+                });
+            });
+        self.pending = Some(job);
+        self.busy_action = action.to_string();
+    }
+
+    pub fn poll(&mut self) -> Option<JobOutcome> {
+        match self.rx.try_recv() {
+            Ok(outcome) => {
+                self.pending = None;
+                self.busy_action.clear();
+                Some(outcome)
+            }
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn pending_id(&self) -> Option<&str> {
+        self.pending.as_ref().map(|job| job.id.as_str())
+    }
+
+    /// Called after `mihomo -t` and hot reload succeeded. Persists the cleaned
+    /// YAML as this subscription's last-good snapshot and makes it active.
+    pub fn commit_success(&mut self, job: &PendingJob, fetched: FetchedSubscription) {
+        let _ = write_saved(&self.paths.home, &job.id, &fetched.cleaned.yaml);
+        let now = timestamp();
+        let entry = if let Some(entry) = self
+            .store
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == job.id)
+        {
+            entry.url = job.url.clone();
+            entry.name = job.name_hint.clone();
+            entry.updated_at = now.clone();
+            entry.last_attempt_at = now;
+            entry.last_error.clear();
+            entry.last_success_unix = now_unix();
+            entry.skipped_nodes = fetched.cleaned.skipped_count();
+            entry.total_nodes = fetched.cleaned.total_proxies as u32;
+            entry.usage = fetched.usage.clone();
+            entry.clone()
+        } else {
+            let entry = StoredSubscription {
+                id: job.id.clone(),
+                name: job.name_hint.clone(),
+                url: job.url.clone(),
+                auto_update: job.auto_update,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                last_attempt_at: now,
+                last_error: String::new(),
+                last_success_unix: now_unix(),
+                skipped_nodes: fetched.cleaned.skipped_count(),
+                total_nodes: fetched.cleaned.total_proxies as u32,
+                usage: fetched.usage.clone(),
+            };
+            self.store.entries.push(entry.clone());
+            entry
+        };
+        if job.kind == JobKind::Add
+            || self.store.active_id == entry.id
+            || self.store.active_id.is_empty()
+        {
+            self.store.active_id = entry.id.clone();
+        }
+        self.last_notice = skipped_notice(entry.skipped_nodes, entry.total_nodes);
+        self.last_notice_error = false;
+        let _ = save_store(&self.paths.home, &self.store);
+    }
+
+    pub fn record_failure(&mut self, job: Option<&PendingJob>, error: String) {
+        let now = timestamp();
+        if let Some(job) = job {
+            if let Some(entry) = self
+                .store
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == job.id)
+            {
+                entry.last_attempt_at = now;
+                entry.last_error = error.clone();
+            }
+            let _ = save_store(&self.paths.home, &self.store);
+        }
+        self.last_notice = error;
+        self.last_notice_error = true;
+    }
+
+    pub fn note_local_success(&mut self, skipped: u32, total: u32) {
+        self.last_notice = skipped_notice(skipped, total);
+        self.last_notice_error = false;
+    }
+
+    pub fn note_error(&mut self, error: String) {
+        self.last_notice = error;
+        self.last_notice_error = true;
+    }
+
+    /// Returns cleaned YAML for an existing saved subscription. The caller
+    /// preflights and applies it before calling `commit_select`.
+    pub fn prepare_select(&self, id: &str) -> Result<String, String> {
+        if !self.store.entries.iter().any(|entry| entry.id == id) {
+            return Err(weir_text!("订阅不存在", "Subscription not found").to_string());
+        }
+        let path = saved_path(&self.paths.home, id);
+        fs::read_to_string(&path).map_err(|_| {
+            weir_text!(
+                "该订阅尚未保存有效配置，请先刷新",
+                "This subscription has no valid saved profile; refresh it first"
+            )
+            .to_string()
+        })
+    }
+
+    pub fn commit_select(&mut self, id: &str) {
+        self.store.active_id = id.to_string();
+        if let Some(entry) = self.store.entries.iter().find(|entry| entry.id == id) {
+            self.last_notice = skipped_notice(entry.skipped_nodes, entry.total_nodes);
+            self.last_notice_error = false;
+        }
+        let _ = save_store(&self.paths.home, &self.store);
+    }
+
+    /// Removes a subscription and its saved YAML. Returns the next active
+    /// cleaned YAML when another subscription should be applied, or an empty
+    /// string when no subscription remains and the active profile was removed.
+    pub fn delete(&mut self, id: &str) -> Result<Option<String>, String> {
+        let Some(pos) = self.store.entries.iter().position(|entry| entry.id == id) else {
+            return Err(weir_text!("订阅不存在", "Subscription not found").to_string());
+        };
+        let was_active = self.store.active_id == id;
+        self.store.entries.remove(pos);
+        let _ = fs::remove_file(saved_path(&self.paths.home, id));
+        if !was_active {
+            let _ = save_store(&self.paths.home, &self.store);
+            return Ok(None);
+        }
+        if let Some(next) = self
+            .store
+            .entries
+            .iter()
+            .find(|entry| saved_path(&self.paths.home, &entry.id).is_file())
+            .map(|entry| entry.id.clone())
+        {
+            self.store.active_id = next.clone();
+            let _ = save_store(&self.paths.home, &self.store);
+            let yaml = fs::read_to_string(saved_path(&self.paths.home, &next))
+                .map_err(|e| e.to_string())?;
+            return Ok(Some(yaml));
+        }
+        self.store.active_id.clear();
+        let _ = save_store(&self.paths.home, &self.store);
+        let profile = self.paths.profile_yaml.clone();
+        if profile.exists() {
+            let _ = fs::copy(&profile, self.paths.run.join("last-good-subscription.yaml"));
+            let _ = fs::remove_file(&profile);
+        }
+        let json_profile = self.paths.profile_json.clone();
+        if json_profile.exists() {
+            let _ = fs::remove_file(&json_profile);
+        }
+        Ok(Some(String::new()))
+    }
+
+    pub fn set_auto(&mut self, id: &str, auto_update: bool) -> Result<(), String> {
+        let Some(entry) = self.store.entries.iter_mut().find(|entry| entry.id == id) else {
+            return Err(weir_text!("订阅不存在", "Subscription not found").to_string());
+        };
+        entry.auto_update = auto_update;
+        save_store(&self.paths.home, &self.store)
+    }
+
+    /// Applies a locally selected YAML file immediately. The caller preflights
+    /// and applies the returned YAML first, then calls `commit_local`.
+    pub fn prepare_local(&mut self, name: &str, raw_yaml: &str) -> Result<CleanOutcome, String> {
+        let cleaned = clean_subscription(raw_yaml)?;
+        let id = local_id(name, raw_yaml);
+        self.pending = None;
+        let _ = id;
+        Ok(cleaned)
+    }
+
+    pub fn commit_local(
+        &mut self,
+        name: &str,
+        raw_yaml: &str,
+        cleaned: &CleanOutcome,
+    ) -> Result<(), String> {
+        let now = timestamp();
+        let id = local_id(name, raw_yaml);
+        let entry_name = if name.trim().is_empty() {
+            weir_text!("本地订阅", "Local profile").to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let _ = write_saved(&self.paths.home, &id, &cleaned.yaml);
+        if let Some(entry) = self.store.entries.iter_mut().find(|e| e.id == id) {
+            entry.name = entry_name;
+            entry.updated_at = now.clone();
+            entry.last_attempt_at = now;
+            entry.last_error.clear();
+            entry.last_success_unix = now_unix();
+            entry.skipped_nodes = cleaned.skipped_count();
+            entry.total_nodes = cleaned.total_proxies as u32;
+            entry.url.clear();
+        } else {
+            self.store.entries.push(StoredSubscription {
+                id: id.clone(),
+                name: entry_name,
+                url: String::new(),
+                auto_update: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                last_attempt_at: now,
+                last_error: String::new(),
+                last_success_unix: now_unix(),
+                skipped_nodes: cleaned.skipped_count(),
+                total_nodes: cleaned.total_proxies as u32,
+                usage: SubscriptionUsage::default(),
+            });
+        }
+        self.store.active_id = id;
+        self.last_notice = skipped_notice(cleaned.skipped_count(), cleaned.total_proxies as u32);
+        self.last_notice_error = false;
+        save_store(&self.paths.home, &self.store)
+    }
+
+    /// Ensures the active subscription is still backed by its last-good saved
+    /// copy. Used when the live profile is missing or failed preflight.
+    pub fn last_good_for_active(&self) -> Option<(String, String)> {
+        let entry = self
+            .store
+            .entries
+            .iter()
+            .find(|entry| entry.id == self.store.active_id)?;
+        let yaml = fs::read_to_string(saved_path(&self.paths.home, &entry.id)).ok()?;
+        Some((entry.id.clone(), yaml))
+    }
+
+    pub fn has_valid_entries(&self) -> bool {
+        self.store
+            .entries
+            .iter()
+            .any(|entry| saved_path(&self.paths.home, &entry.id).is_file())
+    }
+
+    pub fn active_id(&self) -> &str {
+        &self.store.active_id
+    }
+
+    pub fn active_usage(&self) -> Option<SubscriptionUsage> {
+        self.store
+            .entries
+            .iter()
+            .find(|entry| entry.id == self.store.active_id)
+            .map(|entry| entry.usage.clone())
+    }
+}
+
+pub fn skipped_notice(skipped: u32, total: u32) -> String {
+    if skipped == 0 {
+        format!(
+            weir_text!(
+                "订阅已更新 · {total} 个节点",
+                "Subscription updated · {total} nodes"
+            ),
+            total = total
+        )
+    } else {
+        format!(
+            weir_text!(
+                "已跳过 {skipped} 个无效节点 · 保留 {kept} 个可用节点",
+                "Skipped {skipped} invalid nodes · kept {kept} usable nodes"
+            ),
+            skipped = skipped,
+            kept = total
+        )
+    }
+}
+
+fn subscription_dir(home: &Path) -> PathBuf {
+    home.join(SUB_DIR)
+}
+
+fn store_path(home: &Path) -> PathBuf {
+    home.join(STORE_FILE)
+}
+
+fn valid_subscription_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub fn saved_path(home: &Path, id: &str) -> PathBuf {
+    let safe_id = if valid_subscription_id(id) {
+        id
+    } else {
+        "__invalid__"
+    };
+    subscription_dir(home).join(format!("{safe_id}.yaml"))
+}
+
+fn write_saved(home: &Path, id: &str, yaml: &str) -> std::io::Result<()> {
+    if !valid_subscription_id(id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid subscription id",
+        ));
+    }
+    let dir = subscription_dir(home);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.yaml"));
+    let tmp = dir.join(format!("{id}.yaml.tmp"));
+    fs::write(&tmp, yaml.as_bytes())?;
+    fs::rename(&tmp, &path)
+}
+
+fn load_store(home: &Path) -> SubscriptionStore {
+    let mut store = fs::read(store_path(home))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SubscriptionStore>(&bytes).ok())
+        .unwrap_or_default();
+    store
+        .entries
+        .retain(|entry| valid_subscription_id(&entry.id));
+    for entry in &store.entries {
+        if !entry.url.is_empty() {
+            register_redacted_url(&entry.url);
+        }
+    }
+    if !store.active_id.is_empty()
+        && !store
+            .entries
+            .iter()
+            .any(|entry| entry.id == store.active_id)
+    {
+        store.active_id.clear();
+    }
+    store
+}
+
+fn save_store(home: &Path, store: &SubscriptionStore) -> Result<(), String> {
+    let path = store_path(home);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+pub fn validate_subscription_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(weir_text!("请输入订阅链接", "Enter a subscription URL").to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err(weir_text!(
+            "订阅链接需以 http:// 或 https:// 开头",
+            "Subscription URL must start with http:// or https://"
+        )
+        .to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(weir_text!(
+            "订阅链接包含空白或控制字符",
+            "Subscription URL contains whitespace or control characters"
+        )
+        .to_string());
+    }
+    if url_host(trimmed).is_empty() {
+        return Err(weir_text!("订阅链接缺少主机名", "Subscription URL has no host").to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Host-only display form; never includes path, query, fragment or userinfo.
+pub fn url_host(url: &str) -> String {
+    let Some((_, rest)) = url.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return String::new();
+    }
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|h| format!("{h}]"))
+            .unwrap_or_else(|| authority.to_string())
+    } else {
+        authority
+            .rsplit_once(':')
+            .filter(|(_, port)| !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()))
+            .map(|(host, _)| host.to_string())
+            .unwrap_or_else(|| authority.to_string())
+    };
+    host.to_ascii_lowercase()
+}
+
+fn default_name(url: &str) -> String {
+    let host = url_host(url);
+    if host.is_empty() {
+        weir_text!("远程订阅", "Remote subscription").to_string()
+    } else {
+        host
+    }
+}
+
+fn subscription_id(url: &str) -> String {
+    let digest = Sha256::digest(url.as_bytes());
+    digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+fn local_id(name: &str, raw_yaml: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(raw_yaml.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "local-{}",
+        digest
+            .iter()
+            .take(5)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+fn timestamp() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parses `upload=...; download=...; total=...; expire=...` into byte counts
+/// and a unix expiry timestamp. Unknown or malformed fields are ignored.
+pub fn parse_userinfo(header: &str) -> SubscriptionUsage {
+    let mut usage = SubscriptionUsage::default();
+    for part in header.split([';', ',']) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let Ok(number) = value.trim().parse::<u64>() else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "upload" => usage.upload = number,
+            "download" => usage.download = number,
+            "total" => usage.total = number,
+            "expire" => usage.expire = number,
+            _ => {}
+        }
+    }
+    usage
+}
+
+/// Fetches, parses and cleans a subscription. Returns a readable error with no
+/// URL content so callers can store/display it without extra redaction.
+pub fn fetch_subscription(url: &str, proxy: Option<&str>) -> Result<FetchedSubscription, String> {
+    fetch_subscription_policy(url, proxy, false)
+}
+
+#[cfg(test)]
+pub(crate) fn fetch_subscription_for_test(
+    url: &str,
+    proxy: Option<&str>,
+) -> Result<FetchedSubscription, String> {
+    fetch_subscription_policy(url, proxy, true)
+}
+
+fn fetch_subscription_policy(
+    url: &str,
+    proxy: Option<&str>,
+    allow_loopback_test: bool,
+) -> Result<FetchedSubscription, String> {
+    #[cfg(test)]
+    let fetched = if allow_loopback_test {
+        probe::http_get_custom_for_test(
+            url,
+            proxy,
+            SUBSCRIPTION_FETCH_TIMEOUT_MS,
+            SUBSCRIPTION_MAX_BYTES,
+            SUBSCRIPTION_UA,
+        )
+    } else {
+        probe::http_get_custom(
+            url,
+            proxy,
+            SUBSCRIPTION_FETCH_TIMEOUT_MS,
+            SUBSCRIPTION_MAX_BYTES,
+            SUBSCRIPTION_UA,
+        )
+    };
+    #[cfg(not(test))]
+    let fetched = {
+        let _ = allow_loopback_test;
+        probe::http_get_custom(
+            url,
+            proxy,
+            SUBSCRIPTION_FETCH_TIMEOUT_MS,
+            SUBSCRIPTION_MAX_BYTES,
+            SUBSCRIPTION_UA,
+        )
+    };
+    let response = fetched.map_err(|err| {
+        if err.kind == probe::ProbeErrorKind::Timeout {
+            weir_text!(
+                "订阅拉取超时，已保留上一份可用配置",
+                "Subscription fetch timed out; the last-good profile was kept"
+            )
+            .to_string()
+        } else {
+            format!(
+                weir_text!(
+                    "订阅拉取失败：{}；已保留上一份可用配置",
+                    "Subscription fetch failed: {}; the last-good profile was kept"
+                ),
+                err.kind.label()
+            )
+        }
+    })?;
+    if response.status != 200 {
+        return Err(format!(
+            weir_text!(
+                "订阅服务器返回 HTTP {}；已保留上一份可用配置",
+                "Subscription server returned HTTP {}; the last-good profile was kept"
+            ),
+            response.status
+        ));
+    }
+    if response.truncated || response.body.len() > SUBSCRIPTION_MAX_BYTES {
+        return Err(weir_text!(
+            "订阅内容超过 4 MiB 上限；已保留上一份可用配置",
+            "Subscription response exceeded the 4 MiB limit; the last-good profile was kept"
+        )
+        .to_string());
+    }
+    if response.body.is_empty() {
+        return Err(weir_text!(
+            "订阅内容为空；已保留上一份可用配置",
+            "Subscription response was empty; the last-good profile was kept"
+        )
+        .to_string());
+    }
+    let raw = String::from_utf8_lossy(&response.body);
+    let cleaned = clean_subscription(&raw)?;
+    let usage = response
+        .header("subscription-userinfo")
+        .map(parse_userinfo)
+        .unwrap_or_default();
+    Ok(FetchedSubscription { cleaned, usage })
+}
+
+const SUPPORTED_TYPES: &[&str] = &[
+    "ss",
+    "ssr",
+    "vmess",
+    "vless",
+    "trojan",
+    "hysteria",
+    "hysteria2",
+    "tuic",
+    "wireguard",
+    "socks5",
+    "http",
+    "snell",
+    "mieru",
+    "anytls",
+];
+
+fn yaml_key(key: &str) -> YamlValue {
+    YamlValue::String(key.to_string())
+}
+
+fn map_str<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a str> {
+    map.get(yaml_key(key)).and_then(YamlValue::as_str)
+}
+
+fn proxy_port(map: &serde_yaml::Mapping) -> Option<u16> {
+    match map.get(yaml_key("port"))? {
+        YamlValue::Number(number) => number
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0),
+        YamlValue::String(text) => text.trim().parse::<u16>().ok().filter(|port| *port > 0),
+        _ => None,
+    }
+}
+
+fn non_empty(map: &serde_yaml::Mapping, key: &str) -> bool {
+    map_str(map, key)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+}
+
+/// Validates one `proxies` entry and returns its name when usable.
+fn inspect_proxy(value: &YamlValue, index: usize) -> Result<String, String> {
+    let Some(map) = value.as_mapping() else {
+        return Err(format!("node#{index}"));
+    };
+    let name = map_str(map, "name")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("node#{}", index + 1))?;
+    let kind = map_str(map, "type")
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if kind.is_empty() || !SUPPORTED_TYPES.contains(&kind.as_str()) {
+        return Err(name);
+    }
+    if !non_empty(map, "server") || proxy_port(map).is_none() {
+        return Err(name);
+    }
+    let required: &[&str] = match kind.as_str() {
+        "ss" => &["cipher", "password"],
+        "ssr" => &["cipher", "password", "protocol"],
+        "vmess" | "vless" => &["uuid"],
+        "trojan" => &["password"],
+        "snell" => &["psk"],
+        _ => &[],
+    };
+    if required.iter().any(|field| !non_empty(map, field)) {
+        return Err(name);
+    }
+    if kind == "vless" {
+        // VLESS without a peer encryption method is still accepted by modern
+        // mihomo, so only an invalid explicit port/name/uuid rejects here.
+    }
+    Ok(name)
+}
+
+const REMOTE_TOP_LEVEL_KEYS: &[&str] = &[
+    "proxies",
+    "proxy-groups",
+    "rules",
+    "sub-rules",
+    "rule-providers",
+    "proxy-providers",
+];
+const YAML_MAX_FLOW_DEPTH: usize = 32;
+const YAML_MAX_INDENT: usize = 128;
+const YAML_MAX_LINES: usize = 100_000;
+const YAML_MAX_NODES: usize = 200_000;
+
+fn yaml_precheck(raw: &str) -> Result<(), String> {
+    if raw.len() > SUBSCRIPTION_MAX_BYTES {
+        return Err(weir_text!(
+            "订阅文件超过 4 MiB 上限",
+            "Subscription document exceeded the 4 MiB limit"
+        )
+        .to_string());
+    }
+    let mut lines = 0usize;
+    let mut flow_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut line_start = true;
+    let mut prev_nonspace: Option<char> = None;
+    let mut prev_was_space = false;
+    let mut indent = 0usize;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            lines += 1;
+            if lines > YAML_MAX_LINES {
+                return Err(weir_text!(
+                    "订阅 YAML 行数超过上限",
+                    "Subscription YAML exceeded the line limit"
+                )
+                .to_string());
+            }
+            in_single = false;
+            in_double = false;
+            line_start = true;
+            prev_nonspace = None;
+            prev_was_space = false;
+            indent = 0;
+            continue;
+        }
+        if line_start && ch != ' ' && ch != '\t' && ch != '\r' {
+            line_start = false;
+        }
+        if line_start {
+            if ch == ' ' {
+                indent += 1;
+                if indent > YAML_MAX_INDENT {
+                    return Err(weir_text!(
+                        "订阅 YAML 嵌套过深",
+                        "Subscription YAML nesting is too deep"
+                    )
+                    .to_string());
+                }
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    let _ = chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+            prev_was_space = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == '"' {
+                in_double = false;
+            }
+            prev_was_space = false;
+            continue;
+        }
+        if ch == '#' && (prev_was_space || prev_nonspace.is_none()) {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    lines += 1;
+                    if lines > YAML_MAX_LINES {
+                        return Err(weir_text!(
+                            "订阅 YAML 行数超过上限",
+                            "Subscription YAML exceeded the line limit"
+                        )
+                        .to_string());
+                    }
+                    break;
+                }
+            }
+            line_start = true;
+            prev_nonspace = None;
+            prev_was_space = false;
+            indent = 0;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            prev_nonspace = Some(ch);
+            prev_was_space = false;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            prev_nonspace = Some(ch);
+            prev_was_space = false;
+            continue;
+        }
+        match ch {
+            '[' | '{' => {
+                flow_depth += 1;
+                if flow_depth > YAML_MAX_FLOW_DEPTH {
+                    return Err(weir_text!(
+                        "订阅 YAML 嵌套过深",
+                        "Subscription YAML nesting is too deep"
+                    )
+                    .to_string());
+                }
+                prev_nonspace = Some(ch);
+                prev_was_space = false;
+            }
+            ']' | '}' => {
+                flow_depth = flow_depth.saturating_sub(1);
+                prev_nonspace = Some(ch);
+                prev_was_space = false;
+            }
+            ' ' | '\t' | '\r' => {
+                prev_was_space = true;
+            }
+            '&' | '*' => {
+                let at_token_start = prev_nonspace.is_none()
+                    || (prev_was_space
+                        && prev_nonspace
+                            .is_some_and(|prev| matches!(prev, ':' | '-' | ',' | '[' | '{' | '?')));
+                if at_token_start
+                    && chars.peek().is_some_and(|next| {
+                        !next.is_whitespace() && !matches!(next, '[' | ']' | '{' | '}' | ',')
+                    })
+                {
+                    return Err(weir_text!(
+                        "订阅 YAML 不允许锚点或别名（& / *）",
+                        "Subscription YAML anchors and aliases (& / *) are not allowed"
+                    )
+                    .to_string());
+                }
+                prev_nonspace = Some(ch);
+                prev_was_space = false;
+            }
+            _ => {
+                prev_nonspace = Some(ch);
+                prev_was_space = false;
+            }
+        }
+    }
+    if in_single || in_double {
+        return Err(weir_text!(
+            "订阅 YAML 存在未闭合的引号",
+            "Subscription YAML has an unterminated quote"
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
+fn yaml_node_count(value: &YamlValue, depth: usize, count: &mut usize) -> bool {
+    if depth > YAML_MAX_FLOW_DEPTH {
+        return false;
+    }
+    *count = count.saturating_add(1);
+    if *count > YAML_MAX_NODES {
+        return false;
+    }
+    match value {
+        YamlValue::Sequence(items) => items
+            .iter()
+            .all(|item| yaml_node_count(item, depth + 1, count)),
+        YamlValue::Mapping(map) => map
+            .iter()
+            .all(|(_, value)| yaml_node_count(value, depth + 1, count)),
+        YamlValue::Tagged(tagged) => yaml_node_count(&tagged.value, depth + 1, count),
+        _ => true,
+    }
+}
+
+fn provider_url_is_safe(raw: &str) -> bool {
+    let Ok(url) = validate_subscription_url(raw) else {
+        return false;
+    };
+    let host = url_host(&url);
+    !host.is_empty() && !probe::static_host_forbidden(&host)
+}
+
+fn sanitize_provider_section(
+    root: &mut serde_yaml::Mapping,
+    key: &str,
+    warnings: &mut Vec<String>,
+) {
+    let Some(value) = root.get_mut(yaml_key(key)) else {
+        return;
+    };
+    let Some(providers) = value.as_mapping_mut() else {
+        warnings.push(format!("removed non-mapping `{key}` section"));
+        root.remove(yaml_key(key));
+        return;
+    };
+    let names: Vec<YamlValue> = providers.keys().cloned().collect();
+    for name in names {
+        let valid = providers
+            .get(&name)
+            .and_then(YamlValue::as_mapping)
+            .is_some_and(|map| {
+                let kind_ok = map
+                    .get(yaml_key("type"))
+                    .and_then(YamlValue::as_str)
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("http"));
+                let url_ok = map
+                    .get(yaml_key("url"))
+                    .and_then(YamlValue::as_str)
+                    .is_some_and(provider_url_is_safe);
+                kind_ok && url_ok
+            });
+        if !valid {
+            providers.remove(&name);
+            warnings.push(format!(
+                "removed unsafe `{key}` provider entry (only http providers with public URLs are allowed)"
+            ));
+            continue;
+        }
+        if let Some(map) = providers.get_mut(&name).and_then(YamlValue::as_mapping_mut) {
+            map.remove(yaml_key("path"));
+        }
+    }
+}
+
+fn strip_remote_top_level(root: &mut serde_yaml::Mapping, warnings: &mut Vec<String>) {
+    let keys: Vec<YamlValue> = root.keys().cloned().collect();
+    for key in keys {
+        let name = key.as_str().map(str::to_string).unwrap_or_default();
+        if !REMOTE_TOP_LEVEL_KEYS.contains(&name.as_str()) {
+            root.remove(&key);
+            if !name.is_empty() {
+                warnings.push(format!("stripped remote top-level key `{name}`"));
+            }
+            continue;
+        }
+        if matches!(name.as_str(), "rule-providers" | "proxy-providers") {
+            sanitize_provider_section(root, &name, warnings);
+        }
+    }
+}
+
+/// Tolerant cleaning before `mihomo -t`: strips unsafe remote top-level keys,
+/// sanitizes providers and removes dangling proxy-group references.
+pub fn clean_subscription(raw: &str) -> Result<CleanOutcome, String> {
+    yaml_precheck(raw)?;
+    let mut doc: YamlValue = serde_yaml::from_str(raw).map_err(|_| {
+        weir_text!(
+            "订阅内容不是有效的 YAML；已保留上一份可用配置",
+            "Subscription content is not valid YAML; the last-good profile was kept"
+        )
+        .to_string()
+    })?;
+    let mut node_count = 0usize;
+    if !yaml_node_count(&doc, 0, &mut node_count) {
+        return Err(weir_text!(
+            "订阅 YAML 节点数量或嵌套深度超过上限",
+            "Subscription YAML exceeded node count or nesting limits"
+        )
+        .to_string());
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    let Some(root) = doc.as_mapping_mut() else {
+        return Err(weir_text!(
+            "订阅顶层必须是 YAML 对象；已保留上一份可用配置",
+            "Subscription root must be a YAML mapping; the last-good profile was kept"
+        )
+        .to_string());
+    };
+    strip_remote_top_level(root, &mut warnings);
+    let Some(proxies_value) = root.get_mut(yaml_key("proxies")) else {
+        return Err(weir_text!(
+            "订阅缺少 proxies 节点列表",
+            "Subscription has no `proxies` list"
+        )
+        .to_string());
+    };
+    let Some(proxies) = proxies_value.as_sequence_mut() else {
+        return Err(weir_text!(
+            "订阅的 proxies 必须是列表",
+            "Subscription `proxies` must be a list"
+        )
+        .to_string());
+    };
+    let mut kept: Vec<YamlValue> = Vec::with_capacity(proxies.len());
+    let mut valid_names: BTreeSet<String> = BTreeSet::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for (index, proxy) in proxies.iter().enumerate() {
+        match inspect_proxy(proxy, index) {
+            Ok(name) => {
+                if valid_names.insert(name.clone()) {
+                    kept.push(proxy.clone());
+                } else {
+                    skipped.push(name);
+                }
+            }
+            Err(name) => skipped.push(name),
+        }
+    }
+    if kept.is_empty() {
+        return Err(weir_text!(
+            "订阅中没有可用的代理节点；已保留上一份可用配置",
+            "Subscription contains no usable proxy nodes; the last-good profile was kept"
+        )
+        .to_string());
+    }
+    let total_proxies = kept.len();
+    *proxies = kept;
+    let mut group_names: BTreeSet<String> = BTreeSet::new();
+    if let Some(groups) = root
+        .get(yaml_key("proxy-groups"))
+        .and_then(YamlValue::as_sequence)
+    {
+        for group in groups {
+            if let Some(name) = group.as_mapping().and_then(|map| map_str(map, "name")) {
+                group_names.insert(name.to_string());
+            }
+        }
+    }
+    let builtin = |name: &str| {
+        matches!(
+            name.to_ascii_uppercase().as_str(),
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+        )
+    };
+    struct GroupInfo {
+        name: String,
+        empty: bool,
+        has_non_group: bool,
+        member_groups: BTreeMap<String, usize>,
+    }
+    let mut infos: Vec<GroupInfo> = Vec::new();
+    let mut dependents: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    if let Some(groups) = root
+        .get(yaml_key("proxy-groups"))
+        .and_then(YamlValue::as_sequence)
+    {
+        for (index, group) in groups.iter().enumerate() {
+            let Some(map) = group.as_mapping() else {
+                continue;
+            };
+            let Some(name) = map_str(map, "name") else {
+                continue;
+            };
+            let list = map
+                .get(yaml_key("proxies"))
+                .and_then(YamlValue::as_sequence);
+            let empty = list.is_none_or(|items| items.is_empty());
+            let mut has_non_group = empty;
+            let mut member_groups: BTreeMap<String, usize> = BTreeMap::new();
+            if let Some(items) = list {
+                for member in items {
+                    let Some(member) = member.as_str() else {
+                        continue;
+                    };
+                    if valid_names.contains(member) || builtin(member) {
+                        has_non_group = true;
+                    } else if group_names.contains(member) {
+                        *member_groups.entry(member.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+            for member_name in member_groups.keys() {
+                dependents
+                    .entry(member_name.clone())
+                    .or_default()
+                    .push(index);
+            }
+            infos.push(GroupInfo {
+                name: name.to_string(),
+                empty,
+                has_non_group,
+                member_groups,
+            });
+        }
+    }
+    let mut alive_refs: Vec<usize> = infos
+        .iter()
+        .map(|info| info.member_groups.values().sum())
+        .collect();
+    let mut dropped_groups: BTreeSet<String> = BTreeSet::new();
+    let mut queued: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for (index, info) in infos.iter().enumerate() {
+        let alive = alive_refs.get(index).copied().unwrap_or(0);
+        if !info.empty && !info.has_non_group && alive == 0 && queued.insert(info.name.clone()) {
+            dropped_groups.insert(info.name.clone());
+            queue.push_back(info.name.clone());
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        if let Some(refs) = dependents.get(&name) {
+            for &dep_index in refs {
+                let Some(dep) = infos.get(dep_index) else {
+                    continue;
+                };
+                let count = dep.member_groups.get(&name).copied().unwrap_or(0);
+                let Some(alive) = alive_refs.get_mut(dep_index) else {
+                    continue;
+                };
+                *alive = alive.saturating_sub(count);
+                if !dep.empty
+                    && !dep.has_non_group
+                    && *alive == 0
+                    && queued.insert(dep.name.clone())
+                {
+                    dropped_groups.insert(dep.name.clone());
+                    queue.push_back(dep.name.clone());
+                }
+            }
+        }
+    }
+    if let Some(groups) = root
+        .get_mut(yaml_key("proxy-groups"))
+        .and_then(YamlValue::as_sequence_mut)
+    {
+        groups.retain(|group| {
+            group
+                .as_mapping()
+                .and_then(|map| map_str(map, "name"))
+                .is_none_or(|name| !dropped_groups.contains(name))
+        });
+        for group in groups.iter_mut() {
+            let Some(map) = group.as_mapping_mut() else {
+                continue;
+            };
+            let Some(list) = map
+                .get_mut(yaml_key("proxies"))
+                .and_then(YamlValue::as_sequence_mut)
+            else {
+                continue;
+            };
+            list.retain(|member| {
+                member.as_str().is_some_and(|member| {
+                    valid_names.contains(member)
+                        || builtin(member)
+                        || (group_names.contains(member) && !dropped_groups.contains(member))
+                })
+            });
+        }
+    }
+    if let Some(rules) = root
+        .get_mut(yaml_key("rules"))
+        .and_then(YamlValue::as_sequence_mut)
+    {
+        rules.retain(|rule| {
+            rule.as_str().is_none_or(|text| {
+                text.split(',')
+                    .skip(1)
+                    .all(|target| !dropped_groups.contains(target.trim()))
+            })
+        });
+    }
+    let yaml = serde_yaml::to_string(&doc).map_err(|e| e.to_string())?;
+    Ok(CleanOutcome {
+        yaml,
+        total_proxies,
+        skipped_nodes: skipped,
+        warnings,
+    })
+}
+
+/// JSON helper for the UI: converts a subscription usage value into the
+/// additive snapshot JSON shape used by diagnostics/tests.
+pub fn usage_json(usage: &SubscriptionUsage) -> JsonValue {
+    serde_json::json!({
+        "upload": usage.upload,
+        "download": usage.download,
+        "total": usage.total,
+        "expire": usage.expire,
+        "used": usage.used(),
+        "remaining": usage.remaining(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn parses_subscription_userinfo_header() {
+        let usage = parse_userinfo("upload=100; download=250; total=1000; expire=1767225600");
+        assert_eq!(usage.upload, 100);
+        assert_eq!(usage.download, 250);
+        assert_eq!(usage.used(), 350);
+        assert_eq!(usage.remaining(), Some(650));
+        assert_eq!(usage.expire, 1767225600);
+        let empty = parse_userinfo("garbage; total=nope");
+        assert!(!empty.has_any());
+    }
+
+    #[test]
+    fn strips_bad_nodes_and_dangling_group_references() {
+        let raw = r#"
+proxies:
+  - { name: "Tokyo-1", type: ss, server: jp.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+  - { name: "Bad-Port", type: ss, server: jp.example.test, port: 99999, cipher: aes-128-gcm, password: pass }
+  - { name: "Bad-Type", type: mystery, server: jp.example.test, port: 443 }
+  - { name: "Bad-Missing", type: vmess, server: jp.example.test, port: 443 }
+  - "not-a-map"
+  - { name: "Tokyo-1", type: ss, server: jp.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+  - { name: "Osaka-2", type: trojan, server: osaka.example.test, port: "8443", password: pass }
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Bad-Port", "Tokyo-1", "Bad-Type", "Bad-Missing", "not-a-map", "Osaka-2"]
+  - name: "Empty-After-Clean"
+    type: select
+    proxies: ["Bad-Port", "Bad-Type"]
+rules:
+  - "DOMAIN-SUFFIX,example.test,PROXY"
+  - "MATCH,Empty-After-Clean"
+"#;
+        let cleaned = clean_subscription(raw).unwrap();
+        assert_eq!(cleaned.total_proxies, 2);
+        assert_eq!(cleaned.skipped_count(), 5);
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let groups = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap();
+        assert_eq!(groups.len(), 1);
+        let group = groups[0].as_mapping().unwrap();
+        let members: Vec<&str> = group
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(members, vec!["Tokyo-1", "Osaka-2"]);
+        let rules: Vec<&str> = root
+            .get(yaml_key("rules"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(rules, vec!["DOMAIN-SUFFIX,example.test,PROXY"]);
+    }
+
+    #[test]
+    fn rejects_subscription_when_no_usable_proxy_remains() {
+        let raw = "proxies:\n  - { name: broken, type: ss, server: x, port: 0 }\n";
+        assert!(clean_subscription(raw).is_err());
+        assert!(clean_subscription("proxies: not-a-list").is_err());
+        assert!(clean_subscription("not: [valid").is_err());
+    }
+
+    #[test]
+    fn display_url_never_exposes_path_or_query_tokens() {
+        assert_eq!(
+            url_host("https://user:pass@sub.example.test:8443/api?token=secret"),
+            "sub.example.test"
+        );
+        let err = validate_subscription_url("ftp://example.test/x").unwrap_err();
+        assert!(!err.contains("example.test") || !err.contains("x"));
+        assert!(validate_subscription_url("https://sub.example.test/x?token=secret").is_ok());
+    }
+
+    #[test]
+    fn fetch_uses_clash_compatible_ua_and_keeps_userinfo() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            let text = String::from_utf8_lossy(&request[..n]).to_string();
+            assert!(
+                text.to_ascii_lowercase().contains("user-agent: clash.meta"),
+                "{text}"
+            );
+            let body = "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n  - { name: bad, type: ss, server: a.test, port: 99999 }\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSubscription-Userinfo: upload=1; download=2; total=10; expire=2000000000\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let url = format!("http://127.0.0.1:{port}/sub?token=local-secret");
+        register_redacted_url(&url);
+        let fetched = fetch_subscription_for_test(&url, None).unwrap();
+        handle.join().unwrap();
+        assert_eq!(fetched.cleaned.total_proxies, 1);
+        assert_eq!(fetched.cleaned.skipped_count(), 1);
+        assert_eq!(fetched.usage.total, 10);
+        assert_eq!(fetched.usage.remaining(), Some(7));
+    }
+
+    #[test]
+    fn fetch_failure_keeps_previous_store_without_error_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
+        let err = fetch_subscription_for_test(&url, None).unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("503"), "{err}");
+        assert!(!err.contains("must-not-leak"), "{err}");
+        assert!(!err.contains("127.0.0.1"), "{err}");
+    }
+
+    #[test]
+    fn manager_persists_entries_and_restores_last_good() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-store-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let job = PendingJob {
+            id: "abc123".into(),
+            url: "https://sub.example.test/api?token=secret".into(),
+            name_hint: "demo".into(),
+            auto_update: true,
+            kind: JobKind::Add,
+        };
+        let cleaned = clean_subscription(
+            "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n",
+        )
+        .unwrap();
+        manager.commit_success(
+            &job,
+            FetchedSubscription {
+                cleaned,
+                usage: SubscriptionUsage {
+                    upload: 5,
+                    download: 7,
+                    total: 100,
+                    expire: 2000000000,
+                },
+            },
+        );
+        assert!(saved_path(&paths.home, "abc123").is_file());
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert!(snapshot.entries[0].host.contains("sub.example.test"));
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains("secret"));
+        manager.record_failure(
+            Some(&job),
+            "fetch failed; the last-good profile was kept".to_string(),
+        );
+        assert!(saved_path(&paths.home, "abc123").is_file());
+        assert!(manager.snapshot().last_notice_error);
+        assert_eq!(
+            manager.last_good_for_active().unwrap().0,
+            "abc123",
+            "failed refresh keeps the verified last-good YAML"
+        );
+        assert_eq!(manager.active_usage().unwrap().total, 100);
+        let restored = SubscriptionManager::new(&paths);
+        assert_eq!(restored.last_good_for_active().unwrap().0, "abc123");
+        assert_eq!(restored.active_usage().unwrap().total, 100);
+        assert!(
+            restored.snapshot().entries[0]
+                .last_error
+                .contains("last-good")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strips_dangerous_top_level_keys_and_sanitizes_providers() {
+        let raw = r#"
+dns:
+  enable: true
+  nameserver: ["6.6.6.6"]
+hosts:
+  "bank.example": "203.0.113.9"
+tunnels: []
+geox-url:
+  geoip: "http://127.0.0.1/geoip.dat"
+proxies:
+  - { name: "Tokyo-1", type: trojan, server: jp.example.test, port: 443, password: pass }
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Tokyo-1"]
+rule-providers:
+  good:
+    type: http
+    url: https://rules.example.test/set.yaml
+    path: "../../escape.yaml"
+  bad-scheme:
+    type: file
+    url: https://rules.example.test/x
+  bad-host:
+    type: http
+    url: http://127.0.0.1/r.yaml
+proxy-providers:
+  good-proxy:
+    type: http
+    url: https://providers.example.test/a.yaml
+    path: "../../p.yaml"
+  local:
+    type: http
+    url: http://10.0.0.1/x.yaml
+rules:
+  - "MATCH,PROXY"
+"#;
+        let cleaned = clean_subscription(raw).expect("sanitized subscription");
+        assert!(!cleaned.warnings.is_empty());
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        for key in ["dns", "hosts", "tunnels", "geox-url"] {
+            assert!(root.get(yaml_key(key)).is_none(), "{key} must be stripped");
+        }
+        let rule_providers = root
+            .get(yaml_key("rule-providers"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert!(rule_providers.contains_key(yaml_key("good")));
+        assert!(
+            rule_providers
+                .get(yaml_key("good"))
+                .and_then(YamlValue::as_mapping)
+                .unwrap()
+                .get(yaml_key("path"))
+                .is_none()
+        );
+        assert!(!rule_providers.contains_key(yaml_key("bad-scheme")));
+        assert!(!rule_providers.contains_key(yaml_key("bad-host")));
+        let proxy_providers = root
+            .get(yaml_key("proxy-providers"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert!(proxy_providers.contains_key(yaml_key("good-proxy")));
+        assert!(
+            proxy_providers
+                .get(yaml_key("good-proxy"))
+                .and_then(YamlValue::as_mapping)
+                .unwrap()
+                .get(yaml_key("path"))
+                .is_none()
+        );
+        assert!(!proxy_providers.contains_key(yaml_key("local")));
+    }
+
+    #[test]
+    fn rejects_yaml_anchors_aliases_and_deep_flow_nesting() {
+        let anchored = r#"
+proxies: &nodes
+  - { name: "ok", type: trojan, server: a.test, port: 443, password: p }
+"#;
+        assert!(clean_subscription(anchored).is_err());
+        let aliased = r#"
+proxies:
+  - *nodes
+"#;
+        assert!(clean_subscription(aliased).is_err());
+        let deep = format!("proxies: {}x{}", "[".repeat(40), "]".repeat(40));
+        assert!(clean_subscription(&deep).is_err());
+        let ampersand_inside_scalar = r#"
+proxies:
+  - { name: "a&b", type: trojan, server: a.test, port: 443, password: p&q }
+"#;
+        assert!(clean_subscription(ampersand_inside_scalar).is_ok());
+    }
+
+    #[test]
+    fn subscription_ids_reject_path_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-id-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        fs::create_dir_all(subscription_dir(&paths.home)).unwrap();
+        fs::write(
+            store_path(&paths.home),
+            r#"{"version":1,"active_id":"../evil","entries":[{"id":"../evil","name":"x","url":"https://sub.example.test/x"}]}"#,
+        )
+        .unwrap();
+        let manager = SubscriptionManager::new(&paths);
+        assert!(manager.snapshot().entries.is_empty());
+        let path = saved_path(&paths.home, "../evil");
+        assert_eq!(path.parent(), Some(subscription_dir(&paths.home).as_path()));
+        assert!(!path.to_string_lossy().contains("evil"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provider_urls_reject_loopback_and_private_hosts() {
+        assert!(!provider_url_is_safe("http://127.0.0.1/r.yaml"));
+        assert!(!provider_url_is_safe("http://10.0.0.1/r.yaml"));
+        assert!(!provider_url_is_safe("http://169.254.169.254/latest"));
+        assert!(!provider_url_is_safe("http://localhost/r.yaml"));
+        assert!(provider_url_is_safe("https://rules.example.test/set.yaml"));
+    }
+}

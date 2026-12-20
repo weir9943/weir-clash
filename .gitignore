@@ -1,0 +1,32 @@
+# Build outputs
+/target/
+**/target/
+/dist/
+
+# Local runtime, credentials and logs (never commit)
+/runtime/
+/runtime/profile.yaml
+/runtime/profile.json
+/runtime/logs/
+/runtime/diagnostics/
+/runtime/audit/
+/docs/evidence/
+/keys/
+*.key
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
+_tmp*
+**/_tmp*
+
+# Local scratch / editor / crash artifacts
+*.rs.bk
+*.pdb
+*.log
+.System/
+
+# Python caches
+__pycache__/
+*.pyc

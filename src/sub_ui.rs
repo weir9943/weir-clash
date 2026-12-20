@@ -1,0 +1,701 @@
+//! Consumer subscription surfaces: the overview onboarding card and the
+//! right-hand management sheet. All network work runs in L1; the shell only
+//! sends ids/URLs and renders snapshot state.
+
+use gpui_kit::component::{
+    Disableable as _, IconName, Placement, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputState},
+    scroll::ScrollableElement as _,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use weir_contract::{
+    SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage, register_redacted_url, weir_text,
+};
+
+use crate::app::WeirApp;
+use crate::bridge::BridgeCommand;
+use crate::theme::{MONO_FAMILY, Palette, palette};
+use crate::widgets::{flat_card, sans_title};
+
+pub(crate) fn format_bytes(value: u64) -> String {
+    if value == 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut scaled = value as f64;
+    let mut unit = 0usize;
+    while scaled >= 1024.0 && unit + 1 < UNITS.len() {
+        scaled /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", value, UNITS[unit])
+    } else {
+        format!("{:.1} {}", scaled, UNITS[unit])
+    }
+}
+
+pub(crate) fn usage_summary(usage: &SubscriptionUsage) -> Option<String> {
+    if !usage.has_any() {
+        return None;
+    }
+    let used = usage.used();
+    let mut parts = Vec::new();
+    if usage.total > 0 {
+        parts.push(format!(
+            weir_text!("已用 {} / 剩余 {}", "{} used / {} left"),
+            format_bytes(used),
+            format_bytes(usage.remaining().unwrap_or(0))
+        ));
+    } else {
+        parts.push(format!(
+            weir_text!("已用 {}", "{} used"),
+            format_bytes(used)
+        ));
+    }
+    if usage.expire > 0 {
+        let expiry = chrono::DateTime::from_timestamp(usage.expire as i64, 0)
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        if !expiry.is_empty() {
+            parts.push(format!(weir_text!("到期 {}", "expires {}"), expiry));
+        }
+    }
+    Some(parts.join(" · "))
+}
+
+impl WeirApp {
+    pub(crate) fn subscription_snapshot(&self) -> SubscriptionSnapshot {
+        self.supervisor
+            .as_ref()
+            .map(|snapshot| snapshot.subscriptions.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn needs_subscription_onboarding(&self) -> bool {
+        if self.mock_mode {
+            return false;
+        }
+        let Some(supervisor) = self.supervisor.as_ref() else {
+            return false;
+        };
+        let subs = &supervisor.subscriptions;
+        !subs.has_profile && subs.entries.is_empty()
+    }
+
+    pub(crate) fn add_subscription_from_input(
+        &mut self,
+        source: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        let url = source.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.tun_notice = None;
+            self.tun_error =
+                Some(weir_text!("请输入订阅链接", "Enter a subscription URL").to_string());
+            cx.notify();
+            return;
+        }
+        register_redacted_url(&url);
+        self.tun_error = None;
+        self.tun_notice = Some(
+            weir_text!(
+                "正在拉取并校验订阅…",
+                "Fetching and validating subscription…"
+            )
+            .to_string(),
+        );
+        self.bridge
+            .send(BridgeCommand::SubscriptionAdd { url, name: None });
+        cx.notify();
+    }
+
+    pub(crate) fn import_subscription_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = crate::os_integration::pick_yaml_file() {
+            self.import_subscription_path(path, cx);
+        }
+    }
+
+    pub(crate) fn import_subscription_path(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_file() {
+            return;
+        }
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_default();
+        match std::fs::read_to_string(&path) {
+            Ok(yaml) if yaml.len() <= 8 * 1024 * 1024 => {
+                self.tun_error = None;
+                self.tun_notice = Some(
+                    weir_text!(
+                        "正在清洗并校验本地配置…",
+                        "Cleaning and validating local profile…"
+                    )
+                    .to_string(),
+                );
+                self.bridge
+                    .send(BridgeCommand::SubscriptionImportYaml { name, yaml });
+                cx.notify();
+            }
+            Ok(_) => {
+                self.tun_notice = None;
+                self.tun_error = Some(
+                    weir_text!("文件过大，最大 8 MB", "File is too large (max 8 MB)").to_string(),
+                );
+                cx.notify();
+            }
+            Err(_) => {
+                self.tun_notice = None;
+                self.tun_error = Some(
+                    weir_text!("无法读取所选文件", "Could not read the selected file").to_string(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn select_subscription(&mut self, id: String, cx: &mut Context<Self>) {
+        self.tun_error = None;
+        self.tun_notice = Some(
+            weir_text!(
+                "正在切换订阅并预检…",
+                "Switching subscription and running preflight…"
+            )
+            .to_string(),
+        );
+        self.bridge.send(BridgeCommand::SubscriptionSelect(id));
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_subscription(&mut self, id: String, cx: &mut Context<Self>) {
+        self.tun_error = None;
+        self.tun_notice = Some(weir_text!("正在刷新订阅…", "Refreshing subscription…").to_string());
+        self.bridge.send(BridgeCommand::SubscriptionRefresh(id));
+        cx.notify();
+    }
+
+    pub(crate) fn delete_subscription(&mut self, id: String, cx: &mut Context<Self>) {
+        self.tun_error = None;
+        self.tun_notice = Some(weir_text!("正在删除订阅…", "Removing subscription…").to_string());
+        self.bridge.send(BridgeCommand::SubscriptionDelete(id));
+        cx.notify();
+    }
+
+    pub(crate) fn set_subscription_auto(&mut self, id: String, auto: bool, cx: &mut Context<Self>) {
+        self.bridge
+            .send(BridgeCommand::SubscriptionSetAuto { id, auto });
+        cx.notify();
+    }
+
+    pub(crate) fn render_subscription_onboarding(
+        &self,
+        p: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.weak_entity();
+        let weak_pick = cx.weak_entity();
+        let busy = self.subscription_snapshot().busy;
+        let input = self.onboarding_url_input.clone();
+        let pad_x = if compact { 28. } else { 48. };
+        let weak_drop = cx.weak_entity();
+        let card = flat_card(p)
+            .id("subscription-onboarding-drop")
+            .w_full()
+            .max_w(px(680.))
+            .on_drop(move |paths: &ExternalPaths, _window, cx| {
+                if let Some(path) = paths.paths().first().cloned() {
+                    let _ = weak_drop.update(cx, |app, cx| {
+                        app.import_subscription_path(path, cx);
+                    });
+                }
+            })
+            .px(px(if compact { 22. } else { 32. }))
+            .py(px(if compact { 22. } else { 30. }))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(if compact { 12. } else { 16. }))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted)
+                            .child(weir_text!(
+                                "首次使用 · 导入订阅",
+                                "GET STARTED · IMPORT A SUBSCRIPTION"
+                            )),
+                    )
+                    .child(sans_title(
+                        weir_text!("把订阅交给 Weir，即刻开始。", "Bring your subscription. Weir handles the rest."),
+                        if compact { 24. } else { 30. },
+                        p.fg,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(20.))
+                            .text_color(p.muted)
+                            .child(weir_text!(
+                                "粘贴订阅链接或选择本地 YAML。校验前会自动跳过损坏节点，失败时保留上一份可用配置。",
+                                "Paste a subscription URL or pick a local YAML. Corrupt nodes are skipped, and the last-good profile is kept on failure."
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .when(compact, |this| this.flex_col().items_stretch())
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&input)
+                                        .w_full()
+                                        .h(px(36.))
+                                        .aria_label(weir_text!("订阅链接", "Subscription URL")),
+                                ),
+                            )
+                            .child(
+                                Button::new("onboarding-sub-import")
+                                    .primary()
+                                    .small()
+                                    .h(px(36.))
+                                    .px(px(14.))
+                                    .rounded(px(9.))
+                                    .label(weir_text!("一键导入", "Import"))
+                                    .disabled(busy)
+                                    .on_click(move |_, _window, cx| {
+                                        let input = input.clone();
+                                        let _ = weak.update(cx, |app, cx| {
+                                            app.add_subscription_from_input(input, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .when(compact, |this| this.flex_col().items_start())
+                            .child(
+                                Button::new("onboarding-sub-file")
+                                    .outline()
+                                    .small()
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(9.))
+                                    .icon(IconName::FileText)
+                                    .label(weir_text!("选择本地 YAML", "Choose local YAML"))
+                                    .disabled(busy)
+                                    .on_click(move |_, _window, cx| {
+                                        let _ = weak_pick.update(cx, |app, cx| {
+                                            app.import_subscription_file(cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.faint)
+                                    .child(weir_text!(
+                                        "链接仅存本机，日志与诊断自动脱敏",
+                                        "Links stay local and are redacted from logs"
+                                    )),
+                            ),
+                    ),
+            );
+
+        v_flex()
+            .size_full()
+            .px(px(pad_x))
+            .pt(px(if compact { 12. } else { 20. }))
+            .pb(px(if compact { 8. } else { 12. }))
+            .gap(px(if compact { 10. } else { 14. }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .justify_between()
+                    .child(sans_title(
+                        weir_text!("概览", "Overview"),
+                        if compact { 32. } else { 40. },
+                        p.fg,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn open_subscription_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        window.open_sheet_at(Placement::Right, cx, move |sheet, _window, cx| {
+            let Some(entity) = weak.upgrade() else {
+                return sheet;
+            };
+            let app = entity.read(cx);
+            let p = palette(app.dark);
+            let subs = app.subscription_snapshot();
+            let input = app.subscription_url_input.clone();
+            let weak_add = weak.clone();
+            let weak_pick = weak.clone();
+            let input_for_click = input.clone();
+            let busy = subs.busy;
+
+            let header = v_flex()
+                .w_full()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted)
+                        .child(weir_text!(
+                            "多订阅管理 · 静默更新可选",
+                            "SUBSCRIPTIONS · OPTIONAL AUTO-REFRESH"
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&input)
+                                    .w_full()
+                                    .h(px(34.))
+                                    .aria_label(weir_text!("订阅链接", "Subscription URL")),
+                            ),
+                        )
+                        .child(
+                            Button::new("sub-sheet-add")
+                                .primary()
+                                .small()
+                                .h(px(34.))
+                                .px(px(12.))
+                                .rounded(px(8.))
+                                .label(weir_text!("添加", "Add"))
+                                .disabled(busy)
+                                .on_click(move |_, _window, cx| {
+                                    let input = input_for_click.clone();
+                                    let _ = weak_add.update(cx, |app, cx| {
+                                        app.add_subscription_from_input(input, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("sub-sheet-pick")
+                                .outline()
+                                .small()
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .icon(IconName::FileText)
+                                .label(weir_text!("导入本地 YAML", "Import local YAML"))
+                                .disabled(busy)
+                                .on_click(move |_, _window, cx| {
+                                    let _ = weak_pick.update(cx, |app, cx| {
+                                        app.import_subscription_file(cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.faint)
+                                .child(weir_text!(
+                                    "拉取超时或校验失败时保留上一份可用配置",
+                                    "Timeouts or failed checks keep the last-good profile"
+                                )),
+                        ),
+                );
+
+            let list: AnyElement = if subs.entries.is_empty() {
+                flat_card(p)
+                    .w_full()
+                    .p(px(14.))
+                    .child(
+                        div().text_size(px(12.)).text_color(p.muted).child(weir_text!(
+                            "尚未保存订阅。粘贴链接或导入本地 YAML 即可开始。",
+                            "No saved subscriptions yet. Paste a URL or import a local YAML."
+                        )),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .children(subs.entries.iter().map(|entry| {
+                        subscription_entry_card(entry, busy, p, &weak)
+                    }))
+                    .into_any_element()
+            };
+
+            let footer = div()
+                .w_full()
+                .text_size(px(10.5))
+                .line_height(px(16.))
+                .text_color(p.faint)
+                .child(weir_text!(
+                    "订阅链接只保存在本机，所有日志、诊断包与控制台输出均替换为 [redacted-url]。",
+                    "Subscription URLs stay on this device and render as [redacted-url] in logs, diagnostics and console output."
+                ));
+
+            sheet
+                .size(px(440.))
+                .title(sans_title(
+                    weir_text!("订阅管理", "Subscriptions"),
+                    24.,
+                    p.fg,
+                ))
+                .child(
+                    v_flex()
+                        .id("sub-sheet-scroll")
+                        .size_full()
+                        .gap(px(12.))
+                        .pt(px(2.))
+                        .overflow_y_scrollbar()
+                        .child(header)
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1.))
+                                .bg(p.border),
+                        )
+                        .child(list)
+                        .child(footer),
+                )
+        });
+    }
+}
+
+fn subscription_entry_card(
+    entry: &SubscriptionEntry,
+    busy: bool,
+    p: Palette,
+    weak: &WeakEntity<WeirApp>,
+) -> AnyElement {
+    let weak_select = weak.clone();
+    let weak_refresh = weak.clone();
+    let weak_delete = weak.clone();
+    let weak_auto = weak.clone();
+    let id_select = entry.id.clone();
+    let id_refresh = entry.id.clone();
+    let id_delete = entry.id.clone();
+    let id_auto = entry.id.clone();
+    let usage = usage_summary(&entry.usage);
+    let active = entry.active;
+    let status = if active {
+        weir_text!("当前使用中", "Active").to_string()
+    } else if !entry.has_saved {
+        weir_text!("未保存有效配置", "No valid saved profile").to_string()
+    } else {
+        weir_text!("已就绪", "Ready").to_string()
+    };
+    let mut card = flat_card(p).w_full().px(px(13.)).py(px(11.)).child(
+        v_flex()
+            .w_full()
+            .gap(px(5.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.fg)
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.))
+                            .text_color(if active { p.green } else { p.faint })
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family(MONO_FAMILY)
+                    .text_size(px(10.))
+                    .text_color(p.muted)
+                    .truncate()
+                    .child(if entry.host.is_empty() {
+                        weir_text!("本地 YAML 文件", "Local YAML file").to_string()
+                    } else {
+                        entry.host.clone()
+                    }),
+            )
+            .when_some(usage, |this, usage| {
+                this.child(div().text_size(px(11.)).text_color(p.muted).child(usage))
+            })
+            .when(entry.skipped_nodes > 0, |this| {
+                this.child(div().text_size(px(11.)).text_color(p.amber).child(format!(
+                    weir_text!(
+                        "已跳过 {} 个无效节点，保留 {} 个可用节点",
+                        "Skipped {} invalid nodes, kept {} usable nodes"
+                    ),
+                    entry.skipped_nodes, entry.total_nodes
+                )))
+            })
+            .when(!entry.last_error.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(p.red)
+                        .child(entry.last_error.clone()),
+                )
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .pt(px(2.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(!active && entry.has_saved, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "sub-use-{}",
+                                        entry.id
+                                    )))
+                                    .small()
+                                    .primary()
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(7.))
+                                    .label(weir_text!("切换", "Use"))
+                                    .disabled(busy)
+                                    .on_click(
+                                        move |_, _window, cx| {
+                                            let id = id_select.clone();
+                                            let _ = weak_select.update(cx, |app, cx| {
+                                                app.select_subscription(id, cx);
+                                            });
+                                        },
+                                    ),
+                                )
+                            })
+                            .when(!entry.host.is_empty(), |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "sub-refresh-{}",
+                                        entry.id
+                                    )))
+                                    .small()
+                                    .ghost()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(7.))
+                                    .label(weir_text!("刷新", "Refresh"))
+                                    .disabled(busy)
+                                    .on_click(
+                                        move |_, _window, cx| {
+                                            let id = id_refresh.clone();
+                                            let _ = weak_refresh.update(cx, |app, cx| {
+                                                app.refresh_subscription(id, cx);
+                                            });
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("sub-delete-{}", entry.id)))
+                                    .small()
+                                    .ghost()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(7.))
+                                    .label(weir_text!("删除", "Remove"))
+                                    .disabled(busy)
+                                    .on_click(move |_, _window, cx| {
+                                        let id = id_delete.clone();
+                                        let _ = weak_delete.update(cx, |app, cx| {
+                                            app.delete_subscription(id, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                    .when(!entry.host.is_empty(), |this| {
+                        this.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(p.muted)
+                                        .child(weir_text!("自动", "Auto")),
+                                )
+                                .child(
+                                    Switch::new(SharedString::from(format!(
+                                        "sub-auto-{}",
+                                        entry.id
+                                    )))
+                                    .checked(entry.auto_update)
+                                    .on_change(
+                                        move |next, _window, cx| {
+                                            let id = id_auto.clone();
+                                            let next = *next;
+                                            let _ = weak_auto.update(cx, |app, cx| {
+                                                app.set_subscription_auto(id, next, cx);
+                                            });
+                                        },
+                                    ),
+                                ),
+                        )
+                    }),
+            ),
+    );
+    if !entry.updated_at.is_empty() {
+        card = card.child(
+            div()
+                .pt(px(3.))
+                .text_size(px(10.))
+                .text_color(p.faint)
+                .child(format!(
+                    weir_text!("上次更新 {}", "Updated {}"),
+                    entry.updated_at
+                )),
+        );
+    }
+    card.into_any_element()
+}
