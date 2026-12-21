@@ -12,7 +12,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod autostart;
 pub mod build_info;
+pub mod config_schema;
 
 pub const CONTRACT_VERSION: u32 = 1;
 pub const DEFAULT_CONTROL_PORT: u16 = 47811;

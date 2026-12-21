@@ -110,7 +110,20 @@ impl DelayTestRunner {
 
     /// Cancels any active generation and starts a new background batch.
     /// Returns the new generation id immediately; this call never waits on probes.
+    #[cfg(test)]
     pub fn submit(&self, names: Vec<String>, probe: DelayProbe) -> u64 {
+        self.submit_with_concurrency(names, probe, DELAY_TEST_CONCURRENCY)
+    }
+
+    /// Same as [`Self::submit`] with an explicit worker bound (from
+    /// `settings.json` `speed_test_concurrency`, already range-clamped).
+    pub fn submit_with_concurrency(
+        &self,
+        names: Vec<String>,
+        probe: DelayProbe,
+        concurrency: usize,
+    ) -> u64 {
+        let concurrency = concurrency.clamp(1, 64);
         let generation;
         let cancel = Arc::new(AtomicBool::new(false));
         let total = names.len().min(u32::MAX as usize) as u32;
@@ -136,7 +149,7 @@ impl DelayTestRunner {
 
         let names = Arc::new(names);
         let next = Arc::new(AtomicUsize::new(0));
-        let workers = DELAY_TEST_CONCURRENCY.min(names.len());
+        let workers = concurrency.min(names.len());
         let mut started = 0usize;
         for worker in 0..workers {
             let shared = self.shared.clone();
@@ -395,11 +408,20 @@ mod tests {
         let old_gen = runner.submit(old_names, slow);
         std::thread::sleep(Duration::from_millis(10));
 
-        let fast: DelayProbe = Arc::new(|_| Some(15));
+        let hold = Arc::new(AtomicBool::new(false));
+        let fast_hold = hold.clone();
+        let fast: DelayProbe = Arc::new(move |_| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !fast_hold.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Some(15)
+        });
         let new_names = vec!["fresh-a".to_string(), "fresh-b".to_string()];
         let new_gen = runner.submit(new_names, fast);
         assert!(new_gen > old_gen);
         assert!(runner.status().running);
+        hold.store(true, Ordering::Release);
 
         let status = wait_done(&runner, Duration::from_secs(3));
         assert_eq!(status.generation, new_gen);

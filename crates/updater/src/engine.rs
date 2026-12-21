@@ -651,6 +651,24 @@ mod tests {
     }
 
     #[test]
+    fn stable_and_preview_feeds_never_cross() {
+        let e = engine();
+        let stable = e.feed_for(UpdateTrack::Stable).expect("stable feed");
+        let preview = e.feed_for(UpdateTrack::Nightly).expect("preview feed");
+        assert_ne!(stable, preview);
+        assert!(stable.contains("stable.json"));
+        assert!(preview.contains("nightly.json"));
+        // A stable-track client without a stable feed must not silently fall
+        // back to the preview feed (and the reverse).
+        let mut only_preview = engine();
+        only_preview.feed_stable = None;
+        assert_eq!(only_preview.feed_for(UpdateTrack::Stable), None);
+        let mut only_stable = engine();
+        only_stable.feed_nightly = None;
+        assert_eq!(only_stable.feed_for(UpdateTrack::Nightly), None);
+    }
+
+    #[test]
     fn manifest_signature_url_is_adjacent_to_feed() {
         assert_eq!(
             sibling_signature_url("https://example.test/releases/update-manifest-zh.json"),

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,8 @@ impl AgentError {
             "REVISION_CONFLICT" => 4,
             "CONFIG_REJECTED"
             | "CONFIG_FORMAT"
+            | "PROTECTED_FIELD"
+            | "SETTINGS_REJECTED"
             | "NO_PROXIES"
             | "CORE_API"
             | "SYSPROXY"
@@ -76,6 +78,8 @@ impl AgentError {
             | "TUN_UNINSTALL_FAILED"
             | "TAKEOVER_CONFLICT"
             | "AI_BIND_FAILED"
+            | "AUTOSTART_FAILED"
+            | "AUTOSTART_ELEVATION_REQUIRED"
             | "UAC_CANCELLED" => 5,
             "NODE_NOT_FOUND" | "CONNECTION_NOT_FOUND" | "NOT_FOUND" => 6,
             "SUPERVISOR_OFFLINE" | "CORE_OFFLINE" | "CORE_UNHEALTHY" => 7,
@@ -923,6 +927,593 @@ fn normalize_patch_data(data: &Value) -> Value {
     Value::Object(map)
 }
 
+fn settings_error(err: crate::settings::SettingsError) -> AgentError {
+    match err.field {
+        Some(field) => AgentError::with_details(
+            err.code,
+            sanitize_text(&err.message),
+            json!({ "field": sanitize_external(&field, 64) }),
+        ),
+        None => AgentError::new(err.code, sanitize_text(&err.message)),
+    }
+}
+
+fn apply_error(err: crate::override_store::ApplyError) -> AgentError {
+    AgentError::with_details(err.code, sanitize_text(&err.message), err.details)
+}
+
+/// Local reads (settings/rule/override list) also honor `Agent control = Off`.
+fn require_read_gate(home: &Path) -> Result<(), AgentError> {
+    if !local_agent_control(home).allows_reads() {
+        return Err(AgentError::new(
+            "AGENT_CONTROL_OFF",
+            "Agent control is Off; enable Read-only or Full in Weir Settings -> SYSTEM.",
+        ));
+    }
+    Ok(())
+}
+
+fn settings_action(
+    home: &Path,
+    source: Source,
+    action: &str,
+    args: &Value,
+) -> Result<Value, AgentError> {
+    use weir_contract::config_schema::SettingEffect;
+    match action {
+        "list" => {
+            ensure_keys(args, &[])?;
+            require_read_gate(home)?;
+            crate::settings::list(home).map_err(settings_error)
+        }
+        "get" => {
+            ensure_keys(args, &["key"])?;
+            require_read_gate(home)?;
+            let key = arg_opt_str(args, "key")?.ok_or_else(|| bad_param("key is required"))?;
+            crate::settings::get(home, &key).map_err(settings_error)
+        }
+        "set" => {
+            ensure_keys(args, &["key", "value"])?;
+            require_full_gate(home)?;
+            let key = arg_opt_str(args, "key")?.ok_or_else(|| bad_param("key is required"))?;
+            let Some(raw_value) = args.get("value") else {
+                return Err(bad_param("value is required"));
+            };
+            let Some(spec) = weir_contract::config_schema::setting_spec(&key) else {
+                return Err(bad_param(format!(
+                    "unknown setting key `{key}`; run `weir settings list`"
+                )));
+            };
+            if key == "autostart_mode" {
+                return Err(AgentError::with_details(
+                    "BAD_PARAM",
+                    "use `weir autostart set <off|user|elevated>` to change the autostart mode so system registration and settings stay in sync",
+                    json!({ "key": "autostart_mode", "command": "weir autostart set <off|user|elevated>" }),
+                ));
+            }
+            let (previous, value) = match raw_value {
+                Value::String(text) => {
+                    crate::settings::set_cli(home, &key, text).map_err(settings_error)?
+                }
+                other => {
+                    crate::settings::set_value(home, &key, other.clone()).map_err(settings_error)?
+                }
+            };
+            let changed = previous != value;
+            let effect = spec.effect;
+            let mut core_reload = Value::Null;
+            let mut hint = "Applied immediately.";
+            if effect == SettingEffect::CoreRestart && changed {
+                match rpc(home, source, "revalidate_config", json!({}), 15_000) {
+                    Ok(response) if response.ok => {
+                        let verified = response
+                            .data
+                            .pointer("/config/verified")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if verified {
+                            core_reload = json!("hot_reloaded");
+                        } else {
+                            let _ = crate::settings::set_value(home, &key, previous.clone());
+                            let _ = rpc(home, source, "revalidate_config", json!({}), 15_000);
+                            let message = response
+                                .data
+                                .pointer("/config/error/summary")
+                                .and_then(Value::as_str)
+                                .map(sanitize_text)
+                                .unwrap_or_else(|| {
+                                    "core config reload rejected the new value".to_string()
+                                });
+                            return Err(AgentError::with_details(
+                                "SETTINGS_REJECTED",
+                                message,
+                                json!({
+                                    "key": sanitize_external(&key, 64),
+                                    "previous": previous,
+                                    "requested": value,
+                                    "effect": effect.as_str(),
+                                    "applied": false,
+                                    "restored": true,
+                                }),
+                            ));
+                        }
+                    }
+                    Ok(response) => {
+                        let _ = crate::settings::set_value(home, &key, previous.clone());
+                        let message = response
+                            .error
+                            .map(|err| sanitize_text(&err.message))
+                            .unwrap_or_else(|| "core reload request failed".to_string());
+                        return Err(AgentError::with_details(
+                            "SETTINGS_REJECTED",
+                            message,
+                            json!({
+                                "key": sanitize_external(&key, 64),
+                                "effect": effect.as_str(),
+                                "applied": false,
+                                "restored": true,
+                            }),
+                        ));
+                    }
+                    Err(err) if err.code == "SUPERVISOR_OFFLINE" => {
+                        core_reload = json!("on_next_core_start");
+                        hint =
+                            "Supervisor offline; the new value applies when the core next starts.";
+                    }
+                    Err(err) => {
+                        let _ = crate::settings::set_value(home, &key, previous.clone());
+                        return Err(err);
+                    }
+                }
+            } else if effect == SettingEffect::UiRestart {
+                hint = "Saved; restart the Weir window to apply.";
+            }
+            let applied = effect != SettingEffect::UiRestart;
+            Ok(json!({
+                "key": sanitize_external(&key, 64),
+                "value": value,
+                "previous": previous,
+                "changed": changed,
+                "effect": effect.as_str(),
+                "applied": applied,
+                "restart_required": effect == SettingEffect::UiRestart,
+                "core_reload": core_reload,
+                "file": "runtime/settings.json",
+                "hint": hint,
+            }))
+        }
+        other => Err(AgentError::new(
+            "INVALID_ACTION",
+            format!("unknown settings action: {other}"),
+        )),
+    }
+}
+
+fn local_pipeline_config(
+    home: &Path,
+    paths: &RuntimePaths,
+) -> crate::config_pipeline::PipelineConfig {
+    let runtime = std::fs::read(&paths.runtime_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let read_port = |key: &str, fallback: u16| {
+        runtime
+            .as_ref()
+            .and_then(|value| value.get(key))
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+            .unwrap_or(fallback)
+    };
+    let mixed_port = read_port("mixed_port", 7890);
+    let mut api_port = read_port("api_port", 9090);
+    if api_port == mixed_port {
+        api_port = mixed_port.saturating_add(1).max(1024);
+    }
+    let secret = runtime
+        .as_ref()
+        .and_then(|value| value.get("secret"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "0".repeat(64));
+    crate::config_pipeline::PipelineConfig {
+        mixed_port,
+        api_port,
+        secret,
+        mode: "rule".to_string(),
+        log_level: crate::settings::effective_log_level(home),
+        core_running: false,
+        tun_enabled: false,
+    }
+}
+
+enum ReloadAfterWrite {
+    HotReloaded,
+    Deferred(&'static str),
+    Rejected(String),
+}
+
+fn reload_core_after_override(home: &Path, source: Source) -> ReloadAfterWrite {
+    match rpc(home, source, "revalidate_config", json!({}), 15_000) {
+        Ok(response) if response.ok => {
+            let verified = response
+                .data
+                .pointer("/config/verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if verified {
+                ReloadAfterWrite::HotReloaded
+            } else {
+                let message = response
+                    .data
+                    .pointer("/config/error/summary")
+                    .and_then(Value::as_str)
+                    .map(sanitize_text)
+                    .unwrap_or_else(|| "core config reload rejected the override".to_string());
+                ReloadAfterWrite::Rejected(message)
+            }
+        }
+        Ok(response) => {
+            let message = response
+                .error
+                .map(|err| sanitize_text(&err.message))
+                .unwrap_or_else(|| "core reload request failed".to_string());
+            ReloadAfterWrite::Rejected(message)
+        }
+        Err(err) if err.code == "SUPERVISOR_OFFLINE" => {
+            ReloadAfterWrite::Deferred("supervisor_offline")
+        }
+        Err(err) => ReloadAfterWrite::Rejected(sanitize_text(&err.message)),
+    }
+}
+
+fn finish_override_write(
+    home: &Path,
+    source: Source,
+    paths: &RuntimePaths,
+    report: &crate::override_store::ApplyReport,
+    canonical: &Value,
+    extra: Map<String, Value>,
+) -> Result<Value, AgentError> {
+    let mut reload = json!("skipped");
+    if report.applied {
+        match reload_core_after_override(home, source) {
+            ReloadAfterWrite::HotReloaded => reload = json!("hot_reloaded"),
+            ReloadAfterWrite::Deferred(reason) => reload = json!(format!("deferred:{reason}")),
+            ReloadAfterWrite::Rejected(message) => {
+                let _ = crate::override_store::undo_apply(paths, report);
+                let _ = rpc(home, source, "revalidate_config", json!({}), 15_000);
+                let mut details = report.to_json(canonical);
+                if let Some(map) = details.as_object_mut() {
+                    map.insert("restored".into(), json!(true));
+                    map.insert("reload".into(), json!("rejected"));
+                }
+                return Err(AgentError::with_details(
+                    "CONFIG_REJECTED",
+                    message,
+                    details,
+                ));
+            }
+        }
+    }
+    let mut out = report.to_json(canonical);
+    if let Some(map) = out.as_object_mut() {
+        for (key, value) in extra {
+            map.insert(key, value);
+        }
+        map.insert("reload".into(), reload);
+        map.insert("file".into(), json!("runtime/override.json"));
+        map.insert("backup_file".into(), json!("runtime/override.json.bak"));
+    }
+    Ok(out)
+}
+
+fn rule_origin_counts(entries: &[crate::override_doc::RuleEntry]) -> Value {
+    let mut counts = Map::new();
+    for entry in entries {
+        let current = counts
+            .get(entry.origin)
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        counts.insert(entry.origin.to_string(), json!(current + 1));
+    }
+    Value::Object(counts)
+}
+
+fn rule_action(
+    home: &Path,
+    source: Source,
+    action: &str,
+    args: &Value,
+) -> Result<Value, AgentError> {
+    let paths = RuntimePaths::new(home);
+    match action {
+        "list" => {
+            ensure_keys(args, &["effective"])?;
+            require_read_gate(home)?;
+            let effective = arg_opt_bool(args, "effective")?.unwrap_or(false);
+            let (_, doc) =
+                crate::override_store::load_current_document(&paths).map_err(apply_error)?;
+            let backup_exists = crate::override_store::backup_path(&paths).is_file();
+            if !effective {
+                let slots = doc.rule_slots.clone().unwrap_or_default();
+                return Ok(json!({
+                    "file": "runtime/override.json",
+                    "structured": doc.structured,
+                    "schema_version": doc.schema_version,
+                    "rules": {
+                        "prepend": slots.prepend,
+                        "append": slots.append,
+                        "disable": slots.disable,
+                        "replace": slots.replace,
+                    },
+                    "legacy_rules": doc.legacy_rules,
+                    "backup_exists": backup_exists,
+                }));
+            }
+            let upstream = crate::override_store::read_upstream_rules(&paths);
+            let effective_rules = crate::override_doc::effective_rules(&upstream, &doc);
+            let entries: Vec<Value> = effective_rules
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    json!({
+                        "index": index,
+                        "rule": sanitize_rule(&entry.rule),
+                        "origin": entry.origin,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "file": "runtime/override.json",
+                "profile": "runtime/profile.yaml",
+                "total": entries.len(),
+                "rules": entries,
+                "counts": rule_origin_counts(&effective_rules.entries),
+                "disabled_matched": effective_rules.disabled_matched,
+                "unmatched_disable": effective_rules.unmatched_disable,
+                "backup_exists": backup_exists,
+            }))
+        }
+        "add" => {
+            ensure_keys(args, &["rule", "pos", "dry_run"])?;
+            require_full_gate(home)?;
+            let rule = arg_opt_str(args, "rule")?.ok_or_else(|| bad_param("rule is required"))?;
+            let pos = arg_opt_str(args, "pos")?.unwrap_or_else(|| "prepend".to_string());
+            let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
+            let slot_bin = paths.slot_binary_resolved("slot-a");
+            let cfg = local_pipeline_config(home, &paths);
+            let preflight = crate::override_store::production_preflight(&paths, &slot_bin, &cfg);
+            let (report, canonical) =
+                crate::override_store::add_rule_with(&paths, &pos, &rule, dry_run, preflight)
+                    .map_err(apply_error)?;
+            let mut extra = Map::new();
+            extra.insert("rule".into(), json!(sanitize_rule(rule.trim())));
+            extra.insert("slot".into(), json!(pos));
+            finish_override_write(home, source, &paths, &report, &canonical, extra)
+        }
+        "remove" => {
+            ensure_keys(args, &["rule", "pos", "dry_run"])?;
+            require_full_gate(home)?;
+            let rule = arg_opt_str(args, "rule")?.ok_or_else(|| bad_param("rule is required"))?;
+            let pos = arg_opt_str(args, "pos")?;
+            let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
+            let slot_bin = paths.slot_binary_resolved("slot-a");
+            let cfg = local_pipeline_config(home, &paths);
+            let preflight = crate::override_store::production_preflight(&paths, &slot_bin, &cfg);
+            let (report, canonical, touched_slot) = crate::override_store::remove_rule_with(
+                &paths,
+                &rule,
+                pos.as_deref(),
+                dry_run,
+                preflight,
+            )
+            .map_err(apply_error)?;
+            let mut extra = Map::new();
+            extra.insert("rule".into(), json!(sanitize_rule(rule.trim())));
+            extra.insert("slot".into(), json!(touched_slot));
+            finish_override_write(home, source, &paths, &report, &canonical, extra)
+        }
+        other => Err(AgentError::new(
+            "INVALID_ACTION",
+            format!("unknown rule action: {other}"),
+        )),
+    }
+}
+
+fn normalize_override_show(data: &mut Value) {
+    if let Some(Value::String(content)) = data.get("content") {
+        let clean = sanitize_external(content, 12_000);
+        data["content"] = Value::String(clean);
+    }
+    if let Some(Value::Object(rules)) = data
+        .get_mut("summary")
+        .and_then(|summary| summary.get_mut("rules"))
+    {
+        for key in ["prepend", "append", "disable", "replace"] {
+            if let Some(Value::Array(items)) = rules.get_mut(key) {
+                let clean: Vec<Value> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|rule| Value::String(sanitize_rule(rule)))
+                    .collect();
+                *items = clean;
+            }
+        }
+    }
+}
+
+fn override_validate(
+    home: &Path,
+    paths: &RuntimePaths,
+    requested: Option<String>,
+) -> Result<Value, AgentError> {
+    let slot_bin = paths.slot_binary_resolved("slot-a");
+    let cfg = local_pipeline_config(home, paths);
+    match requested {
+        Some(raw_path) => {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                return Err(bad_param("path must not be empty"));
+            }
+            let candidate = PathBuf::from(trimmed);
+            let candidate = if candidate.is_absolute() {
+                candidate
+            } else {
+                std::env::current_dir()
+                    .map_err(|err| {
+                        AgentError::new(
+                            "INTERNAL",
+                            format!("cannot resolve working directory: {err}"),
+                        )
+                    })?
+                    .join(candidate)
+            };
+            let home_canon = std::fs::canonicalize(home).map_err(|_| {
+                AgentError::new("NOT_FOUND", "the Weir runtime directory does not exist")
+            })?;
+            let canon = std::fs::canonicalize(&candidate).map_err(|err| {
+                AgentError::new(
+                    "NOT_FOUND",
+                    format!(
+                        "cannot open validation target: {}",
+                        sanitize_external(&err.to_string(), 120)
+                    ),
+                )
+            })?;
+            if !canon.starts_with(&home_canon) {
+                return Err(AgentError::new(
+                    "FORBIDDEN_PATH",
+                    "override validate only reads files inside the Weir runtime directory",
+                ));
+            }
+            let text = std::fs::read_to_string(&canon).map_err(|err| {
+                AgentError::new("INTERNAL", format!("cannot read validation target: {err}"))
+            })?;
+            let preflight = crate::override_store::production_preflight(paths, &slot_bin, &cfg);
+            let mut result = crate::override_store::validate_text_with(paths, &text, preflight)
+                .map_err(apply_error)?;
+            if let Value::Object(map) = &mut result
+                && let Some(name) = canon.file_name().and_then(|n| n.to_str())
+            {
+                map.insert("file".into(), json!(format!("runtime\\{name}")));
+            }
+            Ok(result)
+        }
+        None => {
+            if paths.active_override() == paths.override_json {
+                let raw = std::fs::read_to_string(&paths.override_json).unwrap_or_default();
+                let text = if raw.trim().is_empty() {
+                    "{}\n".to_string()
+                } else {
+                    raw
+                };
+                let preflight = crate::override_store::production_preflight(paths, &slot_bin, &cfg);
+                let mut result = crate::override_store::validate_text_with(paths, &text, preflight)
+                    .map_err(apply_error)?;
+                if let Value::Object(map) = &mut result {
+                    map.insert("file".into(), json!("runtime/override.json"));
+                }
+                Ok(result)
+            } else {
+                let report = crate::config_pipeline::preflight_active(paths, &slot_bin, &cfg);
+                if !report.valid {
+                    let message = report
+                        .issue
+                        .as_ref()
+                        .map(|issue| sanitize_text(&issue.summary))
+                        .unwrap_or_else(|| "configuration preflight rejected".to_string());
+                    return Err(AgentError::with_details(
+                        "CONFIG_REJECTED",
+                        message,
+                        json!({
+                            "valid": false,
+                            "preflight": {
+                                "mode": "mihomo_t",
+                                "duration_ms": report.duration_ms,
+                                "valid": false,
+                                "issue": report.issue.as_ref().map(|issue| normalize_issue(&json!({
+                                    "file": issue.file,
+                                    "line": issue.line,
+                                    "column": issue.column,
+                                    "summary": issue.summary,
+                                    "detail": issue.detail,
+                                }))),
+                            },
+                        }),
+                    ));
+                }
+                Ok(json!({
+                    "file": "runtime/override.yaml",
+                    "valid": true,
+                    "format": "yaml",
+                    "preflight": {
+                        "mode": "mihomo_t",
+                        "duration_ms": report.duration_ms,
+                        "valid": true,
+                        "issue": null,
+                    },
+                    "warnings": [],
+                    "unmatched_disable": [],
+                }))
+            }
+        }
+    }
+}
+
+fn override_action(
+    home: &Path,
+    source: Source,
+    action: &str,
+    args: &Value,
+) -> Result<Value, AgentError> {
+    let paths = RuntimePaths::new(home);
+    match action {
+        "show" => {
+            ensure_keys(args, &[])?;
+            require_read_gate(home)?;
+            let mut data = crate::override_store::show_active(&paths).map_err(apply_error)?;
+            normalize_override_show(&mut data);
+            Ok(data)
+        }
+        "diff" => {
+            ensure_keys(args, &[])?;
+            require_read_gate(home)?;
+            crate::override_store::diff_active(&paths).map_err(apply_error)
+        }
+        "validate" => {
+            ensure_keys(args, &["path"])?;
+            require_read_gate(home)?;
+            override_validate(home, &paths, arg_opt_str(args, "path")?)
+        }
+        "rollback" | "reset" => {
+            ensure_keys(args, &[])?;
+            require_full_gate(home)?;
+            let slot_bin = paths.slot_binary_resolved("slot-a");
+            let cfg = local_pipeline_config(home, &paths);
+            let preflight = crate::override_store::production_preflight(&paths, &slot_bin, &cfg);
+            let (report, canonical) = if action == "rollback" {
+                crate::override_store::rollback_with(&paths, false, preflight)
+            } else {
+                crate::override_store::reset_with(&paths, false, preflight)
+            }
+            .map_err(apply_error)?;
+            let mut extra = Map::new();
+            extra.insert("action".into(), json!(action));
+            if action == "rollback" {
+                extra.insert("restored_from".into(), json!("runtime/override.json.bak"));
+            }
+            finish_override_write(home, source, &paths, &report, &canonical, extra)
+        }
+        other => Err(AgentError::new(
+            "INVALID_ACTION",
+            format!("unknown override action: {other}"),
+        )),
+    }
+}
+
 fn tun_action(
     home: &Path,
     source: Source,
@@ -1045,8 +1636,28 @@ pub fn execute(
         "mode" => mode_action(home, source, require_action(action)?, args),
         "sysproxy" => sysproxy_action(home, source, require_action(action)?, args),
         "tun" => tun_action(home, source, require_action(action)?, args),
+        "autostart" => match require_action(action)? {
+            "status" => {
+                ensure_keys(args, &[])?;
+                crate::autostart::status(home)
+            }
+            "set" => {
+                ensure_keys(args, &["mode"])?;
+                let Some(mode) = arg_opt_str(args, "mode")? else {
+                    return Err(bad_param("mode is required (off|user|elevated)"));
+                };
+                crate::autostart::set(home, &mode)
+            }
+            other => Err(AgentError::new(
+                "INVALID_ACTION",
+                format!("unknown autostart action: {other}"),
+            )),
+        },
         "traffic" => traffic_action(home, source, require_action(action)?, args),
         "config" => config_action(home, source, require_action(action)?, args),
+        "settings" => settings_action(home, source, require_action(action)?, args),
+        "rule" => rule_action(home, source, require_action(action)?, args),
+        "override" => override_action(home, source, require_action(action)?, args),
         "diagnostics" => match require_action(action)? {
             "export" => diagnostics_export(home, source, args),
             other => Err(AgentError::new(
@@ -1284,7 +1895,7 @@ pub fn schema_json() -> Value {
                 "read_only_write": "AGENT_READ_ONLY"
             },
             "writes_require": "full",
-            "read_only_allows": ["status", "node list", "mode get", "sysproxy get", "tun get", "traffic summary", "connections", "config inspect", "config validate", "config patch --dry-run", "diagnostics export", "audit run", "audit webrtc", "ai doctor", "ai route --dry-run", "ai bind --dry-run", "schema"],
+            "read_only_allows": ["status", "node list", "mode get", "sysproxy get", "tun get", "autostart status", "traffic summary", "connections", "config inspect", "config validate", "config patch --dry-run", "settings list", "settings get", "rule list", "override show", "override diff", "override validate", "diagnostics export", "audit run", "audit webrtc", "ai doctor", "ai route --dry-run", "ai bind --dry-run", "schema"],
             "optimistic_lock": {"flag": "--if-revision", "field": "if_revision", "error_code": "REVISION_CONFLICT"}
         },
         "exit_codes": {
@@ -1300,11 +1911,12 @@ pub fn schema_json() -> Value {
         "error_codes": [
             "AGENT_CONTROL_OFF", "AGENT_READ_ONLY", "UNAUTHORIZED", "REVISION_CONFLICT",
             "BAD_PARAM", "FORBIDDEN_PATH", "UNKNOWN_TOOL", "UNKNOWN_OP", "INVALID_ACTION",
-            "CONFIG_REJECTED", "CONFIG_FORMAT", "NO_PROXIES", "CORE_API", "SYSPROXY",
+            "CONFIG_REJECTED", "CONFIG_FORMAT", "PROTECTED_FIELD", "SETTINGS_REJECTED", "NO_PROXIES", "CORE_API", "SYSPROXY",
             "SWITCH_SLOT", "PROBE_FAILED", "TUN_SERVICE_NOT_INSTALLED", "TUN_SERVICE_UNAVAILABLE",
             "TUN_SERVICE_UNTRUSTED", "TUN_WINTUN_UNAVAILABLE", "TUN_START_FAILED",
             "TUN_STOP_FAILED", "TUN_ACTIVE", "TUN_INSTALL_FAILED", "TUN_UNINSTALL_FAILED",
             "TAKEOVER_CONFLICT", "AI_BIND_FAILED",
+            "AUTOSTART_FAILED", "AUTOSTART_ELEVATION_REQUIRED",
             "UAC_CANCELLED", "NODE_NOT_FOUND", "CONNECTION_NOT_FOUND",
             "SUPERVISOR_OFFLINE", "CORE_OFFLINE", "CORE_UNHEALTHY", "INTERNAL"
         ],
@@ -1335,6 +1947,8 @@ pub fn schema_json() -> Value {
             {"name": "sysproxy on/off", "usage": "weir sysproxy <on|off> [--if-revision REV] [--json]", "permission": "high-risk write (full)"},
             {"name": "tun get", "usage": "weir tun get [--json]", "permission": "read"},
             {"name": "tun on/off", "usage": "weir tun <on|off> [--if-revision REV] [--json]", "permission": "high-risk write (full); never installs the service or triggers UAC"},
+            {"name": "autostart status", "usage": "weir autostart status [--json]", "permission": "read"},
+            {"name": "autostart set", "usage": "weir autostart set <off|user|elevated> [--json]", "permission": "write (full); never triggers UAC, elevated requires an already elevated prompt or Weir Settings"},
             {"name": "traffic summary", "usage": "weir traffic summary [--json]", "permission": "read"},
             {"name": "connections", "usage": "weir connections [--query STR] [--limit 20] [--json]", "permission": "read"},
             {"name": "close", "usage": "weir close <id> [--if-revision REV] [--json]", "permission": "write (full)"},
@@ -1342,6 +1956,17 @@ pub fn schema_json() -> Value {
             {"name": "config validate", "usage": "weir config validate [--json]", "permission": "preflight (read-only)"},
             {"name": "config patch", "usage": "weir config patch --json '<partial>' [--dry-run] [--if-revision REV]", "permission": "dry-run read-only; apply write (full); always emits JSON"},
             {"name": "config reload", "usage": "weir config reload [--if-revision REV] [--json]", "permission": "write (full)"},
+            {"name": "settings list", "usage": "weir settings list [--json]", "permission": "read"},
+            {"name": "settings get", "usage": "weir settings get <key> [--json]", "permission": "read"},
+            {"name": "settings set", "usage": "weir settings set <key> <value> [--json]", "permission": "write (full); returns applied + effect (live|core_restart|ui_restart); autostart_mode is managed by `weir autostart set`"},
+            {"name": "rule list", "usage": "weir rule list [--effective] [--json]", "permission": "read"},
+            {"name": "rule add", "usage": "weir rule add --pos prepend|append <rule> [--json]", "permission": "write (full); transactional write to runtime/override.json"},
+            {"name": "rule remove", "usage": "weir rule remove <rule> [--pos prepend|append|disable] [--json]", "permission": "write (full); removes managed rules or adds exact-match disable entries"},
+            {"name": "override show", "usage": "weir override show [--json]", "permission": "read"},
+            {"name": "override diff", "usage": "weir override diff [--json]", "permission": "read"},
+            {"name": "override validate", "usage": "weir override validate [path] [--json]", "permission": "read-only preflight; path must stay inside the runtime directory"},
+            {"name": "override rollback", "usage": "weir override rollback [--json]", "permission": "write (full); restores runtime/override.json.bak through preflight"},
+            {"name": "override reset", "usage": "weir override reset [--json]", "permission": "write (full); resets override.json to {} through preflight"},
             {"name": "diagnostics export", "usage": "weir diagnostics export [--json]", "permission": "diagnostics (read-only allowed)"},
             {"name": "audit run", "usage": "weir audit run [--checks connectivity,dns,stun,ip] [--json] [--progress] [--open-browser]", "permission": "read-only"},
             {"name": "audit webrtc", "usage": "weir audit webrtc [--json]", "permission": "read-only (opens system default browser; no WebView)"},
@@ -1351,6 +1976,8 @@ pub fn schema_json() -> Value {
             {"name": "schema", "usage": "weir schema", "permission": "local metadata"},
             {"name": "mcp", "usage": "weir mcp", "permission": "stdio MCP server; tools inherit Agent control"}
         ],
+        "settings_schema": weir_contract::config_schema::settings_schema_json(),
+        "override_schema": crate::override_doc::override_schema_json(),
         "mcp": {
             "transport": "stdio",
             "framing": "newline-delimited JSON-RPC 2.0",
@@ -1395,5 +2022,302 @@ mod tests {
                 serde_json::Value::Bool(false)
             );
         }
+    }
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "weir-agent-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn seed_settings(home: &Path, control: &str) {
+        std::fs::write(
+            home.join("settings.json"),
+            format!("{{\"agent_control\":\"{control}\"}}"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn schema_exposes_settings_and_override_contracts() {
+        let schema = schema_json();
+        let settings_keys = schema["settings_schema"]["keys"].as_array().unwrap();
+        for key in [
+            "speed_test_concurrency",
+            "speed_test_timeout_ms",
+            "speed_test_url",
+            "log_level",
+            "autostart_mode",
+            "update_channel",
+        ] {
+            assert!(
+                settings_keys.iter().any(|entry| entry["key"] == key),
+                "missing settings schema key {key}"
+            );
+        }
+        let override_schema = &schema["override_schema"];
+        assert_eq!(override_schema["file"], "runtime/override.json");
+        assert!(override_schema["structured_keys"]["rules"]["slots"]["prepend"].is_object());
+        for field in ["external-controller", "secret", "external-ui"] {
+            assert!(
+                override_schema["protected_fields"]["control_plane_and_tun_anchors"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field)),
+                "missing protected field {field}"
+            );
+        }
+        let commands = schema["commands"].as_array().unwrap();
+        for prefix in [
+            "weir settings set",
+            "weir rule add",
+            "weir override rollback",
+        ] {
+            assert!(
+                commands.iter().any(|entry| entry["usage"]
+                    .as_str()
+                    .is_some_and(|usage| usage.starts_with(prefix))),
+                "missing command {prefix}"
+            );
+        }
+        let read_only = schema["permissions"]["read_only_allows"]
+            .as_array()
+            .unwrap();
+        for entry in ["settings list", "rule list", "override validate"] {
+            assert!(
+                read_only.contains(&json!(entry)),
+                "missing read-only entry {entry}"
+            );
+        }
+        // MCP surface stays intentionally bounded at 10 tools.
+        assert_eq!(schema["mcp"]["tools"].as_array().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn settings_cli_returns_effect_levels_and_respects_gates() {
+        let home = temp_home("settings");
+        seed_settings(&home, "full");
+        let listed = execute(&home, Source::Cli, "settings", Some("list"), &json!({})).unwrap();
+        assert_eq!(listed["count"], 12);
+        let got = execute(
+            &home,
+            Source::Cli,
+            "settings",
+            Some("get"),
+            &json!({"key": "speed_test_timeout_ms"}),
+        )
+        .unwrap();
+        assert_eq!(got["value"], 4500);
+        assert_eq!(got["effect"], "live");
+
+        let live = execute(
+            &home,
+            Source::Cli,
+            "settings",
+            Some("set"),
+            &json!({"key": "speed_test_concurrency", "value": "4"}),
+        )
+        .unwrap();
+        assert_eq!(live["effect"], "live");
+        assert_eq!(live["applied"], true);
+        assert_eq!(live["restart_required"], false);
+        assert_eq!(live["value"], 4);
+
+        let core = execute(
+            &home,
+            Source::Cli,
+            "settings",
+            Some("set"),
+            &json!({"key": "log_level", "value": "info"}),
+        )
+        .unwrap();
+        assert_eq!(core["effect"], "core_restart");
+        assert_eq!(core["applied"], true);
+        assert_eq!(core["core_reload"], "on_next_core_start");
+
+        let ui = execute(
+            &home,
+            Source::Cli,
+            "settings",
+            Some("set"),
+            &json!({"key": "start_minimized", "value": "false"}),
+        )
+        .unwrap();
+        assert_eq!(ui["effect"], "ui_restart");
+        assert_eq!(ui["applied"], false);
+        assert_eq!(ui["restart_required"], true);
+
+        let autostart = execute(
+            &home,
+            Source::Cli,
+            "settings",
+            Some("set"),
+            &json!({"key": "autostart_mode", "value": "user"}),
+        )
+        .unwrap_err();
+        assert_eq!(autostart.code, "BAD_PARAM");
+
+        seed_settings(&home, "read-only");
+        let denied = execute(
+            &home,
+            Source::Cli,
+            "settings",
+            Some("set"),
+            &json!({"key": "log_level", "value": "debug"}),
+        )
+        .unwrap_err();
+        assert_eq!(denied.code, "AGENT_READ_ONLY");
+        let readable = execute(&home, Source::Cli, "settings", Some("list"), &json!({})).unwrap();
+        assert_eq!(readable["count"], 12);
+
+        seed_settings(&home, "off");
+        let blocked =
+            execute(&home, Source::Cli, "settings", Some("list"), &json!({})).unwrap_err();
+        assert_eq!(blocked.code, "AGENT_CONTROL_OFF");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rule_and_override_commands_follow_the_transactional_pipeline_offline() {
+        let home = temp_home("rules");
+        seed_settings(&home, "full");
+        std::fs::write(
+            home.join("profile.yaml"),
+            "proxies:\n- name: n1\n  type: ss\nproxy-groups:\n- name: Proxy\n  type: select\n  proxies: [n1]\nrules:\n- DOMAIN-SUFFIX,ads.test,REJECT\n- MATCH,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("override.json"), "{}\n").unwrap();
+
+        let added = execute(
+            &home,
+            Source::Cli,
+            "rule",
+            Some("add"),
+            &json!({"rule": "DOMAIN-SUFFIX,ok.test,Proxy", "pos": "prepend"}),
+        )
+        .unwrap();
+        assert_eq!(added["applied"], true);
+        assert_eq!(added["slot"], "prepend");
+        assert_eq!(added["preflight"]["mode"], "structural_only");
+        assert_eq!(added["reload"], "deferred:supervisor_offline");
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("override.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk["schema_version"], 1);
+        assert_eq!(
+            on_disk["rules"]["prepend"][0],
+            "DOMAIN-SUFFIX,ok.test,Proxy"
+        );
+        assert!(home.join("override.json.bak").is_file());
+
+        let listed = execute(
+            &home,
+            Source::Cli,
+            "rule",
+            Some("list"),
+            &json!({"effective": true}),
+        )
+        .unwrap();
+        assert_eq!(listed["total"], 3);
+        assert_eq!(listed["rules"][0]["origin"], "prepend");
+        assert_eq!(listed["rules"][1]["origin"], "profile");
+        assert_eq!(listed["counts"]["prepend"], 1);
+        assert_eq!(listed["counts"]["profile"], 2);
+
+        let slots = execute(&home, Source::Cli, "rule", Some("list"), &json!({})).unwrap();
+        assert_eq!(slots["rules"]["prepend"].as_array().unwrap().len(), 1);
+
+        let validated =
+            execute(&home, Source::Cli, "override", Some("validate"), &json!({})).unwrap();
+        assert_eq!(validated["valid"], true);
+        assert_eq!(validated["format"], "structured");
+        assert_eq!(validated["preflight"]["mode"], "structural_only");
+
+        // Protected fields in a runtime file are rejected with a structured error.
+        std::fs::write(
+            home.join("override.bad.json"),
+            r#"{"schema_version":1,"overrides":{"secret":"x"}}"#,
+        )
+        .unwrap();
+        let bad_path = home.join("override.bad.json");
+        let rejected = execute(
+            &home,
+            Source::Cli,
+            "override",
+            Some("validate"),
+            &json!({"path": bad_path.display().to_string()}),
+        )
+        .unwrap_err();
+        assert_eq!(rejected.code, "PROTECTED_FIELD");
+        // Files outside the runtime directory are refused.
+        let outside =
+            std::env::temp_dir().join(format!("weir-outside-{}.json", std::process::id()));
+        std::fs::write(&outside, "{}").unwrap();
+        let forbidden = execute(
+            &home,
+            Source::Cli,
+            "override",
+            Some("validate"),
+            &json!({"path": outside.display().to_string()}),
+        )
+        .unwrap_err();
+        assert_eq!(forbidden.code, "FORBIDDEN_PATH");
+        let _ = std::fs::remove_file(&outside);
+
+        let diff = execute(&home, Source::Cli, "override", Some("diff"), &json!({})).unwrap();
+        assert_eq!(diff["has_backup"], true);
+        assert_eq!(diff["changed"], true);
+
+        let shown = execute(&home, Source::Cli, "override", Some("show"), &json!({})).unwrap();
+        assert_eq!(shown["valid"], true);
+        assert_eq!(shown["format"], "structured");
+        assert_eq!(
+            shown["summary"]["rules"]["prepend"][0],
+            "DOMAIN-SUFFIX,ok.test,Proxy"
+        );
+
+        let rolled = execute(&home, Source::Cli, "override", Some("rollback"), &json!({})).unwrap();
+        assert_eq!(rolled["applied"], true);
+        assert_eq!(rolled["restored_from"], "runtime/override.json.bak");
+        let after_rollback: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("override.json")).unwrap())
+                .unwrap();
+        assert_eq!(after_rollback, json!({}));
+
+        let added_again = execute(
+            &home,
+            Source::Cli,
+            "rule",
+            Some("add"),
+            &json!({"rule": "DOMAIN,a.test,Proxy", "pos": "append"}),
+        )
+        .unwrap();
+        assert_eq!(added_again["applied"], true);
+        let reset = execute(&home, Source::Cli, "override", Some("reset"), &json!({})).unwrap();
+        assert_eq!(reset["applied"], true);
+        let after_reset: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("override.json")).unwrap())
+                .unwrap();
+        assert_eq!(after_reset, json!({}));
+
+        // Write commands honor the Full gate.
+        seed_settings(&home, "read-only");
+        let denied = execute(
+            &home,
+            Source::Cli,
+            "rule",
+            Some("add"),
+            &json!({"rule": "DOMAIN,b.test,Proxy", "pos": "prepend"}),
+        )
+        .unwrap_err();
+        assert_eq!(denied.code, "AGENT_READ_ONLY");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

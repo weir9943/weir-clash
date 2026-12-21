@@ -113,11 +113,15 @@ pub fn version_is_newer(candidate: &str, current: &str) -> bool {
             .map(|part| part.parse::<u64>().unwrap_or(0))
             .collect::<Vec<_>>();
         let pre = pre.filter(|value| !value.is_empty()).map(|value| {
-            let (label, number) = match value.rsplit_once('-') {
-                Some((label, number)) => (label.to_ascii_lowercase(), number.parse::<u64>().ok()),
-                None => (value.to_ascii_lowercase(), None),
-            };
-            (label, number)
+            let lower = value.to_ascii_lowercase();
+            match lower.rsplit_once(['-', '.']) {
+                Some((label, number))
+                    if !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit()) =>
+                {
+                    (label.to_string(), number.parse::<u64>().ok())
+                }
+                _ => (lower, None),
+            }
         });
         (numbers, pre)
     }
@@ -156,7 +160,7 @@ fn default_min_contract() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::version_is_newer;
+    use super::{UpdateTrack, version_is_newer};
 
     #[test]
     fn version_compare_handles_dev_prerelease_counts() {
@@ -170,5 +174,62 @@ mod tests {
         assert!(version_is_newer("v0.2.0-dev-12", "0.2.0-dev-9"));
         assert!(!version_is_newer("0.2.0-dev-99", "0.2.0"));
         assert!(version_is_newer("0.2.1", "0.2.0-dev-99"));
+    }
+
+    #[test]
+    fn version_compare_handles_semver_prerelease_suffixes() {
+        assert!(version_is_newer("0.2.1-preview.2", "0.2.1-preview.1"));
+        assert!(!version_is_newer("0.2.1-preview.1", "0.2.1-preview.1"));
+        assert!(!version_is_newer("0.2.1-preview.1", "0.2.1-preview.2"));
+        assert!(version_is_newer("0.2.1", "0.2.1-preview.9"));
+        assert!(!version_is_newer("0.2.1-preview.9", "0.2.1"));
+        assert!(version_is_newer("0.2.1-rc.1", "0.2.1-preview.9"));
+        assert!(version_is_newer("0.2.1-preview.1", "0.2.0"));
+        assert!(!version_is_newer("0.2.0", "0.2.1-preview.1"));
+        assert!(version_is_newer("v0.2.1-dev.3", "0.2.1-dev.2"));
+    }
+
+    #[test]
+    fn manifest_keeps_stable_and_preview_channels_isolated() {
+        let asset = crate::model::UpdateAsset {
+            url: "https://example.test/Weir-zh.exe".into(),
+            sha256: "00".repeat(32),
+            size: 1,
+            signature: "sig".into(),
+        };
+        let release = |version: &str| crate::model::TrackRelease {
+            version: version.into(),
+            published_at: String::new(),
+            notes: String::new(),
+            lang: "zh".into(),
+            ui: asset.clone(),
+            core: None,
+        };
+        let stable_only: crate::model::UpdateManifest = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "min_contract": 1,
+            "core_recommended": "v1.19.35",
+            "channels": { "stable": release("0.2.1") }
+        }))
+        .expect("stable manifest");
+        assert!(stable_only.release_for(UpdateTrack::Stable).is_some());
+        assert!(
+            stable_only.release_for(UpdateTrack::Nightly).is_none(),
+            "stable manifest must never answer preview requests"
+        );
+        let preview_only: crate::model::UpdateManifest =
+            serde_json::from_value(serde_json::json!({
+                "schema": 1,
+                "min_contract": 1,
+                "core_recommended": "v1.19.35",
+                "channels": { "nightly": release("0.2.1-preview.1") }
+            }))
+            .expect("preview manifest");
+        assert!(preview_only.release_for(UpdateTrack::Stable).is_none());
+        let preview = preview_only
+            .release_for(UpdateTrack::Nightly)
+            .expect("preview release");
+        assert_eq!(preview.version, "0.2.1-preview.1");
+        assert!(version_is_newer(&preview.version, "0.2.0"));
     }
 }

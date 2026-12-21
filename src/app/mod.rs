@@ -26,14 +26,14 @@ use crate::os_integration::RunningApp;
 use crate::prefs::StoredPrefs;
 use crate::proxies::{ProxiesDelegate, region_breakdown};
 use crate::radial::RadialEntity;
-use crate::theme::{SANS_FAMILY, SERIF_FAMILY, TITLEBAR_H, apply_theme, palette};
+use crate::theme::{SANS_FAMILY, SERIF_FAMILY, TITLEBAR_H, palette};
 use crate::traffic::ConnectionsDelegate;
 use crate::ui_diff::{UiDiff, overview_fp, proxies_header_fp, root_notify_needed, traffic_fp};
 use crate::update::{UpdaterEvent, spawn_update_loop};
 use crate::widgets::{RadialPulseKind, radial_base_state, tip};
 use weir_contract::{
-    AgentControl, AppWhitelistSnapshot, DataPlaneSnapshot, ProxyNodeSnapshot, SupervisorSnapshot,
-    infer_region, normalize_region, weir_text,
+    AppWhitelistSnapshot, DataPlaneSnapshot, ProxyNodeSnapshot, SupervisorSnapshot, infer_region,
+    normalize_region, weir_text,
 };
 
 gpui_kit::actions!(
@@ -46,6 +46,11 @@ gpui_kit::actions!(
         GoSettings
     ]
 );
+
+mod settings;
+mod view;
+
+pub use settings::{LaunchOptions, SettingsState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TakeoverMemory {
@@ -212,80 +217,6 @@ impl Page {
         }
     }
 }
-
-#[derive(Clone)]
-pub struct LaunchOptions {
-    pub page: Page,
-    pub dark: bool,
-    pub compact: bool,
-    pub open_command: bool,
-    pub open_sheet: bool,
-    pub open_config: bool,
-    pub open_advanced: bool,
-    pub simulate_config_error: bool,
-    pub node_id: Option<usize>,
-    pub mock: bool,
-    pub minimized: bool,
-    pub open_console: bool,
-    pub console_sandbox: Option<String>,
-    pub open_about: bool,
-    pub open_feedback: bool,
-    pub open_subscriptions: bool,
-    pub open_whitelist: bool,
-    pub rollback_notice: Option<String>,
-}
-
-impl Default for LaunchOptions {
-    fn default() -> Self {
-        Self {
-            page: Page::Overview,
-            dark: false,
-            compact: false,
-            open_command: false,
-            open_sheet: false,
-            open_config: false,
-            open_advanced: false,
-            simulate_config_error: false,
-            node_id: None,
-            mock: false,
-            minimized: false,
-            open_console: false,
-            console_sandbox: None,
-            open_about: false,
-            open_feedback: false,
-            open_subscriptions: false,
-            open_whitelist: false,
-            rollback_notice: None,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct SettingsState {
-    pub reduce_motion: bool,
-    pub launch_at_login: bool,
-    pub start_minimized: bool,
-    pub update_mode: String,
-    pub update_track: String,
-    pub agent_control: AgentControl,
-    pub show_dev_bug_button: bool,
-}
-
-impl Default for SettingsState {
-    fn default() -> Self {
-        Self {
-            reduce_motion: false,
-            launch_at_login: false,
-            start_minimized: true,
-            update_mode: "auto".to_string(),
-            update_track: "stable".to_string(),
-            agent_control: AgentControl::ReadOnly,
-            show_dev_bug_button: true,
-        }
-    }
-}
-
-/// One Selector strategy group as shown on the Nodes page.
 #[derive(Clone)]
 pub struct GroupUi {
     pub name: String,
@@ -324,6 +255,7 @@ pub struct WeirApp {
     delay_batch_seq_seen: u64,
     delay_results_cache: std::collections::BTreeMap<String, Option<u16>>,
     pub(crate) testing_generation: Option<u64>,
+    pub(crate) autostart_pending: bool,
     window_presented: bool,
     seen_visible: bool,
     first_frame_rendered: bool,
@@ -456,10 +388,10 @@ impl WeirApp {
         let prefs = StoredPrefs::load();
         let settings = SettingsState {
             reduce_motion: prefs.reduce_motion,
-            launch_at_login: prefs.launch_at_login,
             start_minimized: prefs.start_minimized,
             update_mode: prefs.update_mode.clone(),
-            update_track: prefs.update_track.clone(),
+            autostart_mode: prefs.effective_autostart_mode(),
+            update_channel: prefs.effective_update_channel(),
             agent_control: prefs.agent_control,
             show_dev_bug_button: prefs.show_dev_bug_button,
         };
@@ -671,6 +603,7 @@ impl WeirApp {
             delay_batch_seq_seen: 0,
             delay_results_cache: std::collections::BTreeMap::new(),
             testing_generation: None,
+            autostart_pending: false,
             window_presented: false,
             seen_visible: false,
             first_frame_rendered: false,
@@ -739,6 +672,7 @@ impl WeirApp {
             last_subscription_busy: false,
             _subscriptions: subscriptions,
         };
+        app.spawn_autostart_probe();
         app.sync_radial(cx);
         let loop_started = Instant::now();
 
@@ -1833,38 +1767,6 @@ impl WeirApp {
         cx.notify();
     }
 
-    pub(crate) fn persist_prefs(&mut self) {
-        self.prefs.reduce_motion = self.settings.reduce_motion;
-        self.prefs.launch_at_login = self.settings.launch_at_login;
-        self.prefs.start_minimized = self.settings.start_minimized;
-        self.prefs.update_mode = self.settings.update_mode.clone();
-        self.prefs.update_track = self.settings.update_track.clone();
-        self.prefs.agent_control = self.settings.agent_control;
-        self.prefs.show_dev_bug_button = self.settings.show_dev_bug_button;
-        self.prefs.save();
-    }
-
-    pub(crate) fn set_agent_control(&mut self, control: AgentControl, cx: &mut Context<Self>) {
-        if self.settings.agent_control != control {
-            self.settings.agent_control = control;
-            self.persist_prefs();
-            tracing::info!(target: "weir::settings", mode = control.as_str(), "agent control updated");
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn set_update_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
-        self.settings.update_mode = mode.to_string();
-        self.persist_prefs();
-        cx.notify();
-    }
-
-    pub(crate) fn set_update_track(&mut self, track: &str, cx: &mut Context<Self>) {
-        self.settings.update_track = track.to_string();
-        self.persist_prefs();
-        cx.notify();
-    }
-
     pub(crate) fn bottom_capsule_visible(&self) -> bool {
         self.config.capsule_visible()
             || self.rollback_notice.is_some()
@@ -1883,32 +1785,6 @@ impl WeirApp {
 
     pub(crate) fn dismiss_update_notice(&mut self, cx: &mut Context<Self>) {
         self.update_available = None;
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_setting(&mut self, key: &str, value: bool, cx: &mut Context<Self>) {
-        match key {
-            "reduce_motion" => {
-                self.settings.reduce_motion = value;
-                cx.set_reduce_motion(value);
-                self.sync_radial(cx);
-            }
-            "launch_at_login" => match crate::prefs::apply_auto_launch(value) {
-                Ok(()) => self.settings.launch_at_login = value,
-                Err(err) => {
-                    tracing::warn!(target: "weir::settings", %err, "auto-launch update failed");
-                    return;
-                }
-            },
-            "start_minimized" => self.settings.start_minimized = value,
-            "show_dev_bug_button" => {
-                if weir_contract::build_info::IS_DEV_BUILD {
-                    self.settings.show_dev_bug_button = value;
-                }
-            }
-            _ => return,
-        }
-        self.persist_prefs();
         cx.notify();
     }
 
@@ -2168,20 +2044,6 @@ impl WeirApp {
         }
     }
 
-    pub(crate) fn set_dark(&mut self, dark: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.dark == dark {
-            return;
-        }
-        self.dark = dark;
-        apply_theme(dark, cx);
-        self.radial.update(cx, |_radial, cx| cx.notify());
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_dark(!self.dark, window, cx);
-    }
-
     pub(crate) fn go_to_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page == page {
             return;
@@ -2351,361 +2213,6 @@ impl WeirApp {
         if self.config.capsule_visible() {
             self.config.dismissed_seq = None;
         }
-    }
-
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette(self.dark);
-        TitleBar::new()
-            .h(px(TITLEBAR_H))
-            .bg(p.bg)
-            .border_color(p.border)
-            .pl(px(18.))
-            .pr(px(0.))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .h_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        h_flex().items_center().gap(px(9.)).child(
-                            div()
-                                .id("titlebar-brand")
-                                .role(Role::Button)
-                                .aria_label(weir_text!("返回概览", "Back to overview"))
-                                .cursor_pointer()
-                                .tooltip(tip(weir_text!("返回概览", "Back to overview")))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.go_to_page(Page::Overview, window, cx);
-                                }))
-                                .rounded(px(6.))
-                                .hover(move |style| style.text_color(p.muted))
-                                .font_family(SERIF_FAMILY)
-                                .text_size(px(21.))
-                                .text_color(p.fg)
-                                .child("Weir"),
-                        ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .mr(px(8.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                h_flex()
-                                    .id("titlebar-command")
-                                    .role(Role::Button)
-                                    .aria_label(weir_text!("打开命令面板", "Open command palette"))
-                                    .cursor_pointer()
-                                    .h(px(26.))
-                                    .px(px(9.))
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .bg(p.bg)
-                                    .text_color(p.muted)
-                                    .hover(move |style| style.bg(p.hover).text_color(p.fg))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_command_palette(window, cx);
-                                    }))
-                                    .child(
-                                        div().text_size(px(12.)).child(Icon::new(IconName::Search)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .child(weir_text!("命令", "Commands")),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(crate::theme::MONO_FAMILY)
-                                            .text_size(px(10.))
-                                            .text_color(p.faint)
-                                            .child("Ctrl K"),
-                                    ),
-                            )
-                            .child(
-                                Button::new("theme-toggle")
-                                    .ghost()
-                                    .small()
-                                    .icon(if self.dark {
-                                        IconName::Sun
-                                    } else {
-                                        IconName::Moon
-                                    })
-                                    .tooltip(if self.dark {
-                                        weir_text!("切换到纸白外观", "Switch to Paper theme")
-                                    } else {
-                                        weir_text!("切换到墨黑外观", "Switch to Ink theme")
-                                    })
-                                    .accessibility_label(weir_text!(
-                                        "切换明暗外观",
-                                        "Toggle light/dark theme"
-                                    ))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_theme(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_nav(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette(self.dark);
-        let weak = cx.weak_entity();
-        let show_dev_feedback = crate::feedback::dev_bug_button_visible(
-            weir_contract::build_info::IS_DEV_BUILD,
-            self.settings.show_dev_bug_button,
-        );
-        let weak_feedback = cx.weak_entity();
-        let center = h_flex().h_full().items_center().gap(px(4.)).children(
-            Page::ALL.into_iter().enumerate().map(|(ix, page)| {
-                let active = self.page == page;
-                let weak = weak.clone();
-                v_flex()
-                    .id(("nav-item", ix))
-                    .role(Role::Button)
-                    .aria_label(page.label())
-                    .cursor_pointer()
-                    .w(px(if compact { 104. } else { 128. }))
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.))
-                    .rounded(px(8.))
-                    .text_color(if active { p.fg } else { p.muted })
-                    .hover(move |style| style.bg(p.hover).text_color(p.fg))
-                    .active(|style| style.opacity(0.82))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |app, cx| app.go_to_page(page, window, cx));
-                    })
-                    .child(
-                        h_flex().w_full().justify_center().child(
-                            v_flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .child(
-                                            div().text_size(px(16.)).child(Icon::new(page.icon())),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(if active {
-                                                    FontWeight::MEDIUM
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .child(page.label()),
-                                        ),
-                                )
-                                .child(div().w(px(18.)).h(px(1.5)).rounded_full().bg(if active {
-                                    p.fg
-                                } else {
-                                    p.bg.opacity(0.0)
-                                })),
-                        ),
-                    )
-            }),
-        );
-        let right_slot = div()
-            .flex_1()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_end()
-            .pr(px(if compact { 12. } else { 18. }))
-            .when(show_dev_feedback, |this| {
-                this.child(
-                    Button::new("dev-bug-feedback")
-                        .ghost()
-                        .small()
-                        .rounded_full()
-                        .w(px(30.))
-                        .h(px(30.))
-                        .px(px(0.))
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.bg)
-                        .text_color(p.muted)
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .label("!")
-                        .tooltip(weir_text!("反馈开发版问题", "Report a dev build issue"))
-                        .accessibility_label(weir_text!(
-                            "反馈开发版问题",
-                            "Report a dev build issue"
-                        ))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_feedback.update(cx, |app, cx| {
-                                app.open_feedback_dialog(window, cx);
-                            });
-                        }),
-                )
-            });
-        h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .h(px(if compact { 54. } else { 62. }))
-            .border_t_1()
-            .border_color(p.border)
-            .bg(p.bg)
-            .items_center()
-            .child(div().flex_1().h_full())
-            .child(center)
-            .child(right_slot)
-    }
-
-    /// Bottom capsule for core/takeover transitions, warnings and errors.
-    fn render_tun_capsule(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = palette(self.dark);
-        let (text, is_error) = if let Some(error) = self.tun_error.as_ref() {
-            (error.clone(), true)
-        } else if let Some(notice) = self.takeover_notice.as_ref() {
-            (notice.clone(), false)
-        } else {
-            (self.tun_notice.clone()?, false)
-        };
-        let weak_close = cx.weak_entity();
-        Some(
-            h_flex()
-                .max_w(px(if compact { 700. } else { 860. }))
-                .w_full()
-                .h(px(36.))
-                .px(px(14.))
-                .gap(px(10.))
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(p.border)
-                .bg(p.bg)
-                .child(if is_error {
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(15.))
-                        .text_color(p.red)
-                        .child(Icon::new(IconName::TriangleAlert))
-                        .into_any_element()
-                } else {
-                    gpui_kit::component::badge::Badge::new()
-                        .dot()
-                        .color(p.amber)
-                        .child(div().size(px(5.5)))
-                        .into_any_element()
-                })
-                .child(
-                    div()
-                        .flex_shrink_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.fg)
-                        .child(text),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("tun-capsule-close")
-                        .role(Role::Button)
-                        .aria_label(weir_text!("关闭提示", "Dismiss notice"))
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .size(px(24.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .text_color(p.muted)
-                        .hover(move |style| style.bg(p.hover).text_color(p.fg))
-                        .on_click(move |_, _window, cx| {
-                            let _ = weak_close.update(cx, |app, cx| app.dismiss_status_capsule(cx));
-                        })
-                        .child(div().text_size(px(14.)).child(Icon::new(IconName::Close))),
-                )
-                .into_any_element(),
-        )
-    }
-}
-
-impl Render for WeirApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.first_frame_rendered {
-            self.first_frame_rendered = true;
-            self.first_frame_at = Some(Instant::now());
-            tracing::info!(
-                target: "weir::shell",
-                elapsed_ms = crate::start_elapsed_ms(),
-                snapshot_ready = self.first_snapshot_at.is_some(),
-                "shell first frame rendered"
-            );
-        }
-        self.stats_root_renders = self.stats_root_renders.wrapping_add(1);
-        if self.console.is_some() {
-            return self.render_console(window, cx);
-        }
-        let p = palette(self.dark);
-        let compact = is_compact(window);
-        let content = match self.page {
-            Page::Overview => self.render_overview(window, cx),
-            Page::Proxies => self.render_proxies(window, cx),
-            Page::Traffic => self.render_traffic(window, cx),
-            Page::Settings => self.render_settings(window, cx),
-        };
-        let content: AnyElement = if self.page_fade_seq > 0 {
-            div()
-                .size_full()
-                .child(content)
-                .with_animation(
-                    ("weir-page-fade", self.page_fade_seq),
-                    Animation::new(Duration::from_millis(130))
-                        .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
-                    |this, delta| this.opacity(0.84 + 0.16 * delta),
-                )
-                .into_any_element()
-        } else {
-            content
-        };
-
-        let capsule = self
-            .render_config_capsule(compact, cx)
-            .or_else(|| self.render_tun_capsule(compact, cx))
-            .or_else(|| self.render_update_capsule(compact, cx));
-
-        v_flex()
-            .size_full()
-            .track_focus(&self.focus_handle)
-            .bg(p.bg)
-            .text_color(p.fg)
-            .font_family(SANS_FAMILY)
-            .text_size(px(13.))
-            .on_action(cx.listener(Self::on_open_command_action))
-            .on_action(cx.listener(Self::on_go_overview))
-            .on_action(cx.listener(Self::on_go_proxies))
-            .on_action(cx.listener(Self::on_go_traffic))
-            .on_action(cx.listener(Self::on_go_settings))
-            .child(self.render_titlebar(cx))
-            .child(div().flex_1().min_h_0().w_full().child(content))
-            .when_some(capsule, |this, capsule| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .flex_shrink_0()
-                        .justify_center()
-                        .px(px(if compact { 16. } else { 32. }))
-                        .pb(px(4.))
-                        .child(capsule),
-                )
-            })
-            .child(self.render_nav(compact, cx))
-            .into_any_element()
     }
 }
 

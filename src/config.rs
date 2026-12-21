@@ -240,8 +240,9 @@ impl WeirApp {
                                 .outline()
                                 .icon(IconName::FolderOpen)
                                 .label(weir_text!("打开文件", "Open file"))
-                                .on_click(move |_, _window, cx| {
-                                    let _ = weak_open.update(cx, |app, cx| app.open_config_file(cx));
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_open
+                                        .update(cx, |app, cx| app.open_config_file(window, cx));
                                 }),
                         ),
                 )
@@ -426,7 +427,20 @@ impl WeirApp {
         });
     }
 
-    pub(crate) fn open_config_file(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_config_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mock_mode {
+            window.push_notification(
+                Notification::new()
+                    .title(weir_text!("演示模式", "Demo mode"))
+                    .message(weir_text!(
+                        "演示预览不会打开或创建真实 override.json",
+                        "Demo preview does not open or create the real override.json"
+                    ))
+                    .autohide(true),
+                cx,
+            );
+            return;
+        }
         let path = PathBuf::from(&self.config.override_path);
         std::thread::Builder::new()
             .name("weir-open-config".into())
@@ -627,8 +641,8 @@ impl WeirApp {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.fg)
                         .hover(move |style| style.bg(p.hover))
-                        .on_click(move |_, _window, cx| {
-                            let _ = weak_fix.update(cx, |app, cx| app.open_config_file(cx));
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_fix.update(cx, |app, cx| app.open_config_file(window, cx));
                         })
                         .child(
                             div()

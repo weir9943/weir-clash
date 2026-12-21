@@ -90,7 +90,15 @@ mod tests {
 
     #[test]
     fn compiled_metadata_is_self_consistent() {
-        assert!(BASE_VERSION.split('.').count() == 3);
+        assert!(
+            BASE_VERSION
+                .split(['-', '+'])
+                .next()
+                .unwrap_or("")
+                .split('.')
+                .count()
+                == 3
+        );
         let expected = format_display_version(BASE_VERSION, IS_DEV_BUILD, GIT_COMMIT_COUNT);
         assert_eq!(DISPLAY_VERSION, expected);
         assert_eq!(IS_DEV_BUILD, BUILD_CHANNEL == "dev");

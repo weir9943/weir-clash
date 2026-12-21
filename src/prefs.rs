@@ -1,28 +1,42 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use weir_contract::AgentControl;
+use weir_contract::autostart::AutostartMode;
+use weir_contract::config_schema;
+use weir_updater::UpdateTrack;
 
 use crate::config::runtime_home;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct StoredPrefs {
-    #[serde(default)]
-    pub reduce_motion: bool,
-    #[serde(default)]
-    pub launch_at_login: bool,
-    #[serde(default = "default_true")]
-    pub start_minimized: bool,
-    #[serde(default = "default_update_mode")]
-    pub update_mode: String,
-    #[serde(default = "default_update_track")]
-    pub update_track: String,
-    #[serde(default)]
-    pub agent_control: AgentControl,
-    /// Dev builds only: controls the bottom-right `!` feedback entry. Stable
-    /// builds always hide the entry regardless of this persisted value.
-    #[serde(default = "default_true")]
-    pub show_dev_bug_button: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Preview,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Preview => "preview",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "preview" | "nightly" => Self::Preview,
+            _ => Self::Stable,
+        }
+    }
+
+    /// Stable channel users only ever consult the stable manifest feed; the
+    /// preview channel maps onto the updater's non-stable `nightly` feed.
+    pub fn as_track(self) -> UpdateTrack {
+        match self {
+            Self::Stable => UpdateTrack::Stable,
+            Self::Preview => UpdateTrack::Nightly,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -37,16 +51,93 @@ fn default_update_track() -> String {
     "stable".to_string()
 }
 
+fn default_autostart_mode() -> String {
+    "off".to_string()
+}
+
+fn default_update_channel() -> String {
+    "stable".to_string()
+}
+
+fn default_speed_concurrency() -> u32 {
+    config_schema::SPEED_TEST_CONCURRENCY_DEFAULT
+}
+
+fn default_speed_timeout_ms() -> u32 {
+    config_schema::SPEED_TEST_TIMEOUT_MS_DEFAULT
+}
+
+fn default_speed_test_url() -> String {
+    config_schema::SPEED_TEST_URL_DEFAULT.to_string()
+}
+
+fn default_log_level() -> String {
+    config_schema::LOG_LEVEL_DEFAULT.to_string()
+}
+
+/// Every field is optional (`#[serde(default)]`) and unknown keys are kept on
+/// disk, so v0.2.0 and preview builds can move back and forth without losing
+/// configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredPrefs {
+    /// Appearance choice persisted across restarts: `false` = Paper, `true` = Ink.
+    #[serde(default)]
+    pub dark: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
+    /// Legacy mirror of `autostart_mode != "off"` kept for v0.2.0 readers.
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub start_minimized: bool,
+    #[serde(default = "default_update_mode")]
+    pub update_mode: String,
+    /// Legacy mirror of `update_channel == "preview"` kept for v0.2.0 readers.
+    #[serde(default = "default_update_track")]
+    pub update_track: String,
+    /// `off` | `user` (no-UAC Run key) | `elevated` (UAC-registered fast task).
+    #[serde(default = "default_autostart_mode")]
+    pub autostart_mode: String,
+    /// `stable` (default) | `preview` (explicit opt-in to prerelease builds).
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    #[serde(default)]
+    pub agent_control: AgentControl,
+    /// Dev builds only: controls the bottom-right `!` feedback entry. Stable
+    /// builds always hide the entry regardless of this persisted value.
+    #[serde(default = "default_true")]
+    pub show_dev_bug_button: bool,
+    /// Latency probe worker bound (1..=32); read live per test batch.
+    #[serde(default = "default_speed_concurrency")]
+    pub speed_test_concurrency: u32,
+    /// Per-node latency probe timeout in milliseconds (1000..=30000).
+    #[serde(default = "default_speed_timeout_ms")]
+    pub speed_test_timeout_ms: u32,
+    /// HTTP(S) URL probed for latency tests.
+    #[serde(default = "default_speed_test_url")]
+    pub speed_test_url: String,
+    /// mihomo log level (`error` | `warning` | `info` | `debug`).
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+}
+
 impl Default for StoredPrefs {
     fn default() -> Self {
         Self {
+            dark: false,
             reduce_motion: false,
             launch_at_login: false,
             start_minimized: true,
             update_mode: default_update_mode(),
             update_track: default_update_track(),
+            autostart_mode: default_autostart_mode(),
+            update_channel: default_update_channel(),
             agent_control: AgentControl::ReadOnly,
             show_dev_bug_button: true,
+            speed_test_concurrency: default_speed_concurrency(),
+            speed_test_timeout_ms: default_speed_timeout_ms(),
+            speed_test_url: default_speed_test_url(),
+            log_level: default_log_level(),
         }
     }
 }
@@ -57,58 +148,268 @@ fn prefs_path() -> PathBuf {
 
 impl StoredPrefs {
     pub fn load() -> Self {
+        Self::load_diag().0
+    }
+
+    /// Returns the parsed preferences plus a gentle warning when the file
+    /// exists but cannot be parsed. A broken hand-edited file is never
+    /// overwritten while the warning is present.
+    pub fn load_diag() -> (Self, Option<String>) {
         let path = prefs_path();
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(mut prefs) = serde_json::from_slice::<StoredPrefs>(&bytes)
+        match std::fs::read(&path) {
+            Ok(bytes) => match Self::from_json_bytes(&bytes) {
+                Some(prefs) => (prefs, None),
+                None => (
+                    Self::default(),
+                    Some(
+                        weir_contract::weir_text!(
+                            "runtime\\settings.json 无法解析，当前显示默认值且不会覆盖原文件；修正后重启 Weir 即可生效",
+                            "runtime\\settings.json could not be parsed; defaults are shown and the original file is left untouched until you fix it and restart Weir"
+                        )
+                        .to_string(),
+                    ),
+                ),
+            },
+            Err(_) => (Self::default(), None),
+        }
+    }
+
+    /// Parses `settings.json` bytes, migrating v0.2.0 configs that lack the
+    /// `autostart_mode` / `update_channel` keys and normalizing legacy mirrors.
+    pub fn from_json_bytes(bytes: &[u8]) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        if !value.is_object() {
+            return None;
+        }
+        let mut prefs: StoredPrefs = serde_json::from_value(value.clone()).ok()?;
+        if value
+            .get("autostart_mode")
+            .and_then(|v| v.as_str())
+            .is_none()
         {
-            if let Some(actual) = auto_launch_state() {
-                prefs.launch_at_login = actual;
-            }
-            return prefs;
+            prefs.autostart_mode = if prefs.launch_at_login {
+                "user".to_string()
+            } else {
+                default_autostart_mode()
+            };
         }
-        let mut prefs = Self::default();
-        if let Some(actual) = auto_launch_state() {
-            prefs.launch_at_login = actual;
+        if value
+            .get("update_channel")
+            .and_then(|v| v.as_str())
+            .is_none()
+        {
+            prefs.update_channel = if prefs.update_track.trim().eq_ignore_ascii_case("nightly") {
+                "preview".to_string()
+            } else {
+                default_update_channel()
+            };
         }
-        prefs
+        prefs.normalize();
+        Some(prefs)
+    }
+
+    pub fn effective_autostart_mode(&self) -> AutostartMode {
+        AutostartMode::parse(&self.autostart_mode)
+    }
+
+    pub fn effective_update_channel(&self) -> UpdateChannel {
+        UpdateChannel::parse(&self.update_channel)
+    }
+
+    /// Writes canonical enum strings and keeps the legacy v0.2.0 mirror fields
+    /// (`launch_at_login`, `update_track`) in sync.
+    pub fn normalize(&mut self) {
+        self.autostart_mode = self.effective_autostart_mode().as_str().to_string();
+        self.update_channel = self.effective_update_channel().as_str().to_string();
+        self.launch_at_login = self.effective_autostart_mode() != AutostartMode::Off;
+        self.update_track = match self.effective_update_channel() {
+            UpdateChannel::Stable => "stable".to_string(),
+            UpdateChannel::Preview => "nightly".to_string(),
+        };
+        self.speed_test_concurrency = self.speed_test_concurrency.clamp(
+            config_schema::SPEED_TEST_CONCURRENCY_MIN,
+            config_schema::SPEED_TEST_CONCURRENCY_MAX,
+        );
+        self.speed_test_timeout_ms = self.speed_test_timeout_ms.clamp(
+            config_schema::SPEED_TEST_TIMEOUT_MS_MIN,
+            config_schema::SPEED_TEST_TIMEOUT_MS_MAX,
+        );
+        self.speed_test_url = config_schema::normalize_value(
+            config_schema::setting_spec("speed_test_url").expect("speed_test_url spec"),
+            &serde_json::Value::String(self.speed_test_url.clone()),
+        )
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(default_speed_test_url);
+        self.log_level =
+            config_schema::normalize_enum(&self.log_level, config_schema::LOG_LEVEL_VALUES)
+                .unwrap_or_else(default_log_level);
     }
 
     pub fn save(&self) {
-        let path = prefs_path();
+        self.save_to(&prefs_path());
+    }
+
+    /// Atomic save that merges known keys into the existing JSON object so
+    /// unknown or future keys written by other builds are preserved.
+    pub fn save_to(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let mut snapshot = self.clone();
+        snapshot.normalize();
+        let mut map = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(&snapshot) {
+            for (key, value) in fields {
+                map.insert(key, value);
+            }
+        }
         let tmp = path.with_extension("json.tmp");
-        if let Ok(bytes) = serde_json::to_vec_pretty(self)
+        if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(map))
             && std::fs::write(&tmp, bytes).is_ok()
         {
-            let _ = std::fs::rename(&tmp, &path);
+            let _ = std::fs::rename(&tmp, path);
         }
     }
 }
 
-fn launch_manager() -> Result<auto_launch::AutoLaunch, String> {
-    use auto_launch::{AutoLaunchBuilder, WindowsEnableMode};
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut builder = AutoLaunchBuilder::new();
-    builder
-        .set_app_name("Weir")
-        .set_app_path(&exe.display().to_string())
-        .set_args(&["--minimized"]);
-    #[cfg(target_os = "windows")]
-    builder.set_windows_enable_mode(WindowsEnableMode::CurrentUser);
-    builder.build().map_err(|e| e.to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::{StoredPrefs, UpdateChannel};
+    use weir_contract::autostart::AutostartMode;
+    use weir_contract::config_schema;
+    use weir_updater::UpdateTrack;
 
-pub fn auto_launch_state() -> Option<bool> {
-    launch_manager().ok()?.is_enabled().ok()
-}
+    #[test]
+    fn stored_prefs_round_trips_theme_choice() {
+        let prefs = StoredPrefs {
+            dark: true,
+            ..StoredPrefs::default()
+        };
+        let bytes = serde_json::to_vec(&prefs).expect("serialize prefs");
+        let restored: StoredPrefs = serde_json::from_slice(&bytes).expect("deserialize prefs");
+        assert!(restored.dark);
+    }
 
-pub fn apply_auto_launch(enabled: bool) -> Result<(), String> {
-    let launch = launch_manager()?;
-    if enabled {
-        launch.enable().map_err(|e| e.to_string())
-    } else {
-        launch.disable().map_err(|e| e.to_string())
+    #[test]
+    fn legacy_settings_without_theme_default_to_paper() {
+        let legacy = br#"{"reduce_motion":true,"launch_at_login":false,"start_minimized":true,"update_mode":"auto","update_track":"stable"}"#;
+        let prefs = StoredPrefs::from_json_bytes(legacy).expect("deserialize legacy prefs");
+        assert!(!prefs.dark);
+        assert!(prefs.reduce_motion);
+        assert_eq!(prefs.effective_autostart_mode(), AutostartMode::Off);
+        assert_eq!(prefs.effective_update_channel(), UpdateChannel::Stable);
+        assert_eq!(
+            prefs.speed_test_concurrency,
+            config_schema::SPEED_TEST_CONCURRENCY_DEFAULT
+        );
+        assert_eq!(
+            prefs.speed_test_timeout_ms,
+            config_schema::SPEED_TEST_TIMEOUT_MS_DEFAULT
+        );
+        assert_eq!(prefs.speed_test_url, config_schema::SPEED_TEST_URL_DEFAULT);
+        assert_eq!(prefs.log_level, config_schema::LOG_LEVEL_DEFAULT);
+    }
+
+    #[test]
+    fn legacy_launch_at_login_migrates_to_standard_autostart() {
+        let legacy = br#"{"launch_at_login":true}"#;
+        let prefs = StoredPrefs::from_json_bytes(legacy).expect("migrate");
+        assert_eq!(prefs.effective_autostart_mode(), AutostartMode::User);
+        assert!(prefs.launch_at_login);
+    }
+
+    #[test]
+    fn legacy_nightly_track_migrates_to_preview_channel() {
+        let legacy = br#"{"update_track":"nightly"}"#;
+        let prefs = StoredPrefs::from_json_bytes(legacy).expect("migrate");
+        assert_eq!(prefs.effective_update_channel(), UpdateChannel::Preview);
+        assert_eq!(prefs.update_track, "nightly");
+    }
+
+    #[test]
+    fn new_fields_round_trip_and_keep_legacy_mirrors_in_sync() {
+        let mut prefs = StoredPrefs {
+            autostart_mode: "Elevated".into(),
+            update_channel: "preview".into(),
+            speed_test_concurrency: 4,
+            speed_test_timeout_ms: 2_500,
+            speed_test_url: "https://probe.example/204".into(),
+            log_level: "INFO".into(),
+            ..StoredPrefs::default()
+        };
+        prefs.normalize();
+        assert_eq!(prefs.autostart_mode, "elevated");
+        assert_eq!(prefs.update_channel, "preview");
+        assert_eq!(prefs.log_level, "info");
+        let bytes = serde_json::to_vec(&prefs).expect("serialize");
+        let restored = StoredPrefs::from_json_bytes(&bytes).expect("reload");
+        assert_eq!(restored.effective_autostart_mode(), AutostartMode::Elevated);
+        assert_eq!(restored.effective_update_channel(), UpdateChannel::Preview);
+        assert!(restored.launch_at_login);
+        assert_eq!(restored.update_track, "nightly");
+        assert_eq!(restored.speed_test_concurrency, 4);
+        assert_eq!(restored.speed_test_timeout_ms, 2_500);
+        assert_eq!(restored.speed_test_url, "https://probe.example/204");
+        assert_eq!(restored.log_level, "info");
+    }
+
+    #[test]
+    fn out_of_range_advanced_prefs_are_clamped_or_reset() {
+        let raw = br#"{"speed_test_concurrency":999,"speed_test_timeout_ms":5,"speed_test_url":"ftp://bad","log_level":"trace"}"#;
+        let prefs = StoredPrefs::from_json_bytes(raw).expect("parse noisy prefs");
+        assert_eq!(
+            prefs.speed_test_concurrency,
+            config_schema::SPEED_TEST_CONCURRENCY_MAX
+        );
+        assert_eq!(
+            prefs.speed_test_timeout_ms,
+            config_schema::SPEED_TEST_TIMEOUT_MS_MIN
+        );
+        assert_eq!(prefs.speed_test_url, config_schema::SPEED_TEST_URL_DEFAULT);
+        assert_eq!(prefs.log_level, config_schema::LOG_LEVEL_DEFAULT);
+    }
+
+    #[test]
+    fn save_preserves_unknown_keys_and_invalid_file_reports_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, br#"{"future_key":{"keep":1},"dark":true}"#).unwrap();
+        let mut prefs = StoredPrefs {
+            dark: false,
+            ..StoredPrefs::default()
+        };
+        prefs.speed_test_concurrency = 16;
+        prefs.save_to(&path);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future_key"], serde_json::json!({"keep": 1}));
+        assert_eq!(saved["dark"], false);
+        assert_eq!(saved["speed_test_concurrency"], 16);
+        assert!(StoredPrefs::from_json_bytes(b"{not json").is_none());
+        assert!(StoredPrefs::from_json_bytes(b"[1,2,3]").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_channel_maps_to_isolated_updater_tracks() {
+        assert_eq!(UpdateChannel::Stable.as_track(), UpdateTrack::Stable);
+        assert_eq!(UpdateChannel::Preview.as_track(), UpdateTrack::Nightly);
+        assert_eq!(UpdateChannel::parse("nightly"), UpdateChannel::Preview);
+        assert_eq!(UpdateChannel::parse("preview"), UpdateChannel::Preview);
+        assert_eq!(UpdateChannel::parse("stable"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::parse(""), UpdateChannel::Stable);
     }
 }

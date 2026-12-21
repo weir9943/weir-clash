@@ -79,6 +79,8 @@ RELEASE_LATEST_KEYS = [
     "sha256",
 ]
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+VERSION_STABLE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+VERSION_PRERELEASE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$")
 
 PAIR_RE = re.compile(
     r'weir_text!\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)',
@@ -365,7 +367,16 @@ def check_release_pins(root: Path):
     pin_version = pins.get("version")
     if not isinstance(pin_version, str) or pin_version != cargo_version:
         failures.append("release-pins.json version does not match Cargo.toml [package].version")
+    version_kind = ""
+    if isinstance(pin_version, str):
+        if VERSION_STABLE_RE.match(pin_version):
+            version_kind = "stable"
+        elif VERSION_PRERELEASE_RE.match(pin_version):
+            version_kind = "preview"
+    if not version_kind:
+        failures.append("release-pins.json version must be X.Y.Z or X.Y.Z-(preview|dev|rc).N")
     metrics["version"] = pin_version if isinstance(pin_version, str) else ""
+    metrics["version_kind"] = version_kind
     if pins.get("repo") != "weir9943/weir-clash":
         failures.append("release-pins.json repo must be weir9943/weir-clash")
 
@@ -484,6 +495,16 @@ def check_release_pins(root: Path):
         failures.append("release.yml gh-pages publisher identity is missing")
     if "steps.meta.outputs.channel == 'stable'" not in release_text:
         failures.append("release.yml gh-pages update is not gated to stable releases")
+    if "--prerelease" not in release_text:
+        failures.append("release.yml must publish non-stable releases as prereleases")
+    if "steps.meta.outputs.channel == 'preview'" not in release_text:
+        failures.append("release.yml preview feed refresh is not gated to preview releases")
+    if "release upload nightly" not in release_text:
+        failures.append("release.yml preview feed refresh does not update the rolling nightly manifests")
+    if "gh release view nightly" not in release_text:
+        failures.append("release.yml preview feed refresh does not detect an existing rolling nightly release")
+    if '--title "Weir Preview Feed"' not in release_text or '--target "$WEIR_TAG"' not in release_text:
+        failures.append("release.yml preview feed bootstrap does not create a pinned Weir Preview Feed prerelease")
     if 'pins["mihomo"]["version"]' not in release_text:
         failures.append("release.yml gh-pages manifest does not read release-pins.json mihomo version")
 

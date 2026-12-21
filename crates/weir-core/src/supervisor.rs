@@ -26,7 +26,7 @@ use crate::config_pipeline::{
     run_pipeline,
 };
 use crate::data_plane::DataPlaneCollector;
-use crate::delay_test::{self, DelayProbe, DelayTestRunner};
+use crate::delay_test::{DelayProbe, DelayTestRunner};
 use crate::mihomo_api;
 use crate::subscription::{CleanOutcome, FetchedSubscription, PendingJob, SubscriptionManager};
 use crate::sysproxy_guard;
@@ -465,7 +465,7 @@ impl Supervisor {
         let delay_url = std::env::var("WEIR_DELAY_URL")
             .ok()
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string());
+            .unwrap_or_else(|| weir_contract::config_schema::SPEED_TEST_URL_DEFAULT.to_string());
         let saved_mode_text = fs::read_to_string(paths.run.join(MODE_STATE_FILE)).ok();
         let initial_mode = saved_mode_or_rule(saved_mode_text.as_deref()).to_string();
         let scm = tun::scm_state();
@@ -545,8 +545,10 @@ impl Supervisor {
 
         // Dead-man self-heal: a previous abnormal exit may have left the OS
         // pointing at a dead loopback port. Reconcile before touching anything.
-        match sysproxy_guard::reconcile_startup(&sup.paths.sysproxy_receipt, sup.runtime.mixed_port)
-        {
+        match sysproxy_guard::reconcile_startup(
+            &sup.paths.sysproxy_receipt,
+            sup.effective_mixed_port(),
+        ) {
             Ok(outcome) if outcome.restored => {
                 sup.sysproxy_recovered = true;
                 sup.log(format!(
@@ -1227,24 +1229,28 @@ impl Supervisor {
                 if names.is_empty() {
                     return RpcResponse::err(id, "NO_PROXIES", "no proxy nodes are available");
                 }
+                let tuning = crate::settings::speed_test_settings(&self.paths.home);
                 let test_url = req
                     .params
                     .get("url")
                     .and_then(Value::as_str)
                     .filter(|value| !value.trim().is_empty())
                     .map(str::to_string)
+                    .or_else(|| tuning.url.clone())
                     .unwrap_or_else(|| self.delay_url.clone());
                 let api_port = self.runtime.api_port;
                 let secret = self.runtime.secret.clone();
-                let timeout_ms = delay_test::DELAY_TEST_NODE_TIMEOUT_MS;
+                let timeout_ms = tuning.timeout_ms;
+                let concurrency = tuning.concurrency;
                 let probe: DelayProbe = std::sync::Arc::new(move |name: &str| {
                     mihomo_api::get_delay(api_port, &secret, name, &test_url, timeout_ms).ok()
                 });
                 let total = names.len();
-                let generation = self.delay_runner.submit(names, probe);
+                let generation =
+                    self.delay_runner
+                        .submit_with_concurrency(names, probe, concurrency);
                 self.log(format!(
-                    "delay test accepted generation={generation} total={total} concurrency={}",
-                    delay_test::DELAY_TEST_CONCURRENCY
+                    "delay test accepted generation={generation} total={total} concurrency={concurrency}"
                 ));
                 RpcResponse::ok(
                     id,
@@ -1683,7 +1689,7 @@ impl Supervisor {
                 }
                 let _ = sysproxy_guard::restore_from_receipt_for_port(
                     &self.paths.sysproxy_receipt,
-                    Some(self.runtime.mixed_port),
+                    Some(self.effective_mixed_port()),
                 );
                 self.shutdown_requested = true;
                 self.log("shutdown requested over control contract");
@@ -2016,6 +2022,29 @@ impl Supervisor {
         let before_obj = candidate_value.as_object().cloned().unwrap_or_default();
         let before_sha = sha256_hex(current_raw.as_bytes());
         merge_patch(&mut candidate_value, &Value::Object(partial.clone()));
+        // Structured schema gate before any preflight or write: protected
+        // control-plane fields and invalid slots reject with structured errors.
+        if let Err(err) = crate::override_doc::validate_document(&candidate_value) {
+            let code = if err.code == "PROTECTED_FIELD" {
+                "PROTECTED_FIELD"
+            } else {
+                "CONFIG_REJECTED"
+            };
+            let details = json!({
+                "field": err.field,
+                "path": err.path,
+                "detail": err.detail,
+                "schema_code": err.code,
+                "protected_fields": if err.code == "PROTECTED_FIELD" {
+                    json!(crate::override_doc::PROTECTED_CONTROL_FIELDS)
+                } else {
+                    Value::Null
+                },
+                "applied": false,
+                "revision": self.revision,
+            });
+            return RpcResponse::err_data(id, code, sanitize_text(&err.summary), details);
+        }
         let after_obj = candidate_value.as_object().cloned().unwrap_or_default();
         let (added_raw, removed_raw, changed_raw) = diff_keys(&before_obj, &after_obj);
         let changed_any =
@@ -2109,6 +2138,15 @@ impl Supervisor {
                 }),
             );
         }
+        // Rotate override.json.bak before the atomic replace so every applied
+        // patch can be rolled back with `weir override rollback`.
+        let backup_path = crate::override_store::backup_path(&self.paths);
+        let backup_staged = backup_path.with_extension(format!("bak.tmp-{}", std::process::id()));
+        if fs::write(&backup_staged, current_raw.as_bytes()).is_ok()
+            && fs::rename(&backup_staged, &backup_path).is_err()
+        {
+            let _ = fs::remove_file(&backup_staged);
+        }
         let staged = self.paths.override_json.with_extension("json.tmp-agent");
         if let Err(err) = fs::write(&staged, candidate_text.as_bytes()) {
             return RpcResponse::err(id, "INTERNAL", format!("cannot stage override: {err}"));
@@ -2196,9 +2234,16 @@ impl Supervisor {
             api_port: self.runtime.api_port,
             secret: self.runtime.secret.clone(),
             mode: self.mode.clone(),
+            log_level: crate::settings::effective_log_level(&self.paths.home),
             core_running,
             tun_enabled: self.tun_enabled,
         }
+    }
+
+    /// Proxy listener port: a controlled `overrides.mixed-port` wins over the
+    /// randomly selected runtime port so system proxy and probes stay aligned.
+    fn effective_mixed_port(&self) -> u16 {
+        crate::override_store::effective_mixed_port(&self.paths).unwrap_or(self.runtime.mixed_port)
     }
 
     fn revalidate_config(&mut self, force: bool, _from_watcher: bool) {
@@ -2311,7 +2356,7 @@ impl Supervisor {
         loop {
             attempts += 1;
             let tcp_ok = TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], self.runtime.mixed_port)),
+                &std::net::SocketAddr::from(([127, 0, 0, 1], self.effective_mixed_port())),
                 Duration::from_millis(150),
             )
             .is_ok();
@@ -2512,11 +2557,11 @@ impl Supervisor {
                     ));
                 }
             }
-            let endpoint = format!("127.0.0.1:{}", self.runtime.mixed_port);
+            let endpoint = format!("127.0.0.1:{}", self.effective_mixed_port());
             match sysproxy_guard::enable_system_proxy(
                 &self.paths.sysproxy_receipt,
                 &endpoint,
-                self.runtime.mixed_port,
+                self.effective_mixed_port(),
             ) {
                 Ok(_) => {
                     self.paused_takeover.clear();
@@ -2533,7 +2578,7 @@ impl Supervisor {
             let remembered = self.paused_takeover.remembered() == Some(TakeoverMode::SystemProxy);
             match sysproxy_guard::restore_from_receipt_for_port(
                 &self.paths.sysproxy_receipt,
-                Some(self.runtime.mixed_port),
+                Some(self.effective_mixed_port()),
             ) {
                 Ok(outcome) => {
                     if remembered {
@@ -2584,7 +2629,7 @@ impl Supervisor {
             TakeoverMode::SystemProxy => {
                 match sysproxy_guard::restore_from_receipt_for_port(
                     &self.paths.sysproxy_receipt,
-                    Some(self.runtime.mixed_port),
+                    Some(self.effective_mixed_port()),
                 ) {
                     Ok(outcome) => {
                         self.log(format!(
@@ -2636,11 +2681,11 @@ impl Supervisor {
         };
         match remembered {
             TakeoverMode::SystemProxy => {
-                let endpoint = format!("127.0.0.1:{}", self.runtime.mixed_port);
+                let endpoint = format!("127.0.0.1:{}", self.effective_mixed_port());
                 match sysproxy_guard::enable_system_proxy(
                     &self.paths.sysproxy_receipt,
                     &endpoint,
-                    self.runtime.mixed_port,
+                    self.effective_mixed_port(),
                 ) {
                     Ok(_) => {
                         self.bump_revision();
@@ -3137,7 +3182,7 @@ impl Supervisor {
             }
             attempts += 1;
             let tcp_ok = TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], self.runtime.mixed_port)),
+                &std::net::SocketAddr::from(([127, 0, 0, 1], self.effective_mixed_port())),
                 Duration::from_millis(150),
             )
             .is_ok();
@@ -3259,7 +3304,7 @@ impl Supervisor {
         if self.sysproxy_receipt_owned() {
             let _ = sysproxy_guard::restore_from_receipt_for_port(
                 &self.paths.sysproxy_receipt,
-                Some(self.runtime.mixed_port),
+                Some(self.effective_mixed_port()),
             );
             self.log("system proxy restored before slot switch");
         }
@@ -3883,7 +3928,7 @@ impl Supervisor {
         );
         match sysproxy_guard::restore_from_receipt_for_port(
             &self.paths.sysproxy_receipt,
-            Some(self.runtime.mixed_port),
+            Some(self.effective_mixed_port()),
         ) {
             Ok(outcome) => self.log(format!(
                 "watchdog: system proxy reconciliation: {}",
@@ -3948,7 +3993,7 @@ impl Supervisor {
             version: self.version.clone(),
             slot: self.slot.clone(),
             last_known_good: self.last_known_good.clone(),
-            mixed_port: self.runtime.mixed_port,
+            mixed_port: self.effective_mixed_port(),
             api_port: self.runtime.api_port,
             mode: self.mode.clone(),
             override_path: override_path.display().to_string(),
@@ -4365,6 +4410,7 @@ fn write_line(mut stream: TcpStream, response: &RpcResponse) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delay_test;
     use std::io::Read;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

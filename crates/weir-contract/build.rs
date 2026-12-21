@@ -51,9 +51,12 @@ fn main() {
         .as_str()
     {
         "stable" => "stable",
+        "preview" => "preview",
         _ => "dev",
     };
-    let is_dev = channel != "stable";
+    // Preview tags (vX.Y.Z-preview.N) keep the exact Cargo.toml version string;
+    // only local/dev builds get the `-dev-<count>` suffix.
+    let is_dev = channel == "dev";
 
     let git = probe_git(&root);
     let commit_hash = env::var("WEIR_BUILD_COMMIT")

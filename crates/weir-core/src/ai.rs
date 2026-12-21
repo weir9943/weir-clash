@@ -724,6 +724,10 @@ fn current_rules(override_value: &Value) -> Result<(Vec<String>, bool), AgentErr
             }
             Ok((rules, true))
         }
+        Some(Value::Object(_)) => Err(AgentError::new(
+            "CONFIG_FORMAT",
+            "runtime/override.json uses structured rules slots; ai route manages only the legacy flat rules array (add AI rules with `weir rule add --pos prepend` instead)",
+        )),
         Some(_) => Err(AgentError::new(
             "CONFIG_REJECTED",
             "runtime/override.json rules must be an array of strings",

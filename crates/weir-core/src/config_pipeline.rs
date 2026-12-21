@@ -4,12 +4,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use weir_contract::{
-    ALLOWED_OVERRIDE_FIELDS, ConfigIssueSnapshot, PROTECTED_FIELDS, RuntimePaths, weir_text,
-};
+use weir_contract::{ConfigIssueSnapshot, PROTECTED_FIELDS, RuntimePaths, weir_text};
 
 use crate::app_whitelist;
 use crate::mihomo_api;
+use crate::override_doc;
 
 /// mihomo -t must never hang the supervisor control plane for minutes while
 /// trying to fetch geodata from an unreachable default GitHub URL.
@@ -75,6 +74,8 @@ pub struct PipelineConfig {
     pub api_port: u16,
     pub secret: String,
     pub mode: String,
+    /// mihomo `log-level` taken from `settings.json` (`log_level`), default warning.
+    pub log_level: String,
     pub core_running: bool,
     pub tun_enabled: bool,
 }
@@ -106,7 +107,15 @@ fn apply_locked_fields(base: &mut Map<String, Value>, cfg: &PipelineConfig) {
     base.insert("bind-address".into(), json!("127.0.0.1"));
     base.insert("allow-lan".into(), json!(false));
     base.insert("mode".into(), json!(cfg.mode));
-    base.insert("log-level".into(), json!("warning"));
+    let log_level = cfg.log_level.trim();
+    base.insert(
+        "log-level".into(),
+        json!(if log_level.is_empty() {
+            "warning"
+        } else {
+            log_level
+        }),
+    );
     base.insert(
         "external-controller".into(),
         json!(format!("127.0.0.1:{}", cfg.api_port)),
@@ -293,6 +302,9 @@ pub struct PreflightReport {
     pub valid: bool,
     pub issue: Option<ConfigIssueSnapshot>,
     pub duration_ms: u32,
+    /// Composed config text when the preflight passed (used for rule-target
+    /// warnings and diagnostics; never written by the preflight itself).
+    pub composed: Option<String>,
 }
 
 /// Read-only preflight for a candidate override document. Never writes
@@ -317,10 +329,22 @@ pub fn preflight_override_text(
         is_yaml,
         cfg,
     );
+    finish_preflight(result, started)
+}
+
+fn finish_preflight(
+    result: Result<String, ConfigIssueSnapshot>,
+    started: Instant,
+) -> PreflightReport {
+    let (valid, issue, composed) = match result {
+        Ok(text) => (true, None, Some(text)),
+        Err(issue) => (false, Some(issue), None),
+    };
     PreflightReport {
-        valid: result.is_ok(),
-        issue: result.err(),
+        valid,
+        issue,
         duration_ms: started.elapsed().as_millis().max(1) as u32,
+        composed,
     }
 }
 
@@ -351,11 +375,7 @@ pub fn preflight_active(
         is_yaml,
         cfg,
     );
-    PreflightReport {
-        valid: result.is_ok(),
-        issue: result.err(),
-        duration_ms: started.elapsed().as_millis().max(1) as u32,
-    }
+    finish_preflight(result, started)
 }
 
 /// Sandbox preflight for a candidate subscription/profile document without
@@ -388,11 +408,7 @@ pub fn preflight_profile_text(
         is_yaml,
         cfg,
     );
-    PreflightReport {
-        valid: result.is_ok(),
-        issue: result.err(),
-        duration_ms: started.elapsed().as_millis().max(1) as u32,
-    }
+    finish_preflight(result, started)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,7 +443,7 @@ fn compose_and_preflight(
     };
 
     let parsed = parse_override_named(raw, is_yaml, file_name)?;
-    let Value::Object(root) = parsed else {
+    if !parsed.is_object() {
         return Err(issue(
             file_name,
             1,
@@ -435,9 +451,18 @@ fn compose_and_preflight(
             "top-level override must be an object".to_string(),
             "Contract v1 override is a JSON/YAML object of allowed top-level keys.".to_string(),
         ));
-    };
-
-    validate_schema(&root, raw, file_name, is_yaml)?;
+    }
+    let doc = override_doc::validate_document(&parsed).map_err(|err| {
+        let locate = err.field.as_deref().unwrap_or("schema_version");
+        let (line, column) = locate_key(raw, locate, is_yaml);
+        issue(
+            file_name,
+            line,
+            column,
+            err.summary.clone(),
+            format!("{} [{}]", err.detail, err.code),
+        )
+    })?;
 
     // Optional external profile.yaml (user nodes / subscription export). Its
     // protected fields are stripped rather than rejected because real clients
@@ -503,29 +528,21 @@ fn compose_and_preflight(
         }
     }
 
-    let mut composed = Map::new();
-    apply_base_defaults(&mut composed, cfg);
-    if let Some(profile) = &profile_root {
-        for (key, value) in profile {
-            if PROTECTED_FIELDS.contains(&key.as_str()) {
-                continue;
-            }
-            composed.insert(key.clone(), value.clone());
-        }
-    }
-    for (key, value) in &root {
-        composed.insert(key.clone(), value.clone());
-    }
-    // Whitelist policy owns routing only while explicitly enabled with at
-    // least one application; otherwise existing profile/override rules remain
-    // byte-for-byte untouched.
     let whitelist = app_whitelist::load_for(paths);
-    let _ = app_whitelist::apply_to_composed(&mut composed, &whitelist);
-    apply_geodata_defaults(&mut composed, &root, profile_root.as_ref());
-    apply_tun_linkage(&mut composed, &root, profile_root.as_ref(), cfg.tun_enabled);
-    // Locked fields are written last as a structural guarantee: no override
-    // can ever win over loopback ports, bind address, controller, or secret.
-    apply_locked_fields(&mut composed, cfg);
+    let composed = match compose_config(profile_root.as_ref(), &doc, &whitelist, cfg) {
+        Ok(map) => map,
+        Err(detail) => {
+            let (line, column) = locate_key(raw, "overrides", is_yaml);
+            return Err(issue(
+                file_name,
+                line,
+                column,
+                format!("controlled override rejected: {detail}"),
+                "Controlled overrides may tune listener ports and allow-lan but never the control API."
+                    .to_string(),
+            ));
+        }
+    };
     let composed_text = match serde_json::to_string_pretty(&Value::Object(composed)) {
         Ok(text) => text,
         Err(err) => {
@@ -918,111 +935,80 @@ fn parse_override_named(
     }
 }
 
-fn validate_schema(
-    root: &Map<String, Value>,
-    raw: &str,
-    file: &str,
-    is_yaml: bool,
-) -> Result<(), ConfigIssueSnapshot> {
-    for (key, value) in root {
-        if PROTECTED_FIELDS.contains(&key.as_str()) {
-            let (line, column) = locate_key(raw, key, is_yaml);
-            return Err(issue(
-                file,
-                line,
-                column,
-                format!("protected field `{key}` cannot be overridden"),
-                "Weir locks bind address, loopback ports, controller, and secret on every apply."
-                    .to_string(),
-            ));
-        }
-        if !ALLOWED_OVERRIDE_FIELDS.contains(&key.as_str()) {
-            let (line, column) = locate_key(raw, key, is_yaml);
-            let suggestion = nearest_key(key);
-            let summary = match suggestion {
-                Some(candidate) => {
-                    format!("unknown field `{key}` — did you mean `{candidate}`?")
-                }
-                None => format!("unknown field `{key}`"),
-            };
-            return Err(issue(
-                file,
-                line,
-                column,
-                summary,
-                "Contract v1 schema rejects unknown top-level keys before touching the core."
-                    .to_string(),
-            ));
-        }
-        if let Err(detail) = validate_type(key, value) {
-            let (line, column) = locate_key(raw, key, is_yaml);
-            return Err(issue(
-                file,
-                line,
-                column,
-                format!("invalid type for `{key}`: {detail}"),
-                "Contract v1 schema checked before temp compose and mihomo -t.".to_string(),
-            ));
+/// Pure composition step shared by live pipeline runs and unit tests:
+/// base defaults, subscription profile (protected fields stripped), override
+/// legacy keys, three-slot rules, controlled DNS/TUN overrides, whitelist
+/// policy, geodata/TUN defaults and the final locked control-plane fields.
+pub(crate) fn compose_config(
+    profile_root: Option<&Map<String, Value>>,
+    doc: &override_doc::OverrideDocument,
+    whitelist: &app_whitelist::AppWhitelistConfig,
+    cfg: &PipelineConfig,
+) -> Result<Map<String, Value>, String> {
+    let mut composed = Map::new();
+    apply_base_defaults(&mut composed, cfg);
+    if let Some(profile) = profile_root {
+        for (key, value) in profile {
+            if PROTECTED_FIELDS.contains(&key.as_str()) {
+                continue;
+            }
+            composed.insert(key.clone(), value.clone());
         }
     }
-    Ok(())
-}
-
-fn validate_type(key: &str, value: &Value) -> Result<(), &'static str> {
-    match key {
-        "dns" | "sniffer" | "rule-providers" | "proxy-providers" | "tun" | "hosts" | "geox-url" => {
-            if value.is_object() {
-                Ok(())
-            } else {
-                Err("expected object")
-            }
-        }
-        "rules" => {
-            let Some(items) = value.as_array() else {
-                return Err("expected array of rule strings");
-            };
-            if items
-                .iter()
-                .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
-            {
-                Ok(())
-            } else {
-                Err("every rule must be a non-empty string")
-            }
-        }
-        "proxies" | "proxy-groups" => {
-            let Some(items) = value.as_array() else {
-                return Err("expected array of objects");
-            };
-            if items.iter().all(Value::is_object) {
-                Ok(())
-            } else {
-                Err("every entry must be an object")
-            }
-        }
-        "unified-delay" | "tcp-concurrent" => {
-            if value.is_boolean() {
-                Ok(())
-            } else {
-                Err("expected boolean")
-            }
-        }
-        "find-process-mode" | "global-client-fingerprint" | "geodata-loader" => {
-            if value.is_string() {
-                Ok(())
-            } else {
-                Err("expected string")
-            }
-        }
-        "keep-alive-interval" => {
-            if value.is_number() {
-                Ok(())
-            } else {
-                Err("expected number")
-            }
-        }
-        _ => Ok(()),
+    for (key, value) in &doc.legacy {
+        composed.insert(key.clone(), value.clone());
     }
+    // Rules: a legacy flat array replaces the subscription rules; structured
+    // slots compose as prepend + (upstream minus exact-match disable) + append.
+    if doc.rule_slots.is_some() {
+        let upstream: Vec<String> = composed
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let effective = override_doc::effective_rules(&upstream, doc);
+        composed.insert(
+            "rules".into(),
+            json!(
+                effective
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.rule)
+                    .collect::<Vec<_>>()
+            ),
+        );
+    } else if let Some(legacy_rules) = &doc.legacy_rules {
+        composed.insert("rules".into(), json!(legacy_rules));
+    }
+    // Structured controlled DNS/TUN overlays are merged on top of the
+    // subscription and legacy override objects.
+    override_doc::merge_dns_into_composed(&mut composed, doc);
+    override_doc::merge_tun_into_composed(&mut composed, doc);
+    let override_root = override_doc::effective_override_root(doc);
+    // Whitelist policy owns routing only while explicitly enabled with at
+    // least one application; otherwise existing profile/override rules remain
+    // byte-for-byte untouched.
+    let _ = app_whitelist::apply_to_composed(&mut composed, whitelist);
+    apply_geodata_defaults(&mut composed, &override_root, profile_root);
+    apply_tun_linkage(&mut composed, &override_root, profile_root, cfg.tun_enabled);
+    // Locked fields are written as a structural guarantee: no override can
+    // ever win over the controller, secret, mode or log level.
+    apply_locked_fields(&mut composed, cfg);
+    // Controlled listener/allow-lan overrides apply only after the locked
+    // fields and still reject control-API port collisions.
+    override_doc::apply_controlled_network_fields(
+        &mut composed,
+        doc,
+        cfg.mixed_port,
+        cfg.api_port,
+    )?;
+    Ok(composed)
 }
 
 fn map_preflight_issue(
@@ -1201,46 +1187,6 @@ fn line_col_at(raw: &str, pos: usize) -> (u32, u32) {
     (line, column)
 }
 
-fn nearest_key(key: &str) -> Option<&'static str> {
-    let mut best: Option<(&'static str, usize, usize)> = None;
-    for candidate in ALLOWED_OVERRIDE_FIELDS {
-        let distance = levenshtein(key, candidate);
-        if distance <= 3 {
-            let prefix = key
-                .bytes()
-                .zip(candidate.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let better = match best {
-                None => true,
-                Some((_, best_distance, best_prefix)) => {
-                    distance < best_distance || (distance == best_distance && prefix > best_prefix)
-                }
-            };
-            if better {
-                best = Some((candidate, distance, prefix));
-            }
-        }
-    }
-    best.map(|(candidate, _, _)| candidate)
-}
-
-fn levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut current = vec![0usize; b.len() + 1];
-    for (i, ca) in a.iter().enumerate() {
-        current[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            current[j + 1] = (prev[j + 1] + 1).min(current[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut current);
-    }
-    prev[b.len()]
-}
-
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or(text).trim().to_string()
 }
@@ -1269,9 +1215,14 @@ mod tests {
             api_port: 53671,
             secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             mode: "rule".to_string(),
+            log_level: "warning".to_string(),
             core_running: false,
             tun_enabled: false,
         }
+    }
+
+    fn parse_doc(value: Value) -> override_doc::OverrideDocument {
+        override_doc::validate_document(&value).expect("valid override doc")
     }
 
     #[test]
@@ -1292,33 +1243,129 @@ mod tests {
 
     #[test]
     fn golden_schema_rejects_protected_override_field_with_location() {
-        let raw = "{\n  \"mixed-port\": 7890,\n  \"dns\": {}\n}";
-        let parsed: Value = serde_json::from_str(raw).unwrap();
-        let root = parsed.as_object().unwrap();
-        let issue = validate_schema(root, raw, "override.json", false).unwrap_err();
-        assert_eq!(
-            (issue.file.as_str(), issue.line, issue.column),
-            ("override.json", 2, 3)
-        );
+        let parsed = json!({
+            "mixed-port": 7890,
+            "dns": {}
+        });
+        let err = override_doc::validate_document(&parsed).unwrap_err();
+        assert_eq!(err.code, "PROTECTED_FIELD");
+        assert_eq!(err.field.as_deref(), Some("mixed-port"));
         assert!(
-            issue.summary.contains("protected field `mixed-port`"),
+            err.summary.contains("protected field `mixed-port`"),
             "{}",
-            issue.summary
+            err.summary
         );
+        let raw = "{\n  \"mixed-port\": 7890,\n  \"dns\": {}\n}";
+        assert_eq!(locate_key(raw, "mixed-port", false), (2, 3));
     }
 
     #[test]
     fn golden_unknown_field_uses_prefix_tie_break() {
-        let raw = "{\n  \"snif\": {}\n}";
-        let parsed: Value = serde_json::from_str(raw).unwrap();
-        let root = parsed.as_object().unwrap();
-        let issue = validate_schema(root, raw, "override.json", false).unwrap_err();
-        assert_eq!((issue.line, issue.column), (2, 3));
+        let parsed = json!({ "snif": {} });
+        let err = override_doc::validate_document(&parsed).unwrap_err();
+        assert_eq!(err.code, "UNKNOWN_FIELD");
         assert!(
-            issue.summary.contains("did you mean `sniffer`"),
+            err.summary.contains("did you mean `sniffer`"),
             "{}",
-            issue.summary
+            err.summary
         );
+        let raw = "{\n  \"snif\": {}\n}";
+        assert_eq!(locate_key(raw, "snif", false), (2, 3));
+    }
+
+    #[test]
+    fn compose_applies_rule_slots_controlled_overrides_and_locks_last() {
+        let profile = json!({
+            "proxies": [{"name": "n1", "type": "ss"}],
+            "proxy-groups": [{"name": "Proxy", "type": "select", "proxies": ["n1"]}],
+            "rules": [
+                "DOMAIN-SUFFIX,ads.test,REJECT",
+                "DOMAIN-SUFFIX,corp.test,Proxy",
+                "MATCH,DIRECT"
+            ],
+            "dns": {"enable": true, "nameserver": ["1.1.1.1"], "fake-ip-range": "198.18.0.1/16"},
+            "secret": "must-be-stripped",
+            "external-controller": "0.0.0.0:9090"
+        });
+        let doc = parse_doc(json!({
+            "schema_version": 1,
+            "rules": {
+                "prepend": ["DOMAIN,first.test,Proxy"],
+                "append": ["IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"],
+                "disable": ["DOMAIN-SUFFIX,ads.test,REJECT"]
+            },
+            "overrides": {
+                "mixed-port": 7890,
+                "allow-lan": false,
+                "dns": {"nameserver": ["9.9.9.9"]},
+                "tun": {"stack": "gvisor", "mtu": 1400}
+            }
+        }));
+        let profile_map = profile.as_object().unwrap();
+        let composed = compose_config(
+            Some(profile_map),
+            &doc,
+            &app_whitelist::AppWhitelistConfig::default(),
+            &test_cfg(),
+        )
+        .unwrap();
+        assert_eq!(
+            composed["rules"],
+            json!([
+                "DOMAIN,first.test,Proxy",
+                "DOMAIN-SUFFIX,corp.test,Proxy",
+                "MATCH,DIRECT",
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+            ])
+        );
+        assert_eq!(composed["mixed-port"], 7890);
+        assert_eq!(composed["allow-lan"], false);
+        assert_eq!(composed["bind-address"], "127.0.0.1");
+        assert_eq!(composed["dns"]["nameserver"], json!(["9.9.9.9"]));
+        assert_eq!(composed["dns"]["enable"], true);
+        assert_eq!(composed["tun"]["stack"], "gvisor");
+        assert_eq!(composed["tun"]["mtu"], 1400);
+        assert_eq!(composed["tun"]["enable"], false);
+        // Control-plane fields stay locked regardless of profile content.
+        assert_eq!(composed["external-controller"], "127.0.0.1:53671");
+        assert_eq!(
+            composed["secret"],
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(composed["log-level"], "warning");
+    }
+
+    #[test]
+    fn compose_honors_log_level_and_allow_lan_opt_in() {
+        let mut cfg = test_cfg();
+        cfg.log_level = "info".to_string();
+        let doc = parse_doc(json!({
+            "schema_version": 1,
+            "overrides": {"allow-lan": true}
+        }));
+        let composed = compose_config(
+            None,
+            &doc,
+            &app_whitelist::AppWhitelistConfig::default(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(composed["log-level"], "info");
+        assert_eq!(composed["allow-lan"], true);
+        assert_eq!(composed["bind-address"], "*");
+
+        let collision = parse_doc(json!({
+            "schema_version": 1,
+            "overrides": {"mixed-port": 53671}
+        }));
+        let err = compose_config(
+            None,
+            &collision,
+            &app_whitelist::AppWhitelistConfig::default(),
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(err.contains("control API port"), "{err}");
     }
 
     #[test]
@@ -1500,8 +1547,8 @@ mod tests {
         profile_root.insert("geox-url".into(), json!({}));
         apply_geodata_defaults(&mut composed, &Map::new(), Some(&profile_root));
         assert!(composed.get("geox-url").is_none());
-        assert!(validate_type("geox-url", &json!({})).is_ok());
-        assert!(validate_type("geox-url", &json!("bad")).is_err());
+        assert!(override_doc::validate_legacy_type("geox-url", &json!({})).is_ok());
+        assert!(override_doc::validate_legacy_type("geox-url", &json!("bad")).is_err());
     }
 
     #[test]
@@ -1521,11 +1568,10 @@ mod tests {
         assert!(composed.get("geox-url").is_some());
 
         // Top-level override schema accepts the field and requires a string.
-        let raw = r#"{"geodata-loader":"standard"}"#;
-        let parsed: Value = serde_json::from_str(raw).unwrap();
-        assert!(validate_schema(parsed.as_object().unwrap(), raw, "override.json", false).is_ok());
-        assert!(validate_type("geodata-loader", &json!("standard")).is_ok());
-        assert!(validate_type("geodata-loader", &json!(true)).is_err());
+        let parsed: Value = serde_json::from_str(r#"{"geodata-loader":"standard"}"#).unwrap();
+        assert!(override_doc::validate_document(&parsed).is_ok());
+        assert!(override_doc::validate_legacy_type("geodata-loader", &json!("standard")).is_ok());
+        assert!(override_doc::validate_legacy_type("geodata-loader", &json!(true)).is_err());
 
         // profile.yaml explicit value also wins.
         let mut composed = Map::new();

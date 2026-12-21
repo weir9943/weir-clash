@@ -49,6 +49,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TunCmd,
     },
+    /// Inspect or change per-user autostart (off, user without UAC, elevated via one-time UAC).
+    Autostart {
+        #[command(subcommand)]
+        cmd: AutostartCmd,
+    },
     /// Traffic summary.
     Traffic {
         #[command(subcommand)]
@@ -75,6 +80,21 @@ enum Cmd {
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
+    },
+    /// Inspect or update runtime/settings.json preferences with effect levels.
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCmd,
+    },
+    /// Manage managed override rules (prepend / append / disable slots).
+    Rule {
+        #[command(subcommand)]
+        cmd: RuleCmd,
+    },
+    /// Inspect, diff, validate, roll back or reset runtime/override.json.
+    Override {
+        #[command(subcommand)]
+        cmd: OverrideCmd,
     },
     /// Export a local redacted diagnostics bundle (zero network).
     Diagnostics {
@@ -204,6 +224,35 @@ enum TunCmd {
     },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AutostartArg {
+    Off,
+    User,
+    Elevated,
+}
+
+impl AutostartArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::User => "user",
+            Self::Elevated => "elevated",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum AutostartCmd {
+    /// Show configured mode, live registry/task state, path drift and conflicts.
+    Status(JsonOut),
+    /// Apply one autostart mode; writes require Agent control=Full and never trigger UAC.
+    Set {
+        mode: AutostartArg,
+        #[command(flatten)]
+        out: JsonOut,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 enum TrafficCmd {
     /// Current throughput and active connection count.
@@ -233,6 +282,93 @@ enum ConfigCmd {
         #[command(flatten)]
         out: JsonOut,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum SettingsCmd {
+    /// List every known settings key with its effective value, range and effect level.
+    List(JsonOut),
+    /// Show one settings key with its effective value and effect level.
+    Get {
+        key: String,
+        #[command(flatten)]
+        out: JsonOut,
+    },
+    /// Validate and atomically write one key; returns applied + effect (live/core_restart/ui_restart).
+    Set {
+        key: String,
+        value: String,
+        #[command(flatten)]
+        out: JsonOut,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RulePosArg {
+    Prepend,
+    Append,
+    Disable,
+}
+
+impl RulePosArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepend => "prepend",
+            Self::Append => "append",
+            Self::Disable => "disable",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum RuleCmd {
+    /// List managed rule slots, or effective merged rules with --effective.
+    List {
+        /// Show effective rules merged with the current subscription.
+        #[arg(long)]
+        effective: bool,
+        #[command(flatten)]
+        out: JsonOut,
+    },
+    /// Add a rule to the prepend or append slot (transactional write to override.json).
+    Add {
+        /// Slot to insert into: prepend (highest priority) or append (fallback).
+        #[arg(long, value_enum, default_value = "prepend")]
+        pos: RulePosArg,
+        /// Rule in mihomo `TYPE,payload,target` form.
+        rule: String,
+        #[command(flatten)]
+        out: JsonOut,
+    },
+    /// Remove a managed rule, or add it to the exact-match disable list.
+    Remove {
+        /// Rule string to remove.
+        rule: String,
+        /// Restrict removal to one slot instead of auto-detecting.
+        #[arg(long, value_enum)]
+        pos: Option<RulePosArg>,
+        #[command(flatten)]
+        out: JsonOut,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum OverrideCmd {
+    /// Show the active override document summary (redacted).
+    Show(JsonOut),
+    /// Diff runtime/override.json against runtime/override.json.bak.
+    Diff(JsonOut),
+    /// Read-only schema + compose + mihomo -t preflight (optional file inside runtime/).
+    Validate {
+        /// Optional path inside the runtime directory (for example override.json.bak).
+        path: Option<String>,
+        #[command(flatten)]
+        out: JsonOut,
+    },
+    /// Restore runtime/override.json from override.json.bak through preflight.
+    Rollback(JsonOut),
+    /// Reset runtime/override.json to {} through preflight (previous file kept as .bak).
+    Reset(JsonOut),
 }
 
 #[derive(Subcommand, Debug)]
@@ -455,6 +591,23 @@ fn plan(top_json: bool, cmd: Cmd) -> Result<Plan, Box<(bool, AgentError)>> {
                 }
             }
         },
+        Cmd::Autostart { cmd } => match cmd {
+            AutostartCmd::Status(out) => Plan {
+                json: top_json || out.json,
+                tool: "autostart",
+                action: "status",
+                args: Value::Object(map),
+            },
+            AutostartCmd::Set { mode, out } => {
+                map.insert("mode".into(), json!(mode.as_str()));
+                Plan {
+                    json: top_json || out.json,
+                    tool: "autostart",
+                    action: "set",
+                    args: Value::Object(map),
+                }
+            }
+        },
         Cmd::Traffic { cmd } => match cmd {
             TrafficCmd::Summary(out) => Plan {
                 json: top_json || out.json,
@@ -547,6 +700,101 @@ fn plan(top_json: bool, cmd: Cmd) -> Result<Plan, Box<(bool, AgentError)>> {
                     args: Value::Object(map),
                 }
             }
+        },
+        Cmd::Settings { cmd } => match cmd {
+            SettingsCmd::List(out) => Plan {
+                json: top_json || out.json,
+                tool: "settings",
+                action: "list",
+                args: Value::Object(map),
+            },
+            SettingsCmd::Get { key, out } => {
+                map.insert("key".into(), json!(key));
+                Plan {
+                    json: top_json || out.json,
+                    tool: "settings",
+                    action: "get",
+                    args: Value::Object(map),
+                }
+            }
+            SettingsCmd::Set { key, value, out } => {
+                map.insert("key".into(), json!(key));
+                map.insert("value".into(), json!(value));
+                Plan {
+                    json: top_json || out.json,
+                    tool: "settings",
+                    action: "set",
+                    args: Value::Object(map),
+                }
+            }
+        },
+        Cmd::Rule { cmd } => match cmd {
+            RuleCmd::List { effective, out } => {
+                map.insert("effective".into(), json!(effective));
+                Plan {
+                    json: top_json || out.json,
+                    tool: "rule",
+                    action: "list",
+                    args: Value::Object(map),
+                }
+            }
+            RuleCmd::Add { pos, rule, out } => {
+                map.insert("pos".into(), json!(pos.as_str()));
+                map.insert("rule".into(), json!(rule));
+                Plan {
+                    json: top_json || out.json,
+                    tool: "rule",
+                    action: "add",
+                    args: Value::Object(map),
+                }
+            }
+            RuleCmd::Remove { rule, pos, out } => {
+                map.insert("rule".into(), json!(rule));
+                if let Some(pos) = pos {
+                    map.insert("pos".into(), json!(pos.as_str()));
+                }
+                Plan {
+                    json: top_json || out.json,
+                    tool: "rule",
+                    action: "remove",
+                    args: Value::Object(map),
+                }
+            }
+        },
+        Cmd::Override { cmd } => match cmd {
+            OverrideCmd::Show(out) => Plan {
+                json: top_json || out.json,
+                tool: "override",
+                action: "show",
+                args: Value::Object(map),
+            },
+            OverrideCmd::Diff(out) => Plan {
+                json: top_json || out.json,
+                tool: "override",
+                action: "diff",
+                args: Value::Object(map),
+            },
+            OverrideCmd::Validate { path, out } => {
+                optional_str(&mut map, "path", path);
+                Plan {
+                    json: top_json || out.json,
+                    tool: "override",
+                    action: "validate",
+                    args: Value::Object(map),
+                }
+            }
+            OverrideCmd::Rollback(out) => Plan {
+                json: top_json || out.json,
+                tool: "override",
+                action: "rollback",
+                args: Value::Object(map),
+            },
+            OverrideCmd::Reset(out) => Plan {
+                json: top_json || out.json,
+                tool: "override",
+                action: "reset",
+                args: Value::Object(map),
+            },
         },
         Cmd::Diagnostics { cmd } => match cmd {
             DiagnosticsCmd::Export(out) => Plan {

@@ -80,16 +80,17 @@ impl gpui_kit::AssetSource for WeirAssets {
     }
 }
 
-fn parse_args() -> LaunchOptions {
+fn parse_args_from(args: impl IntoIterator<Item = String>, saved_dark: bool) -> LaunchOptions {
     let mut options = LaunchOptions::default();
-    let mut args = std::env::args().skip(1);
+    let mut theme_override: Option<bool> = None;
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if let Some(value) = arg.strip_prefix("--page=") {
             options.page = parse_page(value);
             continue;
         }
         if let Some(value) = arg.strip_prefix("--theme=") {
-            options.dark = matches!(value, "ink" | "dark");
+            theme_override = Some(matches!(value, "ink" | "dark"));
             continue;
         }
         if let Some(value) = arg.strip_prefix("--size=") {
@@ -108,8 +109,8 @@ fn parse_args() -> LaunchOptions {
         match arg.as_str() {
             "--open-about" => options.open_about = true,
             "--open-feedback" => options.open_feedback = true,
-            "--ink" | "--dark" => options.dark = true,
-            "--paper" | "--light" => options.dark = false,
+            "--ink" | "--dark" => theme_override = Some(true),
+            "--paper" | "--light" => theme_override = Some(false),
             "--compact" | "--small" => options.compact = true,
             "--main" | "--large" => options.compact = false,
             "--open-command" => options.open_command = true,
@@ -121,6 +122,7 @@ fn parse_args() -> LaunchOptions {
             "--config-error" => options.simulate_config_error = true,
             "--mock" => options.mock = true,
             "--minimized" => options.minimized = true,
+            "--autostart" => options.autostart = true,
             "--console" => options.open_console = true,
             "--console-sandbox" => {
                 if let Some(value) = args.next() {
@@ -135,7 +137,7 @@ fn parse_args() -> LaunchOptions {
             }
             "--theme" => {
                 if let Some(value) = args.next() {
-                    options.dark = matches!(value.as_str(), "ink" | "dark");
+                    theme_override = Some(matches!(value.as_str(), "ink" | "dark"));
                 }
             }
             "--size" => {
@@ -157,7 +159,14 @@ fn parse_args() -> LaunchOptions {
     {
         options.console_sandbox = Some(value.trim().to_string());
     }
+    // An explicit CLI theme applies to this launch only; otherwise restore the saved choice.
+    options.dark = theme_override.unwrap_or(saved_dark);
     options
+}
+
+fn parse_args() -> LaunchOptions {
+    let saved_dark = crate::prefs::StoredPrefs::load().dark;
+    parse_args_from(std::env::args().skip(1), saved_dark)
 }
 
 fn main() {
@@ -247,7 +256,10 @@ fn main() {
             let deferred = entity.clone();
             window.defer(cx, move |window, cx| {
                 deferred.update(cx, |app, cx| {
-                    let start_minimized = launch.minimized && app.settings.start_minimized;
+                    // `--autostart` always stays silent in the tray and starts the core in
+                    // the background; `--minimized` keeps honoring the saved preference.
+                    let start_minimized =
+                        launch.autostart || (launch.minimized && app.settings.start_minimized);
                     app.apply_launch_overlay(window, cx);
                     if launch.open_sheet {
                         let id = app.active_node_id;
@@ -285,4 +297,41 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args_from;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn autostart_flag_is_parsed_and_respects_saved_theme() {
+        let options = parse_args_from(args(&["--autostart"]), true);
+        assert!(options.autostart);
+        assert!(!options.minimized);
+        assert!(options.dark);
+        let light = parse_args_from(args(&["--autostart"]), false);
+        assert!(light.autostart);
+        assert!(!light.dark);
+    }
+
+    #[test]
+    fn explicit_cli_theme_still_overrides_saved_theme_for_this_launch() {
+        assert!(parse_args_from(args(&["--theme=ink"]), false).dark);
+        assert!(!parse_args_from(args(&["--paper"]), true).dark);
+        assert!(!parse_args_from(args(&["--light", "--autostart"]), true).dark);
+        assert!(parse_args_from(args(&["--ink"]), false).dark);
+    }
+
+    #[test]
+    fn default_launch_restores_saved_theme() {
+        assert!(parse_args_from(args(&[]), true).dark);
+        assert!(!parse_args_from(args(&[]), false).dark);
+        let autostart = parse_args_from(args(&["--autostart"]), false);
+        assert!(autostart.autostart);
+        assert!(!autostart.minimized);
+    }
 }

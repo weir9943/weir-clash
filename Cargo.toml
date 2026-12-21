@@ -21,7 +21,6 @@ lang-zh = ["weir-contract/lang-zh", "weir-diagnostics/lang-zh", "weir-updater/la
 lang-en = ["weir-contract/lang-en", "weir-diagnostics/lang-en", "weir-updater/lang-en", "gpui-kit/lang-en"]
 
 [dependencies]
-auto-launch = "0.6.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui-kit = { path = "vendor/gpui-kit/crates/kit" }
 kode-bridge = { version = "0.6.1", features = ["full"] }

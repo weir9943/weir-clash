@@ -54,7 +54,7 @@ pub fn spawn_update_loop(
                     .unwrap_or_else(|_| UpdateMode::parse(&prefs.0));
                 let track = std::env::var("WEIR_UPDATE_TRACK")
                     .map(|v| UpdateTrack::parse(&v))
-                    .unwrap_or_else(|_| UpdateTrack::parse(&prefs.1));
+                    .unwrap_or_else(|_| resolve_update_track(Some(&prefs.1), Some(&prefs.2)));
                 let proxy_port = read_proxy_port(&home);
                 // Auto mode uses the healthy local proxy when present; the engine
                 // itself falls back to a direct request if the proxy fails.
@@ -113,7 +113,7 @@ pub fn spawn_update_loop(
     rx
 }
 
-fn read_prefs(home: &std::path::Path) -> (String, String) {
+fn read_prefs(home: &std::path::Path) -> (String, String, String) {
     let value: Option<Value> = std::fs::read(home.join("settings.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -123,13 +123,28 @@ fn read_prefs(home: &std::path::Path) -> (String, String) {
         .and_then(Value::as_str)
         .unwrap_or("auto")
         .to_string();
+    let channel = value
+        .as_ref()
+        .and_then(|v| v.get("update_channel"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let track = value
         .as_ref()
         .and_then(|v| v.get("update_track"))
         .and_then(Value::as_str)
         .unwrap_or("stable")
         .to_string();
-    (mode, track)
+    (mode, channel, track)
+}
+
+/// Resolves the update track from `update_channel` (preferred) with a
+/// backward-compatible fallback to the legacy v0.2.0 `update_track` field.
+fn resolve_update_track(channel: Option<&str>, legacy_track: Option<&str>) -> UpdateTrack {
+    match channel.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => crate::prefs::UpdateChannel::parse(value).as_track(),
+        None => UpdateTrack::parse(legacy_track.unwrap_or("stable")),
+    }
 }
 
 fn read_proxy_port(home: &std::path::Path) -> Option<u16> {
@@ -427,5 +442,33 @@ impl WeirApp {
             );
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_update_track;
+    use weir_updater::UpdateTrack;
+
+    #[test]
+    fn update_channel_isolates_stable_and_preview_tracks() {
+        assert_eq!(
+            resolve_update_track(Some("stable"), Some("nightly")),
+            UpdateTrack::Stable
+        );
+        assert_eq!(
+            resolve_update_track(Some("preview"), Some("stable")),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(resolve_update_track(Some(""), None), UpdateTrack::Stable);
+        assert_eq!(
+            resolve_update_track(None, Some("nightly")),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            resolve_update_track(None, Some("stable")),
+            UpdateTrack::Stable
+        );
+        assert_eq!(resolve_update_track(None, None), UpdateTrack::Stable);
     }
 }

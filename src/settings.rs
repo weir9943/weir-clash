@@ -8,9 +8,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
+use weir_contract::autostart::AutostartMode;
 use weir_contract::{AgentControl, weir_text};
 
 use crate::app::{WeirApp, is_compact};
+use crate::prefs::UpdateChannel;
 use crate::theme::{MONO_FAMILY, Palette, palette};
 use crate::widgets::{caps_label, flat_card, sans_title, segmented_control, status_dot};
 
@@ -380,10 +382,6 @@ impl WeirApp {
             } else {
                 p.amber
             };
-            let update_track_value: &'static str = match app.settings.update_track.as_str() {
-                "nightly" => "nightly",
-                _ => "stable",
-            };
             let tun = app.supervisor.as_ref().map(|snapshot| snapshot.tun.clone());
             let tun_state_text = if app.mock_mode {
                 weir_text!("演示预览", "Demo preview").to_string()
@@ -595,29 +593,29 @@ impl WeirApp {
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.fg)
-                                                .child(weir_text!("更新轨道", "Update track")),
+                                                .child(weir_text!("更新通道", "Update channel")),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(11.))
                                                 .text_color(p.muted)
                                                 .child(weir_text!(
-                                                    "稳定版来自正式发布标签；预览版可能不够稳定。",
-                                                    "Stable comes from tagged releases; nightly may be less stable."
+                                                    "正式版来自 vX.Y.Z 正式标签；预览版仅在你显式切换后拉取 vX.Y.Z-preview.N 预发布版，同样强制 Minisign 验签。",
+                                                    "Stable comes from vX.Y.Z stable tags; Preview only fetches vX.Y.Z-preview.N prereleases after you opt in, with the same Minisign verification."
                                                 )),
                                         ),
                                 )
                                 .child(segmented_control(
                                     "advanced-update-track",
                                     vec![
-                                        (weir_text!("稳定版", "Stable"), "stable"),
-                                        (weir_text!("预览版", "Nightly"), "nightly"),
+                                        (weir_text!("正式版", "Stable"), UpdateChannel::Stable),
+                                        (weir_text!("预览版", "Preview"), UpdateChannel::Preview),
                                     ],
-                                    update_track_value,
+                                    app.settings.update_channel,
                                     p,
-                                    move |track, _window, cx| {
+                                    move |channel, _window, cx| {
                                         let _ = weak_track.update(cx, |app, cx| {
-                                            app.set_update_track(track, cx)
+                                            app.set_update_channel(channel, cx)
                                         });
                                     },
                                 )),
@@ -668,6 +666,7 @@ impl WeirApp {
         let compact = is_compact(window);
         let pad_x = if compact { 24. } else { 36. };
         let weak_theme = cx.weak_entity();
+        let weak_autostart = cx.weak_entity();
         let weak_config = cx.weak_entity();
         let weak_update = cx.weak_entity();
         let weak_diag = cx.weak_entity();
@@ -712,11 +711,22 @@ impl WeirApp {
                 .to_string(),
                 p,
                 compact,
-                toggle(
-                    "settings-launch-login",
-                    self.settings.launch_at_login,
-                    cx,
-                    "launch_at_login",
+                segmented_control(
+                    "settings-autostart-mode",
+                    vec![
+                        (weir_text!("关闭", "Off"), AutostartMode::Off),
+                        (weir_text!("标准免 UAC", "Standard"), AutostartMode::User),
+                        (
+                            weir_text!("极速授权 UAC", "Fast (UAC)"),
+                            AutostartMode::Elevated,
+                        ),
+                    ],
+                    self.settings.autostart_mode,
+                    p,
+                    move |mode, window, cx| {
+                        let _ = weak_autostart
+                            .update(cx, |app, cx| app.set_autostart_mode(mode, window, cx));
+                    },
                 ),
             ))
             .child(row_divider(p))

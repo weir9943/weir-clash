@@ -73,6 +73,7 @@ UninstPage custom un.OptionsPageCreate un.OptionsPageLeave
 !endif
 
 Var SandboxRoot
+Var AutostartRunKey
 Var ShortcutStartMenuDir
 Var ShortcutDesktopDir
 Var UninstallRegKey
@@ -156,11 +157,13 @@ Function .onInit
     StrCpy $ShortcutDesktopDir "$SandboxRoot\shell\desktop"
     StrCpy $UninstallRegKey "Software\WeirInstallerSandbox\Uninstall\Weir"
     StrCpy $InstallStateKey "Software\WeirInstallerSandbox"
+    StrCpy $AutostartRunKey "Software\WeirInstallerSandbox\Run"
   ${Else}
     StrCpy $ShortcutStartMenuDir "$SMPROGRAMS"
     StrCpy $ShortcutDesktopDir "$DESKTOP"
     StrCpy $UninstallRegKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\Weir"
     StrCpy $InstallStateKey "Software\Weir"
+    StrCpy $AutostartRunKey "Software\Microsoft\Windows\CurrentVersion\Run"
   ${EndIf}
   StrCpy $PrevDesktopShortcut "0"
   ReadRegDWORD $0 HKCU "$UninstallRegKey" "DesktopShortcut"
@@ -193,11 +196,13 @@ Function un.onInit
     StrCpy $ShortcutDesktopDir "$SandboxRoot\shell\desktop"
     StrCpy $UninstallRegKey "Software\WeirInstallerSandbox\Uninstall\Weir"
     StrCpy $InstallStateKey "Software\WeirInstallerSandbox"
+    StrCpy $AutostartRunKey "Software\WeirInstallerSandbox\Run"
   ${Else}
     StrCpy $ShortcutStartMenuDir "$SMPROGRAMS"
     StrCpy $ShortcutDesktopDir "$DESKTOP"
     StrCpy $UninstallRegKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\Weir"
     StrCpy $InstallStateKey "Software\Weir"
+    StrCpy $AutostartRunKey "Software\Microsoft\Windows\CurrentVersion\Run"
   ${EndIf}
   ReadRegStr $0 HKCU "$UninstallRegKey" "InstallLocation"
   ${If} $0 != ""
@@ -326,6 +331,26 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\bin"
   ${If} $PurgeRuntime == "1"
     RMDir /r "$INSTDIR\runtime"
+  ${EndIf}
+
+  ; Standard no-UAC autostart lives in HKCU Run as value "Weir".
+  DeleteRegValue HKCU "$AutostartRunKey" "Weir"
+  ${If} $SandboxRoot != ""
+    DeleteRegKey /ifempty HKCU "Software\WeirInstallerSandbox\Run"
+  ${Else}
+    ; Fast (elevated) autostart is the WeirAutoStart scheduled task. Try a
+    ; gentle non-elevated cleanup and explain manual removal when UAC denies it.
+    nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Query /TN WeirAutoStart'
+    Pop $ProcRc
+    Pop $ProcOut
+    ${If} $ProcRc == "0"
+      nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Delete /TN WeirAutoStart /F'
+      Pop $ProcRc
+      Pop $ProcOut
+      ${If} $ProcRc != "0"
+        MessageBox MB_OK|MB_ICONINFORMATION "${WEIR_STR_TASK_CLEANUP_MANUAL}"
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 
   DeleteRegValue HKCU "$InstallStateKey" "InstallDir"

@@ -103,10 +103,22 @@ jobs:
         id: meta
         shell: bash
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          # Tag contract: vX.Y.Z -> stable; vX.Y.Z-(preview|dev|rc).N -> preview (prerelease).
+          tag_name=""
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag_name="${GITHUB_REF_NAME}"
+          fi
+          if [[ -n "$tag_name" && "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "channel=stable" >> "$GITHUB_OUTPUT"
             echo "build_channel=stable" >> "$GITHUB_OUTPUT"
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$tag_name" && "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$ ]]; then
+            echo "channel=preview" >> "$GITHUB_OUTPUT"
+            echo "build_channel=preview" >> "$GITHUB_OUTPUT"
+            echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$tag_name" ]]; then
+            echo "unsupported release tag: ${tag_name} (expected vX.Y.Z or vX.Y.Z-(preview|dev|rc).N)" >&2
+            exit 1
           else
             echo "channel=nightly" >> "$GITHUB_OUTPUT"
             echo "build_channel=dev" >> "$GITHUB_OUTPUT"
@@ -245,12 +257,27 @@ jobs:
           if [[ -z "$VERSION" ]]; then echo "could not read weir --version"; exit 1; fi
           REF_NAME="$GITHUB_REF_NAME"
           if [[ "$CHANNEL" == "stable" ]]; then
-            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
-              echo "refusing release: tag name does not match the allowed version pattern"
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "refusing release: stable tags must match vX.Y.Z"
               exit 1
             fi
             if [[ "$REF_NAME" != "v$VERSION" ]]; then
               echo "tag $REF_NAME does not match build version v$VERSION"
+              exit 1
+            fi
+          elif [[ "$CHANNEL" == "preview" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$ ]]; then
+              echo "refusing preview release: tag must match vX.Y.Z-preview.N (or -dev.N / -rc.N)"
+              exit 1
+            fi
+            if [[ "$REF_NAME" != "v$VERSION" ]]; then
+              echo "preview tag $REF_NAME does not match build version v$VERSION"
+              exit 1
+            fi
+          fi
+          if [[ "$CHANNEL" == "stable" || "$CHANNEL" == "preview" ]]; then
+            if [[ -n "${WEIR_PIN_VERSION:-}" && "$VERSION" != "$WEIR_PIN_VERSION" ]]; then
+              echo "build version $VERSION does not match release-pins.json version $WEIR_PIN_VERSION"
               exit 1
             fi
           fi
@@ -296,6 +323,10 @@ jobs:
               sig = (pathlib.Path("dist/raw") / (name + ".minisig")).read_text(encoding="utf-8")
               return {"url": f"{base}/{name}", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "signature": sig}
           channel = os.environ["CHANNEL"]
+          # The client updater reads the stable feed as channels.stable and the
+          # preview feed as channels.nightly; preview releases publish their
+          # manifests under the rolling nightly feed URL.
+          manifest_channel = "stable" if channel == "stable" else "nightly"
           mihomo_version = os.environ["MIHOMO_VERSION"]
           published = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           for lang in ("zh", "en"):
@@ -312,7 +343,7 @@ jobs:
                   "schema": 1,
                   "min_contract": 1,
                   "core_recommended": mihomo_version,
-                  "channels": {channel: release},
+                  "channels": {manifest_channel: release},
               }
               pathlib.Path(f"dist/update-manifest-{lang}.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -493,7 +524,7 @@ jobs:
           if [[ "$release_exists" == "true" ]]; then
             echo "Updating metadata for existing release ${WEIR_TAG}."
             edit_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --title "$title" --notes-file "$notes_file")
-            if [[ "$WEIR_CHANNEL" == "nightly" ]]; then
+            if [[ "$WEIR_CHANNEL" != "stable" ]]; then
               edit_args+=(--prerelease)
             elif [[ "$is_draft" != "true" ]]; then
               edit_args+=(--latest)
@@ -514,7 +545,7 @@ jobs:
           else
             echo "Creating draft release ${WEIR_TAG}."
             create_args=(release create "$WEIR_TAG" --repo "$GH_REPO" --draft --title "$title" --notes-file "$notes_file")
-            if [[ "$WEIR_CHANNEL" == "nightly" ]]; then
+            if [[ "$WEIR_CHANNEL" != "stable" ]]; then
               create_args+=(--prerelease)
             fi
             gh "${create_args[@]}"
@@ -567,7 +598,7 @@ jobs:
           if [[ "$is_draft" == "true" ]]; then
             echo "Publishing verified release ${WEIR_TAG}."
             publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false)
-            if [[ "$WEIR_CHANNEL" == "nightly" ]]; then
+            if [[ "$WEIR_CHANNEL" != "stable" ]]; then
               publish_args+=(--prerelease)
             else
               publish_args+=(--latest)
@@ -575,6 +606,60 @@ jobs:
             gh "${publish_args[@]}"
           fi
           echo "Release ${WEIR_TAG} is complete with ${asset_count} verified assets."
+
+      - name: Point preview feed at this prerelease
+        if: ${{ success() && steps.meta.outputs.channel == 'preview' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WEIR_TAG: ${{ steps.meta.outputs.tag }}
+          WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
+        run: |
+          set -euo pipefail
+          # The preview track reads the rolling nightly tag manifests
+          # (update-manifest-{zh,en}.json). Refresh only those feed files so
+          # /releases/latest/download/... keeps pointing at the newest stable.
+          feed_files=(
+            dist/update-manifest-zh.json
+            dist/update-manifest-zh.json.minisig
+            dist/update-manifest-en.json
+            dist/update-manifest-en.json.minisig
+          )
+          for feed_file in "${feed_files[@]}"; do
+            if [[ ! -s "$feed_file" ]]; then
+              echo "Missing preview feed artifact: ${feed_file}" >&2
+              exit 1
+            fi
+          done
+          # Idempotent bootstrap: the first preview release has no rolling
+          # nightly release yet, and `gh release upload nightly` fails when the
+          # target release does not exist. Detect it by tag, then create it
+          # pinned to the current preview tag commit as a prerelease (never
+          # Latest, never a gh-pages write), and confirm it exists before upload.
+          if ! gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Rolling nightly feed release not found; bootstrapping it at ${WEIR_TAG}."
+            gh release create nightly --repo "$GH_REPO" --prerelease \
+              --title "Weir Preview Feed" \
+              --target "$WEIR_TAG" \
+              --notes "Rolling preview feed (update-manifest-{zh,en}.json plus Minisign signatures) for Weir preview builds. Bootstrapped at ${WEIR_TAG} and refreshed in place by each preview release."
+            if ! gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
+              echo "Failed to bootstrap the rolling nightly preview feed release." >&2
+              exit 1
+            fi
+          fi
+          gh release edit nightly --repo "$GH_REPO" --prerelease
+          gh release upload nightly --repo "$GH_REPO" --clobber "${feed_files[@]}"
+          # Verify the rolling feed now carries all four refreshed manifest files.
+          nightly_assets_file="$RUNNER_TEMP/weir-nightly-assets.txt"
+          gh release view nightly --repo "$GH_REPO" --json assets --jq '.assets[].name' | tr -d '\r' > "$nightly_assets_file"
+          for feed_name in update-manifest-zh.json update-manifest-zh.json.minisig update-manifest-en.json update-manifest-en.json.minisig; do
+            if ! grep -Fxq -- "$feed_name" "$nightly_assets_file"; then
+              echo "Rolling nightly feed is missing expected asset: ${feed_name}" >&2
+              exit 1
+            fi
+          done
+          echo "Preview feed (nightly tag manifests) now points at ${WEIR_TAG}."
 
       - name: Update gh-pages release manifest
         if: ${{ success() && steps.meta.outputs.channel == 'stable' }}
