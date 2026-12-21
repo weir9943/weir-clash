@@ -14,8 +14,8 @@ No Electron. No WebView. Free and open source, with zero telemetry.
 ## Preview
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://weir9943.github.io/weir-clash/03_overview_ink_main.png">
-  <img src="https://weir9943.github.io/weir-clash/01_overview_paper_main.png" alt="Weir native Windows interface">
+  <source media="(prefers-color-scheme: dark)" srcset="https://weir9943.github.io/weir-clash/03_overview_ink_en.png">
+  <img src="https://weir9943.github.io/weir-clash/01_overview_paper_en.png" alt="Weir native Windows interface">
 </picture>
 
 Native paper and ink themes, shipped as separate Chinese and English builds.
