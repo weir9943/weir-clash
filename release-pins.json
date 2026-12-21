@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "version": "0.2.0",
+  "repo": "weir9943/weir-clash",
+  "release_contract": {
+    "asset_count": 16,
+    "sha256sums": "SHA256SUMS.txt"
+  },
+  "mihomo": {
+    "version": "v1.19.35",
+    "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip",
+    "zip_sha256": "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a",
+    "exe_sha256": "c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27"
+  },
+  "tun_service": {
+    "version": "2.8.2",
+    "protocol_epoch": 2
+  },
+  "runners": {
+    "ci": "windows-latest",
+    "release": "windows-2022",
+    "release_rationale": "Windows Server 2025 windows-latest no longer bundles NSIS; windows-2022 provides NSIS 3.10 for zero-download MUI2 installers."
+  },
+  "audit": {
+    "cargo_audit_version": "0.22.2",
+    "lockfiles": [
+      "Cargo.lock",
+      "vendor/weir-tun-service/Cargo.lock"
+    ]
+  }
+}

@@ -11,6 +11,23 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
+$pinsPath = Join-Path $root "release-pins.json"
+if (-not (Test-Path -LiteralPath $pinsPath -PathType Leaf)) {
+    throw "release-pins.json is required for release builds"
+}
+$pins = Get-Content -LiteralPath $pinsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$cargoToml = Get-Content -LiteralPath (Join-Path $root "Cargo.toml") -Raw -Encoding UTF8
+$versionMatch = [regex]::Match($cargoToml, '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"')
+if (-not $versionMatch.Success -or [string]$pins.version -ne $versionMatch.Groups[1].Value) {
+    throw "release-pins.json version must match Cargo.toml [package].version"
+}
+$pinnedMihomoSha256 = ([string]$pins.mihomo.exe_sha256).ToLowerInvariant()
+if ($pinnedMihomoSha256 -notmatch '^[0-9a-f]{64}$') {
+    throw "release-pins.json mihomo.exe_sha256 is invalid"
+}
+if ($env:WEIR_MIHOMO_SHA256 -and $env:WEIR_MIHOMO_SHA256.ToLowerInvariant() -ne $pinnedMihomoSha256) {
+    throw "WEIR_MIHOMO_SHA256 does not match release-pins.json"
+}
 $userHome = $env:USERPROFILE
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $userHome ".cargo" }
 
@@ -53,7 +70,6 @@ foreach ($item in $script:remaps) { $flags.Add($item) }
 $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]0x1F)
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 
-$pinnedMihomoSha256 = "c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27"
 $targetRoot = if ($env:CARGO_TARGET_DIR) {
     [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR.Trim('"'))
 } else {
@@ -84,7 +100,7 @@ try {
                     Remove-Item -Path "Env:$envName" -ErrorAction SilentlyContinue
                 }
             }
-            if (-not $env:WEIR_MIHOMO_SHA256) { $env:WEIR_MIHOMO_SHA256 = $pinnedMihomoSha256 }
+            $env:WEIR_MIHOMO_SHA256 = $pinnedMihomoSha256
             if ($Lang -eq "en") {
                 cargo build --release --workspace --no-default-features --features lang-en
             } else {

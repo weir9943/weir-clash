@@ -18,12 +18,6 @@ on:
 permissions:
   contents: write
 
-env:
-  MIHOMO_VERSION: v1.19.35
-  MIHOMO_URL: https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip
-  MIHOMO_ZIP_SHA256: ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a
-  MIHOMO_EXE_SHA256: c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27
-
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -93,13 +87,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Load and verify release pins
+        shell: bash
+        run: python .github/scripts/verify-hygiene.py env >> "$GITHUB_ENV"
+
       - name: Install release validation tools
         run: python -m pip install --disable-pip-version-check pyyaml==6.0.2
 
       - name: Install cargo-audit (pinned)
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
-          tool: cargo-audit@0.22.2
+          tool: cargo-audit@${{ env.CARGO_AUDIT_VERSION }}
 
       - name: Resolve release channel
         id: meta
@@ -126,8 +124,9 @@ jobs:
           node --test .github/scripts/issue-gatekeeper.test.js
           python .github/scripts/validate-yaml.py
           python .github/scripts/verify-hygiene.py source
-          cargo audit -f Cargo.lock
-          cargo audit -f vendor/weir-tun-service/Cargo.lock
+          for lock in $CARGO_AUDIT_LOCKFILES; do
+            cargo audit -f "$lock"
+          done
 
       - name: Build release signing helper
         shell: pwsh
@@ -161,7 +160,6 @@ jobs:
           WEIR_BUILD_FEED_STABLE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update-manifest-zh.json
           WEIR_BUILD_FEED_NIGHTLY: ${{ github.server_url }}/${{ github.repository }}/releases/download/nightly/update-manifest-zh.json
           WEIR_BUILD_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY || secrets.MINISIGN_PUBLIC_KEY }}
-          WEIR_MIHOMO_SHA256: ${{ env.MIHOMO_EXE_SHA256 }}
         run: |
           if (-not $env:WEIR_BUILD_PUBKEY) {
             throw "MINISIGN_PUBLIC_KEY variable (or secret) is required for build-time update key injection"
@@ -182,7 +180,6 @@ jobs:
           WEIR_BUILD_FEED_STABLE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update-manifest-en.json
           WEIR_BUILD_FEED_NIGHTLY: ${{ github.server_url }}/${{ github.repository }}/releases/download/nightly/update-manifest-en.json
           WEIR_BUILD_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY || secrets.MINISIGN_PUBLIC_KEY }}
-          WEIR_MIHOMO_SHA256: ${{ env.MIHOMO_EXE_SHA256 }}
         run: |
           if (-not $env:WEIR_BUILD_PUBKEY) {
             throw "MINISIGN_PUBLIC_KEY variable (or secret) is required for build-time update key injection"
@@ -299,6 +296,7 @@ jobs:
               sig = (pathlib.Path("dist/raw") / (name + ".minisig")).read_text(encoding="utf-8")
               return {"url": f"{base}/{name}", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "signature": sig}
           channel = os.environ["CHANNEL"]
+          mihomo_version = os.environ["MIHOMO_VERSION"]
           published = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           for lang in ("zh", "en"):
               notes = f"Weir {os.environ['VERSION']} ({channel}, {lang})"
@@ -313,7 +311,7 @@ jobs:
               manifest = {
                   "schema": 1,
                   "min_contract": 1,
-                  "core_recommended": "v1.19.35",
+                  "core_recommended": mihomo_version,
                   "channels": {channel: release},
               }
               pathlib.Path(f"dist/update-manifest-{lang}.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -430,10 +428,11 @@ jobs:
             : > "$generated_notes_file"
           fi
           python - "$generated_notes_file" "$notes_file" "$WEIR_TAG" "$WEIR_CHANNEL" "$WEIR_VERSION" "$GH_REPO" "$WEIR_SERVER_URL" <<'PY'
-          import pathlib, sys
+          import os, pathlib, sys
           generated_path, notes_path, tag, channel, version, repo, server = sys.argv[1:8]
           server = server.rstrip("/")
           base = f"{server}/{repo}/releases/download/{tag}"
+          mihomo_version = os.environ["MIHOMO_VERSION"]
           zh_install = "\u4e2d\u6587\u5b89\u88c5\u7248 Weir-zh-Setup.exe"
           en_install = "English Installer Weir-en-Setup.exe"
           zh_portable = "\u4fbf\u643a\u7248 Weir-zh-portable.zip"
@@ -465,7 +464,7 @@ jobs:
 
           **Windows SmartScreen** - Weir is not signed with a commercial Authenticode certificate, so Windows SmartScreen may show an "Unknown publisher" warning. Verify the SHA-256 checksums and Minisign signatures above before running the installer.
 
-          **Bundled mihomo core (GPL-3.0)** - Weir bundles mihomo v1.19.35 from [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) under GPL-3.0. Corresponding source is available at [MetaCubeX/mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/tree/v1.19.35). See also [THIRD-PARTY-NOTICES.html]({base}/THIRD-PARTY-NOTICES.html).
+          **Bundled mihomo core (GPL-3.0)** - Weir bundles mihomo {mihomo_version} from [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) under GPL-3.0. Corresponding source is available at [MetaCubeX/mihomo {mihomo_version}](https://github.com/MetaCubeX/mihomo/tree/{mihomo_version}). See also [THIRD-PARTY-NOTICES.html]({base}/THIRD-PARTY-NOTICES.html).
           </details>"""
           generated = ""
           if pathlib.Path(generated_path).is_file():
@@ -576,3 +575,100 @@ jobs:
             gh "${publish_args[@]}"
           fi
           echo "Release ${WEIR_TAG} is complete with ${asset_count} verified assets."
+
+      - name: Update gh-pages release manifest
+        if: ${{ success() && steps.meta.outputs.channel == 'stable' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WEIR_TAG: ${{ steps.meta.outputs.tag }}
+          WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
+          MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY || secrets.MINISIGN_PUBLIC_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          manifest_path="$RUNNER_TEMP/weir-release-latest.json"
+          python - "$manifest_path" <<'PY'
+          import datetime, hashlib, json, os, pathlib, sys
+          out_path = pathlib.Path(sys.argv[1])
+          pins = json.loads(pathlib.Path("release-pins.json").read_text(encoding="utf-8"))
+          repo = os.environ["GH_REPO"]
+          if repo != pins["repo"]:
+              raise SystemExit("release-pins.json repo does not match GITHUB_REPOSITORY")
+          tag = os.environ["WEIR_TAG"]
+          version = os.environ["WEIR_VERSION"]
+          base = f"{os.environ['GITHUB_SERVER_URL'].rstrip('/')}/{repo}/releases/download/{tag}"
+          def asset(name, rel):
+              data = pathlib.Path(rel).read_bytes()
+              return {"filename": name, "url": f"{base}/{name}", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+          key_lines = [line.strip() for line in os.environ["MINISIGN_PUBLIC_KEY"].replace("\r", "").splitlines() if line.strip()]
+          if len(key_lines) != 2 or not key_lines[1].startswith("RW"):
+              raise SystemExit("MINISIGN_PUBLIC_KEY must contain two lines with an RW payload")
+          manifest = {
+              "schema_version": 1,
+              "version": version,
+              "tag": tag,
+              "published_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
+              "repo": repo,
+              "mihomo_version": pins["mihomo"]["version"],
+              "assets": {
+                  "zh": {
+                      "setup": asset("Weir-zh-Setup.exe", "dist/Weir-zh-Setup.exe"),
+                      "portable": asset("Weir-zh-portable.zip", "dist/Weir-zh-portable.zip"),
+                  },
+                  "en": {
+                      "setup": asset("Weir-en-Setup.exe", "dist/Weir-en-Setup.exe"),
+                      "portable": asset("Weir-en-portable.zip", "dist/Weir-en-portable.zip"),
+                  },
+              },
+              "verification": {
+                  "sha256sums": {
+                      "filename": "SHA256SUMS.txt",
+                      "url": f"{base}/SHA256SUMS.txt",
+                      "minisig_url": f"{base}/SHA256SUMS.txt.minisig",
+                  },
+                  "installer_signatures": {
+                      "zh": f"{base}/Weir-zh-Setup.exe.minisig",
+                      "en": f"{base}/Weir-en-Setup.exe.minisig",
+                  },
+                  "minisign_public_key": key_lines[1],
+              },
+          }
+          out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+          PY
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
+          remote_url="https://github.com/${GH_REPO}.git"
+          git_auth() {
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" "$@"
+          }
+          remote_heads="$(git_auth ls-remote --heads "$remote_url" gh-pages 2>/dev/null)" || {
+            echo "Unable to query gh-pages; skipping release manifest update." >&2
+            exit 0
+          }
+          if [[ -z "$remote_heads" ]]; then
+            echo "gh-pages branch does not exist; skipping release manifest update." >&2
+            exit 0
+          fi
+          git_auth clone --depth 1 --single-branch --branch gh-pages "$remote_url" "$tmp/gh-pages"
+          page_dir="$tmp/gh-pages"
+          if [[ -f "$page_dir/release-latest.json" ]] && cmp -s "$manifest_path" "$page_dir/release-latest.json"; then
+            echo "gh-pages release-latest.json is already current; skipping commit."
+            exit 0
+          fi
+          cp "$manifest_path" "$page_dir/release-latest.json"
+          if [[ -z "$(git -C "$page_dir" status --porcelain -- release-latest.json)" ]]; then
+            echo "gh-pages release-latest.json has no substantive change; skipping commit."
+            exit 0
+          fi
+          git -C "$page_dir" add release-latest.json
+          TZ=UTC git -C "$page_dir" \
+            -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            -c commit.gpgsign=false \
+            -c credential.helper= \
+            commit -m "Update release manifest for ${WEIR_TAG}"
+          git_auth -C "$page_dir" push origin gh-pages
+          echo "Updated gh-pages release-latest.json for ${WEIR_TAG}."

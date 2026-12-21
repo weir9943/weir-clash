@@ -46,6 +46,40 @@ PARSER_ALLOWED_FILES = {
     "crates/weir-core/src/data_plane.rs",
 }
 
+RELEASE_PINS_TOP_KEYS = {
+    "schema_version",
+    "version",
+    "repo",
+    "release_contract",
+    "mihomo",
+    "tun_service",
+    "runners",
+    "audit",
+}
+RELEASE_LATEST_KEYS = [
+    "schema_version",
+    "version",
+    "tag",
+    "published_date",
+    "repo",
+    "mihomo_version",
+    "assets",
+    "zh",
+    "en",
+    "setup",
+    "portable",
+    "verification",
+    "sha256sums",
+    "minisig_url",
+    "installer_signatures",
+    "minisign_public_key",
+    "filename",
+    "url",
+    "size",
+    "sha256",
+]
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
 PAIR_RE = re.compile(
     r'weir_text!\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)',
     re.S,
@@ -291,13 +325,206 @@ def format_hits(hits):
     return summaries
 
 
+def check_release_pins(root: Path):
+    failures = []
+    metrics = {}
+    pins_path = root / "release-pins.json"
+    if not pins_path.is_file():
+        return {
+            "mode": "pins",
+            "ok": False,
+            "failures": ["release-pins.json is missing"],
+            "metrics": metrics,
+        }
+    try:
+        pins = json.loads(pins_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "mode": "pins",
+            "ok": False,
+            "failures": [f"release-pins.json is not valid JSON: {exc}"],
+            "metrics": metrics,
+        }
+    if not isinstance(pins, dict):
+        failures.append("release-pins.json root must be an object")
+        pins = {}
+    if set(pins.keys()) != RELEASE_PINS_TOP_KEYS:
+        failures.append("release-pins.json top-level keys drifted from the fixed schema")
+    if pins.get("schema_version") != 1:
+        failures.append("release-pins.json schema_version must be 1")
+
+    cargo_toml = root / "Cargo.toml"
+    cargo_version = ""
+    if cargo_toml.is_file():
+        cargo_text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+        pkg_match = re.search(r"(?ms)^\[package\]\s*\n(.*?)(?=\n\[|\Z)", cargo_text)
+        if pkg_match:
+            ver_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pkg_match.group(1))
+            if ver_match:
+                cargo_version = ver_match.group(1)
+    pin_version = pins.get("version")
+    if not isinstance(pin_version, str) or pin_version != cargo_version:
+        failures.append("release-pins.json version does not match Cargo.toml [package].version")
+    metrics["version"] = pin_version if isinstance(pin_version, str) else ""
+    if pins.get("repo") != "weir9943/weir-clash":
+        failures.append("release-pins.json repo must be weir9943/weir-clash")
+
+    release_contract = pins.get("release_contract") if isinstance(pins.get("release_contract"), dict) else {}
+    if release_contract.get("asset_count") != 16:
+        failures.append("release-pins.json release_contract.asset_count must be 16")
+    if release_contract.get("sha256sums") != "SHA256SUMS.txt":
+        failures.append("release-pins.json release_contract.sha256sums must be SHA256SUMS.txt")
+
+    mihomo = pins.get("mihomo") if isinstance(pins.get("mihomo"), dict) else {}
+    mihomo_version = mihomo.get("version")
+    mihomo_url = mihomo.get("url")
+    zip_sha = mihomo.get("zip_sha256")
+    exe_sha = mihomo.get("exe_sha256")
+    if not isinstance(mihomo_version, str) or not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+$", mihomo_version):
+        failures.append("release-pins.json mihomo.version is invalid")
+    if not isinstance(mihomo_url, str) or f"/download/{mihomo_version}/" not in mihomo_url or not mihomo_url.endswith(f"-{mihomo_version}.zip"):
+        failures.append("release-pins.json mihomo.url does not match mihomo.version")
+    if not isinstance(zip_sha, str) or not HEX64_RE.match(zip_sha):
+        failures.append("release-pins.json mihomo.zip_sha256 is invalid")
+    if not isinstance(exe_sha, str) or not HEX64_RE.match(exe_sha):
+        failures.append("release-pins.json mihomo.exe_sha256 is invalid")
+    if zip_sha == exe_sha:
+        failures.append("release-pins.json mihomo zip and exe hashes must differ")
+    metrics["mihomo_version"] = mihomo_version if isinstance(mihomo_version, str) else ""
+
+    tun_service = pins.get("tun_service") if isinstance(pins.get("tun_service"), dict) else {}
+    tun_version = tun_service.get("version")
+    tun_epoch = tun_service.get("protocol_epoch")
+    if not isinstance(tun_version, str) or not tun_version:
+        failures.append("release-pins.json tun_service.version is invalid")
+    if not isinstance(tun_epoch, int):
+        failures.append("release-pins.json tun_service.protocol_epoch is invalid")
+
+    tun_rs = root / "crates" / "weir-core" / "src" / "tun.rs"
+    tun_text = tun_rs.read_text(encoding="utf-8", errors="replace") if tun_rs.is_file() else ""
+    service_match = re.search(r'BUNDLED_TUN_SERVICE_VERSION:\s*&str\s*=\s*"([^"]+)"', tun_text)
+    epoch_match = re.search(r"PROTOCOL_EPOCH:\s*u16\s*=\s*(\d+)", tun_text)
+    pin_match = re.search(r'PINNED_CORE_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})"', tun_text)
+    if not service_match or service_match.group(1) != tun_version:
+        failures.append("release-pins.json tun_service.version does not match tun.rs")
+    if not epoch_match or int(epoch_match.group(1)) != tun_epoch:
+        failures.append("release-pins.json tun_service.protocol_epoch does not match tun.rs")
+    mihomo_anchor_ok = bool(pin_match and isinstance(exe_sha, str) and pin_match.group(1) == exe_sha)
+    if not mihomo_anchor_ok:
+        failures.append("release-pins.json mihomo.exe_sha256 does not match tun.rs PINNED_CORE_SHA256")
+    metrics["mihomo_anchor_ok"] = mihomo_anchor_ok
+    metrics["tun_service_version"] = tun_version if isinstance(tun_version, str) else ""
+    metrics["tun_protocol_epoch"] = tun_epoch if isinstance(tun_epoch, int) else 0
+
+    runners = pins.get("runners") if isinstance(pins.get("runners"), dict) else {}
+    ci_runner = runners.get("ci")
+    release_runner = runners.get("release")
+    rationale = runners.get("release_rationale")
+    if not isinstance(ci_runner, str) or not ci_runner or not isinstance(release_runner, str) or not release_runner:
+        failures.append("release-pins.json runners.ci/release are invalid")
+    if not isinstance(rationale, str) or not rationale.strip() or CJK_RE.search(rationale):
+        failures.append("release-pins.json runners.release_rationale must be English text")
+
+    audit = pins.get("audit") if isinstance(pins.get("audit"), dict) else {}
+    audit_version = audit.get("cargo_audit_version")
+    lockfiles = audit.get("lockfiles")
+    if not isinstance(audit_version, str) or not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", audit_version):
+        failures.append("release-pins.json audit.cargo_audit_version is invalid")
+    if not isinstance(lockfiles, list) or not lockfiles or not all(isinstance(item, str) and re.match(r"^[A-Za-z0-9._/-]+$", item) and ".." not in item.split("/") for item in lockfiles):
+        failures.append("release-pins.json audit.lockfiles is invalid")
+        lockfiles = []
+    for lockfile in lockfiles:
+        if not (root / lockfile).is_file():
+            failures.append(f"release-pins.json audit lockfile is missing: {lockfile}")
+
+    ci_path = root / ".github" / "workflows" / "ci.yml"
+    release_path = root / ".github" / "workflows" / "release.yml"
+    ci_text = ci_path.read_text(encoding="utf-8", errors="replace") if ci_path.is_file() else ""
+    release_text = release_path.read_text(encoding="utf-8", errors="replace") if release_path.is_file() else ""
+    if not ci_text:
+        failures.append("ci.yml is missing")
+    if not release_text:
+        failures.append("release.yml is missing")
+    ci_runs = re.findall(r"(?m)^\s+runs-on:\s*(\S+)\s*$", ci_text)
+    if not ci_runs or any(value != ci_runner for value in ci_runs):
+        failures.append("ci.yml runs-on values do not match release-pins.json runners.ci")
+    release_runs = re.findall(r"(?m)^\s+runs-on:\s*(\S+)\s*$", release_text)
+    if not release_runs or any(value != release_runner for value in release_runs):
+        failures.append("release.yml runs-on values do not match release-pins.json runners.release")
+    for name, text in (("ci.yml", ci_text), ("release.yml", release_text)):
+        if 'verify-hygiene.py env >> "$GITHUB_ENV"' not in text:
+            failures.append(f"{name} does not load release-pins.json into env")
+        if "tool: cargo-audit@${{ env.CARGO_AUDIT_VERSION }}" not in text:
+            failures.append(f"{name} does not install cargo-audit from release-pins.json")
+        if "CARGO_AUDIT_LOCKFILES" not in text or "cargo audit -f" not in text:
+            failures.append(f"{name} does not audit lockfiles from release-pins.json")
+        if re.search(r"tool:\s*cargo-audit@[0-9]", text):
+            failures.append(f"{name} still hardcodes the cargo-audit version")
+        if re.search(r"MIHOMO_(ZIP|EXE)_SHA256:\s*[0-9a-f]{64}", text):
+            failures.append(f"{name} still hardcodes mihomo hashes")
+
+    files_match = re.search(r"(?ms)^\s*files=\(\s*\n(.*?)\n\s*\)", release_text)
+    asset_count = 0
+    if files_match:
+        asset_count = len(re.findall(r"(?m)^\s*dist/\S+\s*$", files_match.group(1)))
+    metrics["release_asset_count"] = asset_count
+    if asset_count != release_contract.get("asset_count"):
+        failures.append("release.yml upload asset list count does not match release-pins.json")
+    if "core_recommended\": mihomo_version" not in release_text:
+        failures.append("release.yml update manifest does not read mihomo version from release-pins env")
+
+    for key in RELEASE_LATEST_KEYS:
+        if f'"{key}"' not in release_text and f"'{key}'" not in release_text:
+            failures.append(f"release.yml gh-pages manifest generator is missing schema key: {key}")
+    if "release-latest.json" not in release_text:
+        failures.append("release.yml does not write release-latest.json")
+    if "gh-pages" not in release_text or "clone --depth 1" not in release_text or "mktemp -d" not in release_text:
+        failures.append("release.yml does not update an isolated gh-pages clone")
+    if "41898282+github-actions[bot]@users.noreply.github.com" not in release_text:
+        failures.append("release.yml gh-pages publisher identity is missing")
+    if "steps.meta.outputs.channel == 'stable'" not in release_text:
+        failures.append("release.yml gh-pages update is not gated to stable releases")
+    if 'pins["mihomo"]["version"]' not in release_text:
+        failures.append("release.yml gh-pages manifest does not read release-pins.json mihomo version")
+
+    return {
+        "mode": "pins",
+        "ok": not failures,
+        "failures": failures,
+        "metrics": metrics,
+    }
+
+
+def emit_release_pins_env(root: Path):
+    result = check_release_pins(root)
+    if not result["ok"]:
+        for failure in result["failures"]:
+            print(f"release pins failure: {failure}", file=sys.stderr)
+        return 1
+    pins = json.loads((root / "release-pins.json").read_text(encoding="utf-8"))
+    audit = pins["audit"]
+    mihomo = pins["mihomo"]
+    lines = [
+        f"WEIR_PIN_VERSION={pins['version']}",
+        f"WEIR_PIN_REPO={pins['repo']}",
+        f"CARGO_AUDIT_VERSION={audit['cargo_audit_version']}",
+        f"CARGO_AUDIT_LOCKFILES={' '.join(audit['lockfiles'])}",
+        f"MIHOMO_VERSION={mihomo['version']}",
+        f"MIHOMO_URL={mihomo['url']}",
+        f"MIHOMO_ZIP_SHA256={mihomo['zip_sha256']}",
+        f"MIHOMO_EXE_SHA256={mihomo['exe_sha256']}",
+    ]
+    print("\n".join(lines))
+    return 0
+
+
 def check_source(root: Path):
     failures = []
     details = {}
 
     # 1. Pure-English .github files, README, retained scripts.
     strict_english_roots = [root / ".github", root / "scripts"]
-    strict_files = [root / "README.md", root / "build.rs"]
+    strict_files = [root / "README.md", root / "SECURITY.md", root / "build.rs"]
     cjk_strict = []
     for base in strict_english_roots:
         if not base.exists():
@@ -411,7 +638,7 @@ def check_source(root: Path):
     fp_roots = [
         root / "src", root / "crates", root / ".github", root / "scripts",
     ]
-    fp_files = [root / "README.md", root / "build.rs", root / "Cargo.toml", root / "about.toml", root / "LICENSE"]
+    fp_files = [root / "README.md", root / "SECURITY.md", root / "build.rs", root / "Cargo.toml", root / "about.toml", root / "LICENSE"]
     for base in fp_roots:
         if not base.exists():
             continue
@@ -433,26 +660,15 @@ def check_source(root: Path):
         failures.append("local identity/path/test fingerprints in source")
         details["source_fingerprint_samples"] = [list(x) for x in fingerprint_hits[:30]]
 
-    # 5. Release workflow mihomo hash anchors must match the compiled core pin.
-    release_yml = root / ".github" / "workflows" / "release.yml"
-    tun_rs = root / "crates" / "weir-core" / "src" / "tun.rs"
-    anchors_ok = False
-    if release_yml.is_file() and tun_rs.is_file():
-        workflow_text = release_yml.read_text(encoding="utf-8", errors="replace")
-        tun_text = tun_rs.read_text(encoding="utf-8", errors="replace")
-        zip_match = re.search(r"MIHOMO_ZIP_SHA256:\s*([0-9a-f]{64})", workflow_text)
-        exe_match = re.search(r"MIHOMO_EXE_SHA256:\s*([0-9a-f]{64})", workflow_text)
-        pin_match = re.search(r'PINNED_CORE_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})"', tun_text)
-        anchors_ok = bool(
-            zip_match
-            and exe_match
-            and pin_match
-            and exe_match.group(1) == pin_match.group(1)
-            and zip_match.group(1) != exe_match.group(1)
-        )
-    details["release_hash_anchors_consistent"] = anchors_ok
-    if not anchors_ok:
-        failures.append("release workflow mihomo hash anchors are inconsistent with tun.rs")
+    # 5. Release pins must stay aligned with Cargo.toml, tun.rs and both workflows.
+    pin_result = check_release_pins(root)
+    details["release_hash_anchors_consistent"] = bool(
+        pin_result.get("metrics", {}).get("mihomo_anchor_ok", False)
+    )
+    details["release_pins_ok"] = pin_result["ok"]
+    if not pin_result["ok"]:
+        failures.append("release pins are inconsistent with code or workflows")
+        details["release_pins_failures"] = pin_result["failures"]
 
     return {
         "mode": "source",
@@ -618,6 +834,13 @@ def main():
     p_source.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
     p_source.add_argument("--json", action="store_true")
 
+    p_pins = sub.add_parser("pins")
+    p_pins.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
+    p_pins.add_argument("--json", action="store_true")
+
+    p_env = sub.add_parser("env")
+    p_env.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
+
     p_binary = sub.add_parser("binary")
     p_binary.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
     p_binary.add_argument("--file", required=True)
@@ -627,8 +850,12 @@ def main():
 
     args = parser.parse_args()
     root = Path(args.root).resolve()
+    if args.mode == "env":
+        sys.exit(emit_release_pins_env(root))
     if args.mode == "source":
         result = check_source(root)
+    elif args.mode == "pins":
+        result = check_release_pins(root)
     else:
         result = check_binary(root, Path(args.file).resolve(), args.kind, args.lang)
 
