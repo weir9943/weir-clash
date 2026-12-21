@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Weir，在一个窗口里切换节点、查看延迟和流量。">
+<title>Weir — Windows 本地代理控制器</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./style.css">
+<script defer src="./app.js"></script>
+<script defer src="./flow.js"></script>
+</head>
+<body>
+<svg class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<symbol id="mark" viewBox="0 0 36 32"><path d="M0 13C14 13 22 3 36 3M0 21C14 21 22 11 36 11M0 29C14 29 22 19 36 19" stroke-width="3.8"/></symbol>
+<symbol id="arrow" viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></symbol>
+<symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></symbol>
+<symbol id="play" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M10 8v8l6-4z" fill="currentColor" stroke="none"/></symbol>
+<symbol id="theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3A9 9 0 0 1 12 21Z"/></symbol>
+</svg>
+<main>
+
+<div class="stage">
+
+<canvas id="flow" aria-hidden="true"></canvas>
+<div class="opening">
+<header>
+<a class="brand" href="#top"><svg><use href="#mark"/></svg>Weir</a>
+<nav>
+<a href="#download" data-en="Download">下载</a>
+<a href="#desktop" data-en="Interface">界面</a>
+<a href="https://github.com/weir9943/weir-clash">GitHub <svg><use href="#out"/></svg></a>
+<button class="lang" data-en="中文">EN</button>
+<button class="theme" aria-label="Paper / Ink"><svg><use href="#theme"/></svg></button>
+</nav>
+</header>
+<div class="hero">
+<div class="copy">
+<div class="micro os"><i></i>WINDOWS 10 / 11　x64</div>
+<h1>Weir</h1>
+<h2 data-en="A proxy controller for Windows">Windows 代理控制器</h2>
+<p data-en="Switch nodes, check latency and track traffic in one window.">在一个窗口里切换节点、查看延迟和流量。</p>
+<div class="actions">
+<a class="primary" href="#download"><span data-en="Get for Windows">获取 Windows 版</span><svg><use href="#arrow"/></svg></a>
+<a href="#desktop"><span data-en="Preview">查看界面</span> ↘</a>
+</div>
+</div>
+<div id="bounds"></div>
+</div>
+<div class="strip">
+<div class="micro"><span data-en="MODE">连接模式</span></div>
+<div class="modes"><button data-en="Rule">规则</button><button data-en="Global">全局</button><button data-en="Direct">直连</button></div>
+<span id="desc" aria-live="polite"></span>
+<button id="motion"></button>
+<a class="scroll" href="#desktop"><span data-en="Scroll to explore">向下滚动</span> <svg><use href="#arrow"/></svg></a>
+</div>
+</div>
+</div>
+
+<section id="download">
+<div class="line">
+<div>
+<div class="micro"><span data-en="DOWNLOAD">下载</span><span class="release-badge" id="release-badge" hidden></span></div>
+<h2 data-en="One installer. No UAC. Your settings stay.">一个安装程序，免 UAC，保留配置。</h2>
+</div>
+<p class="download-lead" data-en="The per-user installer upgrades in place and keeps your subscriptions, rules and settings.">当前用户级安装程序可原地覆盖升级，并保留订阅、规则与全部设置。</p>
+</div>
+<div class="download-card">
+<div class="setup-row">
+<a class="primary setup-primary" id="primary-download" href="https://github.com/weir9943/weir-clash/releases/latest">
+<span class="dl-copy"><span class="dl-title" id="primary-label">下载 Windows 安装程序</span><span class="dl-meta" id="primary-meta">GitHub Releases</span></span>
+<svg><use href="#arrow"/></svg>
+</a>
+<div class="benefits" data-en="No UAC · Upgrades keep your settings and subscriptions">免 UAC · 覆盖升级保留配置与订阅</div>
+</div>
+<div class="alt-downloads">
+<a id="alt-other" href="https://github.com/weir9943/weir-clash/releases/latest">English installer</a>
+<a id="alt-portable" href="https://github.com/weir9943/weir-clash/releases/latest">Portable ZIP</a>
+<a href="https://github.com/weir9943/weir-clash/releases" data-en="All releases">全部版本</a>
+</div>
+<details class="verify" id="verify-details">
+<summary><span data-en="Verification & security">校验与安全说明</span></summary>
+<div class="verify-body">
+<div id="verify-content" hidden>
+<div class="verify-block">
+<div class="caps">SHA-256</div>
+<ul class="hash-list">
+<li><code>Weir-zh-Setup.exe</code><span id="hash-zh-setup"></span></li>
+<li><code>Weir-zh-portable.zip</code><span id="hash-zh-portable"></span></li>
+<li><code>Weir-en-Setup.exe</code><span id="hash-en-setup"></span></li>
+<li><code>Weir-en-portable.zip</code><span id="hash-en-portable"></span></li>
+</ul>
+</div>
+<div class="verify-block">
+<div class="caps" data-en="Minisign public key">Minisign 公钥</div>
+<code id="minisign-key" class="key"></code>
+</div>
+<div class="verify-links">
+<a id="link-sha256sums">SHA256SUMS.txt</a>
+<a id="link-sha256sums-sig">SHA256SUMS.txt.minisig</a>
+<a id="link-zh-sig">Weir-zh-Setup.exe.minisig</a>
+<a id="link-en-sig">Weir-en-Setup.exe.minisig</a>
+</div>
+<div class="verify-block">
+<div class="caps" data-en="PowerShell check">PowerShell 校验</div>
+<pre><code id="verify-command" class="command"></code></pre>
+</div>
+<p class="fine" data-en="Weir is not signed with a commercial Authenticode certificate, so Windows SmartScreen may show an Unknown publisher warning. Verify the SHA-256 checksum and Minisign signature before running the installer.">Weir 未使用商业 Authenticode 证书签名，Windows SmartScreen 可能显示“未知发布者”。运行安装程序前，请先核对 SHA-256 与 Minisign 签名。</p>
+</div>
+<p id="verify-fallback" class="fine" hidden><span data-en="Release verification data is unavailable right now. Visit GitHub Releases for checksums and signatures.">暂时无法加载发布校验信息，请前往 GitHub Releases 查看校验值与签名。</span> <a href="https://github.com/weir9943/weir-clash/releases/latest">GitHub Releases ↗</a></p>
+</div>
+</details>
+</div>
+</section>
+
+<section id="desktop">
+<div class="line"><h2 data-en="Paper & Ink">明暗两种外观</h2><p data-en="Drag to compare screenshots">拖动滑杆对比界面</p></div><div class="split">
+<img src="03_overview_ink_main.png" alt="Weir Ink" width="1680" height="1110" loading="lazy">
+<img src="01_overview_paper_main.png" alt="Weir Paper" width="1680" height="1110" loading="lazy">
+<div class="handle"><span>‹　›</span></div>
+<input type="range" min="0" max="100" value="48" aria-label="Paper / Ink" id="divider">
+</div>
+<div class="captions"><button data-pos="100">◯　Paper</button><button data-pos="0">Ink　●</button></div>
+</section>
+</main>
+<footer><span class="micro">WEIR　/　GPL-3.0</span><a href="https://github.com/weir9943/weir-clash">GitHub ↗</a><a href="#top" data-en="Back to top ↑">回到顶部 ↑</a></footer>
+</body></html>
