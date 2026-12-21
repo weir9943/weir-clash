@@ -5,6 +5,11 @@ let running=!reduced.matches, dark=false, en=false, mode=0
 const RELEASES='https://github.com/weir9943/weir-clash/releases'
 const RELEASES_LATEST=RELEASES+'/latest'
 let release=null, releaseFailed=false
+const PREVIEWS={
+ ink:{zh:'03_overview_ink_main.png',en:'03_overview_ink_en.png'},
+ paper:{zh:'01_overview_paper_main.png',en:'01_overview_paper_en.png'}
+}
+Object.values(PREVIEWS).forEach(pair=>Object.values(pair).forEach(src=>{new Image().src='./'+src}))
 
 function render(){
  $('#desc').textContent=(en?['Rules decide which connections use a proxy.','All connections use a proxy.','All connections bypass the proxy.']:
@@ -25,6 +30,13 @@ function setLink(id,href,label){
  if(!el)return
  if(href)el.href=href
  if(label!=null)el.textContent=label
+}
+
+function renderPreview(){
+ const lang=en?'en':'zh'
+ const ink=$('#shot-ink'), paper=$('#shot-paper')
+ if(ink)ink.src='./'+PREVIEWS.ink[lang]
+ if(paper)paper.src='./'+PREVIEWS.paper[lang]
 }
 
 function renderRelease(){
@@ -102,6 +114,7 @@ $('.lang').onclick=()=>{
   el.textContent=en?el.dataset.en:el.dataset.zh
  })
  render()
+ renderPreview()
  renderRelease()
 }
 $('#motion').onclick=()=>{running=!running;render()}
@@ -113,5 +126,6 @@ function split(pos){
 $('#divider').oninput=e=>split(e.target.value)
 all('[data-pos]').forEach(b=>b.onclick=()=>split(b.dataset.pos))
 render()
+renderPreview()
 renderRelease()
 loadRelease()
