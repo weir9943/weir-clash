@@ -71,7 +71,7 @@ FORBIDDEN_SOURCE_PATTERNS = [
     ("test_token_asn", "AS" + "35916"),
 ]
 
-TEXT_SUFFIXES = {".rs", ".js", ".ps1", ".py", ".toml", ".yml", ".yaml", ".json", ".md", ".hbs", ".txt", ".html"}
+TEXT_SUFFIXES = {".rs", ".js", ".ps1", ".py", ".toml", ".yml", ".yaml", ".json", ".md", ".hbs", ".txt", ".html", ".nsi", ".nsh"}
 SKIP_DIRS = {"target", ".git", "node_modules", "__pycache__"}
 
 

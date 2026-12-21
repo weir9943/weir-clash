@@ -30,9 +30,57 @@ concurrency:
 
 jobs:
   release:
-    runs-on: windows-latest
+    # The Windows Server 2025 windows-latest image no longer bundles NSIS;
+    # windows-2022 provides NSIS 3.10 for zero-download MUI2 installers.
+    runs-on: windows-2022
     timeout-minutes: 120
     steps:
+      - name: Preflight Minisign key formats
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY || secrets.MINISIGN_PUBLIC_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          check_minisign_key() {
+            local label="$1"
+            local value="$2"
+            local normalized first second
+            if [[ -z "$value" ]]; then
+              echo "${label} is missing" >&2
+              exit 1
+            fi
+            normalized="$(printf '%s' "$value" | tr -d '\r')"
+            while [[ "$normalized" == *$'\n' ]]; do
+              normalized="${normalized%$'\n'}"
+            done
+            if [[ "$normalized" != *$'\n'* ]]; then
+              if [[ "$normalized" == *'\n'* ]]; then
+                echo "${label} contains literal backslash-n instead of a real newline" >&2
+              else
+                echo "${label} must contain two lines" >&2
+              fi
+              exit 1
+            fi
+            first="${normalized%%$'\n'*}"
+            second="${normalized#*$'\n'}"
+            if [[ -z "$first" || -z "$second" || "$second" == *$'\n'* ]]; then
+              echo "${label} must contain exactly two non-empty lines" >&2
+              exit 1
+            fi
+            if [[ "$first" != "untrusted comment:"* ]]; then
+              echo "${label} first line must start with untrusted comment:" >&2
+              exit 1
+            fi
+            if [[ "$second" != RW* ]]; then
+              echo "${label} second line is not a Minisign key payload" >&2
+              exit 1
+            fi
+          }
+          check_minisign_key "MINISIGN_SECRET_KEY" "$MINISIGN_SECRET_KEY"
+          check_minisign_key "MINISIGN_PUBLIC_KEY" "$MINISIGN_PUBLIC_KEY"
+          echo "Minisign key preflight passed."
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -151,16 +199,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path runtime\cores\slot-a | Out-Null
           Copy-Item target-mihomo.exe runtime\cores\slot-a\mihomo.exe -Force
           New-Item -ItemType Directory -Force -Path dist\raw | Out-Null
-          # All release asset basenames must be unique even on case-insensitive
-          # filesystems, so the CLI raw assets get an explicit -cli suffix.
+          # Keep only the raw binaries consumed by the updater manifests.
           Copy-Item dist\zh\ui\Weir.exe dist\raw\Weir-zh.exe -Force
           Copy-Item dist\en\ui\Weir.exe dist\raw\Weir-en.exe -Force
-          Copy-Item dist\zh\cli\weir.exe dist\raw\weir-zh-cli.exe -Force
-          Copy-Item dist\en\cli\weir.exe dist\raw\weir-en-cli.exe -Force
           Copy-Item target-mihomo.exe dist\raw\mihomo.exe -Force
-          foreach ($name in @("weir-tun-service.exe", "weir-tun-service-install.exe", "weir-tun-service-uninstall.exe")) {
-            Copy-Item (Join-Path "target\release" $name) (Join-Path "dist\raw" $name) -Force
-          }
           Copy-Item dist\zh\ui\Weir.exe target\release\weir-prototype.exe -Force
           Copy-Item dist\zh\cli\weir.exe target\release\weir.exe -Force
           ./scripts/stage_portable.ps1 -OutDir dist\Weir-zh -Clean
@@ -202,7 +244,7 @@ jobs:
         env:
           CHANNEL: ${{ steps.meta.outputs.channel }}
         run: |
-          VERSION=$(dist/raw/weir-zh-cli.exe --version | tr -d '\r' | awk '{print $2}')
+          VERSION=$(dist/zh/cli/weir.exe --version | tr -d '\r' | awk '{print $2}')
           if [[ -z "$VERSION" ]]; then echo "could not read weir --version"; exit 1; fi
           REF_NAME="$GITHUB_REF_NAME"
           if [[ "$CHANNEL" == "stable" ]]; then
@@ -218,16 +260,25 @@ jobs:
           echo "WEIR_MANIFEST_VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Weir build version: $VERSION"
 
+      - name: Build per-user setup installers (NSIS)
+        shell: pwsh
+        env:
+          WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
+        run: |
+          ./scripts/installer/build_installers.ps1 -Lang zh -StageDir dist\Weir-zh -OutFile dist\Weir-zh-Setup.exe -Version $env:WEIR_VERSION
+          ./scripts/installer/build_installers.ps1 -Lang en -StageDir dist\Weir-en -OutFile dist\Weir-en-Setup.exe -Version $env:WEIR_VERSION
+
       - name: Sign assets (Minisign Ed25519)
         shell: bash
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
+          set +x
           if [[ -z "$MINISIGN_SECRET_KEY" ]]; then echo "MINISIGN_SECRET_KEY secret is required"; exit 1; fi
           trap 'rm -f "$RUNNER_TEMP/minisign.key"' EXIT
-          printf '%s' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
-          for asset in Weir-zh.exe Weir-en.exe weir-zh-cli.exe weir-en-cli.exe mihomo.exe weir-tun-service.exe weir-tun-service-install.exe weir-tun-service-uninstall.exe; do
-            target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "dist/raw/$asset"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" | tr -d '\r' > "$RUNNER_TEMP/minisign.key"
+          for asset in dist/Weir-zh-Setup.exe dist/Weir-en-Setup.exe dist/raw/Weir-zh.exe dist/raw/Weir-en.exe dist/raw/mihomo.exe; do
+            target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "$asset"
           done
 
       - name: Build language-tracked update manifests
@@ -257,11 +308,7 @@ jobs:
                   "notes": notes,
                   "lang": lang,
                   "ui": asset(f"Weir-{lang}.exe"),
-                  "cli": asset(f"weir-{lang}-cli.exe"),
                   "core": asset("mihomo.exe"),
-                  "tun_service": asset("weir-tun-service.exe"),
-                  "tun_installer": asset("weir-tun-service-install.exe"),
-                  "tun_uninstaller": asset("weir-tun-service-uninstall.exe"),
               }
               manifest = {
                   "schema": 1,
@@ -276,58 +323,52 @@ jobs:
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
+          set +x
           if [[ -z "$MINISIGN_SECRET_KEY" ]]; then echo "MINISIGN_SECRET_KEY secret is required"; exit 1; fi
           trap 'rm -f "$RUNNER_TEMP/minisign.key"' EXIT
-          printf '%s' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" | tr -d '\r' > "$RUNNER_TEMP/minisign.key"
           for manifest in dist/update-manifest-zh.json dist/update-manifest-en.json; do
             target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "$manifest"
           done
 
-      - name: Generate SHA256 checksum manifests
-        shell: python
-        run: |
-          import hashlib, pathlib
-          def digest(path):
-              return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
-          for lang in ("zh", "en"):
-              base = pathlib.Path(f"dist/Weir-{lang}")
-              names = [
-                  "Weir.exe",
-                  "bin/weir.exe",
-                  "bin/mihomo.exe",
-                  "bin/weir-tun-service.exe",
-                  "bin/weir-tun-service-install.exe",
-                  "bin/weir-tun-service-uninstall.exe",
-              ]
-              lines = [f"{digest(base / name)}  {name}" for name in names]
-              pathlib.Path(f"dist/SHA256SUMS-{lang}.txt").write_text(
-                  "\n".join(lines) + "\n", encoding="utf-8"
-              )
-          raw_names = [
-              "Weir-zh.exe",
-              "Weir-en.exe",
-              "weir-zh-cli.exe",
-              "weir-en-cli.exe",
-              "mihomo.exe",
-              "weir-tun-service.exe",
-              "weir-tun-service-install.exe",
-              "weir-tun-service-uninstall.exe",
-          ]
-          raw_lines = [f"{digest(pathlib.Path('dist/raw') / name)}  {name}" for name in raw_names]
-          pathlib.Path("dist/SHA256SUMS-raw.txt").write_text(
-              "\n".join(raw_lines) + "\n", encoding="utf-8"
-          )
-          portable_lines = [
-              f"{digest(f'dist/Weir-{lang}-portable.zip')}  Weir-{lang}-portable.zip"
-              for lang in ("zh", "en")
-          ]
-          pathlib.Path("dist/SHA256SUMS-portable.txt").write_text(
-              "\n".join(portable_lines) + "\n", encoding="utf-8"
-          )
-
       - name: Third-party notices (cargo-about, hard gate)
         shell: bash
         run: cargo about generate about.hbs -o dist/THIRD-PARTY-NOTICES.html
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: python
+        run: |
+          import hashlib, pathlib
+          assets = [
+              ("Weir-zh-Setup.exe", "dist/Weir-zh-Setup.exe"),
+              ("Weir-en-Setup.exe", "dist/Weir-en-Setup.exe"),
+              ("Weir-zh-portable.zip", "dist/Weir-zh-portable.zip"),
+              ("Weir-en-portable.zip", "dist/Weir-en-portable.zip"),
+              ("Weir-zh.exe", "dist/raw/Weir-zh.exe"),
+              ("Weir-en.exe", "dist/raw/Weir-en.exe"),
+              ("mihomo.exe", "dist/raw/mihomo.exe"),
+              ("update-manifest-zh.json", "dist/update-manifest-zh.json"),
+              ("update-manifest-en.json", "dist/update-manifest-en.json"),
+              ("THIRD-PARTY-NOTICES.html", "dist/THIRD-PARTY-NOTICES.html"),
+          ]
+          lines = []
+          for name, path in assets:
+              data = pathlib.Path(path).read_bytes()
+              lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
+          pathlib.Path("dist/SHA256SUMS.txt").write_text(
+              "\n".join(lines) + "\n", encoding="utf-8"
+          )
+
+      - name: Sign SHA256SUMS.txt (Minisign Ed25519)
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set +x
+          if [[ -z "$MINISIGN_SECRET_KEY" ]]; then echo "MINISIGN_SECRET_KEY secret is required"; exit 1; fi
+          trap 'rm -f "$RUNNER_TEMP/minisign.key"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" | tr -d '\r' > "$RUNNER_TEMP/minisign.key"
+          target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "dist/SHA256SUMS.txt"
 
       - name: Publish GitHub Release
         shell: bash
@@ -337,36 +378,26 @@ jobs:
           WEIR_TAG: ${{ steps.meta.outputs.tag }}
           WEIR_CHANNEL: ${{ steps.meta.outputs.channel }}
           WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
+          WEIR_SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
 
           files=(
+            dist/Weir-zh-Setup.exe
+            dist/Weir-zh-Setup.exe.minisig
+            dist/Weir-en-Setup.exe
+            dist/Weir-en-Setup.exe.minisig
             dist/Weir-zh-portable.zip
             dist/Weir-en-portable.zip
-            dist/SHA256SUMS-zh.txt
-            dist/SHA256SUMS-en.txt
-            dist/SHA256SUMS-raw.txt
-            dist/SHA256SUMS-portable.txt
+            dist/raw/Weir-zh.exe
+            dist/raw/Weir-en.exe
+            dist/raw/mihomo.exe
             dist/update-manifest-zh.json
             dist/update-manifest-zh.json.minisig
             dist/update-manifest-en.json
             dist/update-manifest-en.json.minisig
-            dist/raw/Weir-zh.exe
-            dist/raw/Weir-en.exe
-            dist/raw/Weir-zh.exe.minisig
-            dist/raw/Weir-en.exe.minisig
-            dist/raw/weir-zh-cli.exe
-            dist/raw/weir-en-cli.exe
-            dist/raw/weir-zh-cli.exe.minisig
-            dist/raw/weir-en-cli.exe.minisig
-            dist/raw/mihomo.exe
-            dist/raw/mihomo.exe.minisig
-            dist/raw/weir-tun-service.exe
-            dist/raw/weir-tun-service.exe.minisig
-            dist/raw/weir-tun-service-install.exe
-            dist/raw/weir-tun-service-install.exe.minisig
-            dist/raw/weir-tun-service-uninstall.exe
-            dist/raw/weir-tun-service-uninstall.exe.minisig
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.minisig
             dist/THIRD-PARTY-NOTICES.html
           )
 
@@ -392,13 +423,61 @@ jobs:
           echo "Validated ${asset_count} unique release assets."
 
           title="Weir ${WEIR_VERSION}"
+          generated_notes_file="$RUNNER_TEMP/weir-generated-notes.md"
           notes_file="$RUNNER_TEMP/weir-release-notes.md"
-          if ! gh api --method POST "repos/${GH_REPO}/releases/generate-notes" -f "tag_name=${WEIR_TAG}" --jq '.body' > "$notes_file" 2>/dev/null; then
-            echo "Release notes API unavailable; using fallback release notes." >&2
-            printf 'Weir %s (%s)\n' "$WEIR_VERSION" "$WEIR_CHANNEL" > "$notes_file"
+          if ! gh api --method POST "repos/${GH_REPO}/releases/generate-notes" -f "tag_name=${WEIR_TAG}" --jq '.body' > "$generated_notes_file" 2>/dev/null; then
+            echo "Release notes API unavailable; continuing without generated commit notes." >&2
+            : > "$generated_notes_file"
           fi
+          python - "$generated_notes_file" "$notes_file" "$WEIR_TAG" "$WEIR_CHANNEL" "$WEIR_VERSION" "$GH_REPO" "$WEIR_SERVER_URL" <<'PY'
+          import pathlib, sys
+          generated_path, notes_path, tag, channel, version, repo, server = sys.argv[1:8]
+          server = server.rstrip("/")
+          base = f"{server}/{repo}/releases/download/{tag}"
+          zh_install = "\u4e2d\u6587\u5b89\u88c5\u7248 Weir-zh-Setup.exe"
+          en_install = "English Installer Weir-en-Setup.exe"
+          zh_portable = "\u4fbf\u643a\u7248 Weir-zh-portable.zip"
+          en_portable = "Portable Weir-en-portable.zip"
+          details_label = "\u6821\u9a8c\u4e0e\u8bf4\u660e / Verification & notes"
+          table = (
+              f"| [**{zh_install}**]({base}/Weir-zh-Setup.exe) | [**{en_install}**]({base}/Weir-en-Setup.exe) |\n"
+              f"| --- | --- |\n"
+              f"| [{zh_portable}]({base}/Weir-zh-portable.zip) | [{en_portable}]({base}/Weir-en-portable.zip) |"
+          )
+          details = f"""<details>
+          <summary>{details_label}</summary>
+
+          **SHA-256** - compare the downloaded installer or archive hash with the signed `SHA256SUMS.txt`:
+          ```powershell
+          Get-FileHash .\\Weir-zh-Setup.exe -Algorithm SHA256
+          Get-FileHash .\\Weir-en-Setup.exe -Algorithm SHA256
+          ```
+
+          **Minisign** - verify the installers, unified checksums, and update manifests with the Weir release public key:
+          ```powershell
+          minisign -Vm .\\Weir-zh-Setup.exe -x .\\Weir-zh-Setup.exe.minisig -p .\\weir-release.pub
+          minisign -Vm .\\Weir-en-Setup.exe -x .\\Weir-en-Setup.exe.minisig -p .\\weir-release.pub
+          minisign -Vm .\\SHA256SUMS.txt -x .\\SHA256SUMS.txt.minisig -p .\\weir-release.pub
+          minisign -Vm .\\update-manifest-zh.json -x .\\update-manifest-zh.json.minisig -p .\\weir-release.pub
+          minisign -Vm .\\update-manifest-en.json -x .\\update-manifest-en.json.minisig -p .\\weir-release.pub
+          ```
+          The auto-updater verifies `update-manifest-zh.json` / `update-manifest-en.json` with their matching `.minisig` files before using the embedded signatures for `Weir-zh.exe`, `Weir-en.exe`, and `mihomo.exe`.
+
+          **Windows SmartScreen** - Weir is not signed with a commercial Authenticode certificate, so Windows SmartScreen may show an "Unknown publisher" warning. Verify the SHA-256 checksums and Minisign signatures above before running the installer.
+
+          **Bundled mihomo core (GPL-3.0)** - Weir bundles mihomo v1.19.35 from [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) under GPL-3.0. Corresponding source is available at [MetaCubeX/mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/tree/v1.19.35). See also [THIRD-PARTY-NOTICES.html]({base}/THIRD-PARTY-NOTICES.html).
+          </details>"""
+          generated = ""
+          if pathlib.Path(generated_path).is_file():
+              generated = pathlib.Path(generated_path).read_text(encoding="utf-8").strip()
+          parts = [table, "", details]
+          if generated:
+              parts.extend(["", generated])
+          pathlib.Path(notes_path).write_text("\n".join(parts) + "\n", encoding="utf-8")
+          PY
           if [[ ! -s "$notes_file" ]]; then
-            printf 'Weir %s (%s)\n' "$WEIR_VERSION" "$WEIR_CHANNEL" > "$notes_file"
+            echo "failed to compose release notes" >&2
+            exit 1
           fi
 
           release_exists=false
