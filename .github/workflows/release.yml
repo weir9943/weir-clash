@@ -170,11 +170,22 @@ jobs:
           python .github/scripts/verify-hygiene.py binary --kind ui --lang zh --file dist/Weir-zh/Weir.exe
           python .github/scripts/verify-hygiene.py binary --kind cli --lang zh --file dist/Weir-zh/bin/weir.exe
           python .github/scripts/verify-hygiene.py binary --kind tun --lang zh --file dist/Weir-zh/bin/weir-tun-service.exe
-          python .github/scripts/verify-hygiene.py binary --kind core --lang zh --file dist/Weir-zh/bin/mihomo.exe
+          python .github/scripts/verify-hygiene.py binary --kind tun --lang zh --file dist/Weir-zh/bin/weir-tun-service-install.exe
+          python .github/scripts/verify-hygiene.py binary --kind tun --lang zh --file dist/Weir-zh/bin/weir-tun-service-uninstall.exe
           python .github/scripts/verify-hygiene.py binary --kind ui --lang en --file dist/Weir-en/Weir.exe
           python .github/scripts/verify-hygiene.py binary --kind cli --lang en --file dist/Weir-en/bin/weir.exe
           python .github/scripts/verify-hygiene.py binary --kind tun --lang en --file dist/Weir-en/bin/weir-tun-service.exe
-          python .github/scripts/verify-hygiene.py binary --kind core --lang zh --file dist/Weir-en/bin/mihomo.exe
+          python .github/scripts/verify-hygiene.py binary --kind tun --lang en --file dist/Weir-en/bin/weir-tun-service-install.exe
+          python .github/scripts/verify-hygiene.py binary --kind tun --lang en --file dist/Weir-en/bin/weir-tun-service-uninstall.exe
+          # Upstream mihomo.exe is a pinned third-party binary: verify its exact
+          # SHA-256 instead of path-scanning strings from an upstream build.
+          for core in dist/Weir-zh/bin/mihomo.exe dist/Weir-en/bin/mihomo.exe; do
+            actual=$(sha256sum "$core" | awk '{print $1}')
+            if [ "$actual" != "$MIHOMO_EXE_SHA256" ]; then
+              echo "pinned mihomo.exe sha256 mismatch: $core got $actual expected $MIHOMO_EXE_SHA256"
+              exit 1
+            fi
+          done
 
       - name: Install cargo-about (pinned, before signing)
         shell: bash
