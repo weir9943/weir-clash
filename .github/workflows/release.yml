@@ -119,9 +119,12 @@ jobs:
             throw "MINISIGN_PUBLIC_KEY variable (or secret) is required for build-time update key injection"
           }
           ./scripts/build_release.ps1 -Task workspace -Lang zh
-          New-Item -ItemType Directory -Force -Path dist\zh | Out-Null
-          Copy-Item target\release\weir-prototype.exe dist\zh\Weir.exe -Force
-          Copy-Item target\release\weir.exe dist\zh\weir.exe -Force
+          # Keep UI and CLI in separate folders: Windows paths are case-insensitive,
+          # so Weir.exe and weir.exe cannot coexist in one directory.
+          New-Item -ItemType Directory -Force -Path dist\zh\ui | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\zh\cli | Out-Null
+          Copy-Item target\release\weir-prototype.exe dist\zh\ui\Weir.exe -Force
+          Copy-Item target\release\weir.exe dist\zh\cli\weir.exe -Force
 
       - name: Build en release
         shell: pwsh
@@ -137,9 +140,10 @@ jobs:
             throw "MINISIGN_PUBLIC_KEY variable (or secret) is required for build-time update key injection"
           }
           ./scripts/build_release.ps1 -Task workspace -Lang en
-          New-Item -ItemType Directory -Force -Path dist\en | Out-Null
-          Copy-Item target\release\weir-prototype.exe dist\en\Weir.exe -Force
-          Copy-Item target\release\weir.exe dist\en\weir.exe -Force
+          New-Item -ItemType Directory -Force -Path dist\en\ui | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\en\cli | Out-Null
+          Copy-Item target\release\weir-prototype.exe dist\en\ui\Weir.exe -Force
+          Copy-Item target\release\weir.exe dist\en\cli\weir.exe -Force
 
       - name: Assemble portable layouts (root Weir.exe + bin/)
         shell: pwsh
@@ -147,20 +151,22 @@ jobs:
           New-Item -ItemType Directory -Force -Path runtime\cores\slot-a | Out-Null
           Copy-Item target-mihomo.exe runtime\cores\slot-a\mihomo.exe -Force
           New-Item -ItemType Directory -Force -Path dist\raw | Out-Null
-          Copy-Item dist\zh\Weir.exe dist\raw\Weir-zh.exe -Force
-          Copy-Item dist\en\Weir.exe dist\raw\Weir-en.exe -Force
-          Copy-Item dist\zh\weir.exe dist\raw\weir-zh.exe -Force
-          Copy-Item dist\en\weir.exe dist\raw\weir-en.exe -Force
+          # All release asset basenames must be unique even on case-insensitive
+          # filesystems, so the CLI raw assets get an explicit -cli suffix.
+          Copy-Item dist\zh\ui\Weir.exe dist\raw\Weir-zh.exe -Force
+          Copy-Item dist\en\ui\Weir.exe dist\raw\Weir-en.exe -Force
+          Copy-Item dist\zh\cli\weir.exe dist\raw\weir-zh-cli.exe -Force
+          Copy-Item dist\en\cli\weir.exe dist\raw\weir-en-cli.exe -Force
           Copy-Item target-mihomo.exe dist\raw\mihomo.exe -Force
           foreach ($name in @("weir-tun-service.exe", "weir-tun-service-install.exe", "weir-tun-service-uninstall.exe")) {
             Copy-Item (Join-Path "target\release" $name) (Join-Path "dist\raw" $name) -Force
           }
-          Copy-Item dist\zh\Weir.exe target\release\weir-prototype.exe -Force
-          Copy-Item dist\zh\weir.exe target\release\weir.exe -Force
+          Copy-Item dist\zh\ui\Weir.exe target\release\weir-prototype.exe -Force
+          Copy-Item dist\zh\cli\weir.exe target\release\weir.exe -Force
           ./scripts/stage_portable.ps1 -OutDir dist\Weir-zh -Clean
           Compress-Archive -Path dist\Weir-zh\* -DestinationPath dist\Weir-zh-portable.zip -Force
-          Copy-Item dist\en\Weir.exe target\release\weir-prototype.exe -Force
-          Copy-Item dist\en\weir.exe target\release\weir.exe -Force
+          Copy-Item dist\en\ui\Weir.exe target\release\weir-prototype.exe -Force
+          Copy-Item dist\en\cli\weir.exe target\release\weir.exe -Force
           ./scripts/stage_portable.ps1 -OutDir dist\Weir-en -Clean
           Compress-Archive -Path dist\Weir-en\* -DestinationPath dist\Weir-en-portable.zip -Force
 
@@ -196,7 +202,7 @@ jobs:
         env:
           CHANNEL: ${{ steps.meta.outputs.channel }}
         run: |
-          VERSION=$(dist/raw/weir-zh.exe --version | tr -d '\r' | awk '{print $2}')
+          VERSION=$(dist/raw/weir-zh-cli.exe --version | tr -d '\r' | awk '{print $2}')
           if [[ -z "$VERSION" ]]; then echo "could not read weir --version"; exit 1; fi
           REF_NAME="$GITHUB_REF_NAME"
           if [[ "$CHANNEL" == "stable" ]]; then
@@ -220,7 +226,7 @@ jobs:
           if [[ -z "$MINISIGN_SECRET_KEY" ]]; then echo "MINISIGN_SECRET_KEY secret is required"; exit 1; fi
           trap 'rm -f "$RUNNER_TEMP/minisign.key"' EXIT
           printf '%s' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
-          for asset in Weir-zh.exe Weir-en.exe weir-zh.exe weir-en.exe mihomo.exe weir-tun-service.exe weir-tun-service-install.exe weir-tun-service-uninstall.exe; do
+          for asset in Weir-zh.exe Weir-en.exe weir-zh-cli.exe weir-en-cli.exe mihomo.exe weir-tun-service.exe weir-tun-service-install.exe weir-tun-service-uninstall.exe; do
             target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "dist/raw/$asset"
           done
 
@@ -251,7 +257,7 @@ jobs:
                   "notes": notes,
                   "lang": lang,
                   "ui": asset(f"Weir-{lang}.exe"),
-                  "cli": asset(f"weir-{lang}.exe"),
+                  "cli": asset(f"weir-{lang}-cli.exe"),
                   "core": asset("mihomo.exe"),
                   "tun_service": asset("weir-tun-service.exe"),
                   "tun_installer": asset("weir-tun-service-install.exe"),
@@ -300,8 +306,8 @@ jobs:
           raw_names = [
               "Weir-zh.exe",
               "Weir-en.exe",
-              "weir-zh.exe",
-              "weir-en.exe",
+              "weir-zh-cli.exe",
+              "weir-en-cli.exe",
               "mihomo.exe",
               "weir-tun-service.exe",
               "weir-tun-service-install.exe",
@@ -324,13 +330,17 @@ jobs:
         run: cargo about generate about.hbs -o dist/THIRD-PARTY-NOTICES.html
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Weir ${{ env.WEIR_MANIFEST_VERSION }}
-          prerelease: ${{ steps.meta.outputs.channel == 'nightly' }}
-          generate_release_notes: true
-          files: |
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WEIR_TAG: ${{ steps.meta.outputs.tag }}
+          WEIR_CHANNEL: ${{ steps.meta.outputs.channel }}
+          WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
+        run: |
+          set -euo pipefail
+
+          files=(
             dist/Weir-zh-portable.zip
             dist/Weir-en-portable.zip
             dist/SHA256SUMS-zh.txt
@@ -345,10 +355,10 @@ jobs:
             dist/raw/Weir-en.exe
             dist/raw/Weir-zh.exe.minisig
             dist/raw/Weir-en.exe.minisig
-            dist/raw/weir-zh.exe
-            dist/raw/weir-en.exe
-            dist/raw/weir-zh.exe.minisig
-            dist/raw/weir-en.exe.minisig
+            dist/raw/weir-zh-cli.exe
+            dist/raw/weir-en-cli.exe
+            dist/raw/weir-zh-cli.exe.minisig
+            dist/raw/weir-en-cli.exe.minisig
             dist/raw/mihomo.exe
             dist/raw/mihomo.exe.minisig
             dist/raw/weir-tun-service.exe
@@ -358,3 +368,132 @@ jobs:
             dist/raw/weir-tun-service-uninstall.exe
             dist/raw/weir-tun-service-uninstall.exe.minisig
             dist/THIRD-PARTY-NOTICES.html
+          )
+
+          declare -A seen_names=()
+          local_names_file="$RUNNER_TEMP/weir-local-assets.txt"
+          : > "$local_names_file"
+          for path in "${files[@]}"; do
+            if [[ ! -f "$path" ]]; then
+              echo "missing release asset: $path" >&2
+              exit 1
+            fi
+            base="${path##*/}"
+            key="${base,,}"
+            if [[ -n "${seen_names[$key]:-}" ]]; then
+              echo "duplicate release asset basename (case-insensitive): ${seen_names[$key]} and ${base}" >&2
+              exit 1
+            fi
+            seen_names["$key"]="$base"
+            printf '%s\n' "$base" >> "$local_names_file"
+          done
+          LC_ALL=C sort "$local_names_file" -o "$local_names_file"
+          asset_count="${#files[@]}"
+          echo "Validated ${asset_count} unique release assets."
+
+          title="Weir ${WEIR_VERSION}"
+          notes_file="$RUNNER_TEMP/weir-release-notes.md"
+          if ! gh api --method POST "repos/${GH_REPO}/releases/generate-notes" -f "tag_name=${WEIR_TAG}" --jq '.body' > "$notes_file" 2>/dev/null; then
+            echo "Release notes API unavailable; using fallback release notes." >&2
+            printf 'Weir %s (%s)\n' "$WEIR_VERSION" "$WEIR_CHANNEL" > "$notes_file"
+          fi
+          if [[ ! -s "$notes_file" ]]; then
+            printf 'Weir %s (%s)\n' "$WEIR_VERSION" "$WEIR_CHANNEL" > "$notes_file"
+          fi
+
+          release_exists=false
+          is_draft=false
+          if existing_draft="$(gh release view "$WEIR_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            release_exists=true
+            existing_draft="${existing_draft//$'\r'/}"
+            existing_draft="${existing_draft//$'\n'/}"
+            if [[ "$existing_draft" == "true" ]]; then
+              is_draft=true
+            fi
+          fi
+
+          if [[ "$release_exists" == "true" ]]; then
+            echo "Updating metadata for existing release ${WEIR_TAG}."
+            edit_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --title "$title" --notes-file "$notes_file")
+            if [[ "$WEIR_CHANNEL" == "nightly" ]]; then
+              edit_args+=(--prerelease)
+            elif [[ "$is_draft" != "true" ]]; then
+              edit_args+=(--latest)
+            fi
+            gh "${edit_args[@]}"
+
+            existing_names_file="$RUNNER_TEMP/weir-existing-assets.txt"
+            gh release view "$WEIR_TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name' | tr -d '\r' | LC_ALL=C sort > "$existing_names_file"
+            while IFS= read -r asset_name; do
+              if [[ -z "$asset_name" ]]; then
+                continue
+              fi
+              if ! grep -Fxq -- "$asset_name" "$local_names_file"; then
+                echo "Removing stale release asset: ${asset_name}"
+                gh release delete-asset "$WEIR_TAG" "$asset_name" --repo "$GH_REPO" --yes
+              fi
+            done < "$existing_names_file"
+          else
+            echo "Creating draft release ${WEIR_TAG}."
+            create_args=(release create "$WEIR_TAG" --repo "$GH_REPO" --draft --title "$title" --notes-file "$notes_file")
+            if [[ "$WEIR_CHANNEL" == "nightly" ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh "${create_args[@]}"
+            is_draft=true
+          fi
+
+          retry_delays=(2 5 10)
+          upload_asset() {
+            local path="$1"
+            local name="${path##*/}"
+            local attempt=1
+            local delay
+            while true; do
+              if gh release upload "$WEIR_TAG" "$path" --repo "$GH_REPO" --clobber; then
+                echo "Uploaded ${name}"
+                return 0
+              fi
+              if (( attempt > ${#retry_delays[@]} )); then
+                echo "Failed to upload ${name} after ${attempt} attempts." >&2
+                return 1
+              fi
+              delay="${retry_delays[$((attempt - 1))]}"
+              echo "Upload attempt ${attempt} for ${name} failed; retrying in ${delay}s." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          }
+
+          for path in "${files[@]}"; do
+            if ! upload_asset "$path"; then
+              echo "Release publication aborted after upload failure." >&2
+              exit 1
+            fi
+          done
+
+          remote_names_file="$RUNNER_TEMP/weir-remote-assets.txt"
+          gh release view "$WEIR_TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name' | tr -d '\r' | LC_ALL=C sort > "$remote_names_file"
+          remote_count="$(wc -l < "$remote_names_file" | tr -d ' \r\n')"
+          if [[ "$remote_count" -ne "$asset_count" ]]; then
+            echo "Release asset count mismatch: remote=${remote_count} local=${asset_count}" >&2
+            diff -u "$local_names_file" "$remote_names_file" >&2 || true
+            exit 1
+          fi
+          if ! diff -u "$local_names_file" "$remote_names_file" >&2; then
+            echo "Release asset names do not match the local manifest." >&2
+            exit 1
+          fi
+          echo "Verified ${remote_count} remote release assets match the local manifest exactly."
+
+          if [[ "$is_draft" == "true" ]]; then
+            echo "Publishing verified release ${WEIR_TAG}."
+            publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false)
+            if [[ "$WEIR_CHANNEL" == "nightly" ]]; then
+              publish_args+=(--prerelease)
+            else
+              publish_args+=(--latest)
+            fi
+            gh "${publish_args[@]}"
+          fi
+          echo "Release ${WEIR_TAG} is complete with ${asset_count} verified assets."
