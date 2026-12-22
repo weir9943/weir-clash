@@ -1002,7 +1002,13 @@ mod tests {
         }
         let encoded_category = encode_query_value(&draft.category);
         assert!(url.contains(&format!("category={encoded_category}")));
-        assert!(url.contains("weir_version=Weir%200.2.0"));
+        assert!(
+            url.contains(&format!(
+                "weir_version={}",
+                encode_query_value(&draft.version)
+            )),
+            "version field missing from prefill URL: {url}"
+        );
         assert!(!url.contains(' '));
         assert!(!url.contains('\n'));
         assert_eq!(

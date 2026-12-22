@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version_regex": "Weir\\s+\\d+\\.\\d+\\.\\d+(?:-dev-\\d+)?\\s+\\([0-9a-f]{10}(?:-dirty)?,\\s*\\d{4}-\\d{2}-\\d{2}\\)",
+  "version_regex": "Weir\\s+\\d+\\.\\d+\\.\\d+(?:-(?:preview|dev|rc)\\.\\d+)?(?:-dev-\\d+)?\\s+\\([0-9a-f]{10}(?:-dirty)?,\\s*\\d{4}-\\d{2}-\\d{2}\\)",
   "summary_min_chars": 6,
   "steps_min_chars": 10,
   "environment_min_chars": 8,
