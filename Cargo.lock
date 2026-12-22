@@ -8456,7 +8456,7 @@ dependencies = [
 
 [[package]]
 name = "weir-prototype"
-version = "0.3.0-preview.2"
+version = "0.3.0-preview.3"
 dependencies = [
  "chrono",
  "embed-resource",
