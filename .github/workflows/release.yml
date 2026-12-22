@@ -633,13 +633,13 @@ jobs:
           # Idempotent bootstrap: the first preview release has no rolling
           # nightly release yet, and `gh release upload nightly` fails when the
           # target release does not exist. Detect it by tag, then create it
-          # pinned to the current preview tag commit as a prerelease (never
+          # pinned to the current workflow commit SHA as a prerelease (never
           # Latest, never a gh-pages write), and confirm it exists before upload.
           if ! gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Rolling nightly feed release not found; bootstrapping it at ${WEIR_TAG}."
             gh release create nightly --repo "$GH_REPO" --prerelease \
               --title "Weir Preview Feed" \
-              --target "$WEIR_TAG" \
+              --target "$GITHUB_SHA" \
               --notes "Rolling preview feed (update-manifest-{zh,en}.json plus Minisign signatures) for Weir preview builds. Bootstrapped at ${WEIR_TAG} and refreshed in place by each preview release."
             if ! gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
               echo "Failed to bootstrap the rolling nightly preview feed release." >&2

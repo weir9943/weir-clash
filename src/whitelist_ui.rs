@@ -111,10 +111,12 @@ impl WeirApp {
         self.add_whitelist_entry(kind, &raw, cx);
     }
 
-    pub(crate) fn pick_whitelist_exe(&mut self, path_prefix: bool, cx: &mut Context<Self>) {
-        let Some(path) = crate::os_integration::pick_executable() else {
-            return;
-        };
+    pub(crate) fn apply_whitelist_exe_path(
+        &mut self,
+        path: std::path::PathBuf,
+        path_prefix: bool,
+        cx: &mut Context<Self>,
+    ) {
         let text = path.to_string_lossy().to_string();
         if path_prefix {
             let prefix = path
@@ -129,6 +131,24 @@ impl WeirApp {
                 .unwrap_or(text);
             self.add_whitelist_entry("name", &name, cx);
         }
+    }
+
+    pub(crate) fn pick_whitelist_exe(&mut self, path_prefix: bool, cx: &mut Context<Self>) {
+        if self.file_dialog_busy {
+            return;
+        }
+        self.file_dialog_busy = true;
+        cx.spawn(async move |this, cx| {
+            let path = smol::unblock(crate::os_integration::pick_executable).await;
+            let _ = this.update(cx, |app, cx| {
+                app.file_dialog_busy = false;
+                if let Some(path) = path {
+                    app.apply_whitelist_exe_path(path, path_prefix, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_running_apps(&mut self, cx: &mut Context<Self>) {

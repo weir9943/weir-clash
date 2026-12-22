@@ -413,8 +413,14 @@ mod tests {
         let detail = remote.detail();
         assert!(summary.contains("sub.example.test"));
         for secret in ["secret-path", "topsecret", "frag", "https://"] {
-            assert!(!summary.contains(secret), "summary leaked {secret}");
-            assert!(!detail.contains(secret), "detail leaked {secret}");
+            assert!(
+                !summary.contains(secret),
+                "redacted summary must hide sensitive input"
+            );
+            assert!(
+                !detail.contains(secret),
+                "redacted detail must hide sensitive input"
+            );
         }
 
         let node = pending_from_text(
@@ -432,8 +438,14 @@ mod tests {
             "other.example.test",
             "11111111-2222-3333-4444-555555555555",
         ] {
-            assert!(!summary.contains(secret), "summary leaked {secret}");
-            assert!(!detail.contains(secret), "detail leaked {secret}");
+            assert!(
+                !summary.contains(secret),
+                "redacted summary must hide sensitive input"
+            );
+            assert!(
+                !detail.contains(secret),
+                "redacted detail must hide sensitive input"
+            );
         }
 
         let yaml = pending_from_text(

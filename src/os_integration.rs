@@ -76,6 +76,12 @@ mod win {
     unsafe extern "system" {
         pub fn GetOpenFileNameW(info: *mut OpenFileNameW) -> i32;
     }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        pub fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        pub fn CoUninitialize();
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -204,18 +210,31 @@ pub(crate) fn list_running_apps() -> Vec<RunningApp> {
     }
 }
 
-fn open_file_dialog(title: &str, filter_label: &str, pattern: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
+#[cfg(target_os = "windows")]
+fn open_file_dialog_on_sta_thread(
+    title: String,
+    filter_label: String,
+    pattern: String,
+) -> Option<PathBuf> {
+    use win::*;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const COINIT_APARTMENTTHREADED: u32 = 0x0000_0002;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x0000_0004;
+    let filter: Vec<u16> = format!("{filter_label} ({pattern})\0{pattern}\0\0")
+        .encode_utf16()
+        .collect();
+    let title_wide = wide(&title);
+    let mut file_buffer = vec![0u16; 32768];
     unsafe {
-        use win::*;
-        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
-        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
-        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
-        let filter: Vec<u16> = format!("{filter_label} ({pattern})\0{pattern}\0\0")
-            .encode_utf16()
-            .collect();
-        let title_wide = wide(title);
-        let mut file_buffer = vec![0u16; 32768];
+        let hr = CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        );
+        if hr < 0 {
+            return None;
+        }
         let mut info = OpenFileNameW {
             l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
             hwnd_owner: std::ptr::null_mut(),
@@ -241,15 +260,36 @@ fn open_file_dialog(title: &str, filter_label: &str, pattern: &str) -> Option<Pa
             dw_reserved: 0,
             flags_ex: 0,
         };
-        if GetOpenFileNameW(&mut info) == 0 {
+        let selected = GetOpenFileNameW(&mut info) != 0;
+        CoUninitialize();
+        if !selected {
             return None;
         }
         let end = file_buffer
             .iter()
             .position(|ch| *ch == 0)
             .unwrap_or(file_buffer.len());
-        let text = String::from_utf16_lossy(&file_buffer[..end]);
+        if end == 0 {
+            return None;
+        }
+        let text = String::from_utf16(&file_buffer[..end]).ok()?;
         (!text.is_empty()).then(|| PathBuf::from(text))
+    }
+}
+
+fn open_file_dialog(title: &str, filter_label: &str, pattern: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let title = title.to_string();
+        let filter_label = filter_label.to_string();
+        let pattern = pattern.to_string();
+        std::thread::Builder::new()
+            .name("weir-file-dialog".into())
+            .spawn(move || open_file_dialog_on_sta_thread(title, filter_label, pattern))
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
     }
     #[cfg(not(target_os = "windows"))]
     {

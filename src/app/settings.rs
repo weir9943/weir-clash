@@ -8,7 +8,7 @@ use weir_contract::autostart::{self, AutostartMode, AutostartStatus, SystemBacke
 use weir_contract::weir_text;
 
 use super::{Page, WeirApp};
-use crate::prefs::UpdateChannel;
+use crate::prefs::{UpdateChannel, default_update_channel_for};
 use crate::theme::apply_theme;
 
 #[derive(Clone)]
@@ -79,7 +79,9 @@ impl Default for SettingsState {
             start_minimized: true,
             update_mode: "auto".to_string(),
             autostart_mode: AutostartMode::Off,
-            update_channel: UpdateChannel::Stable,
+            update_channel: UpdateChannel::parse(default_update_channel_for(
+                weir_contract::build_info::BUILD_CHANNEL,
+            )),
             agent_control: AgentControl::ReadOnly,
             show_dev_bug_button: true,
         }
@@ -111,6 +113,7 @@ impl WeirApp {
     pub(crate) fn set_update_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
         self.settings.update_mode = mode.to_string();
         self.persist_prefs();
+        crate::update::request_update_recheck();
         cx.notify();
     }
 
@@ -125,6 +128,7 @@ impl WeirApp {
             channel = channel.as_str(),
             "update channel updated"
         );
+        crate::update::request_update_recheck();
         cx.notify();
     }
 

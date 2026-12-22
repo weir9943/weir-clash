@@ -190,6 +190,16 @@ mod tests {
     }
 
     #[test]
+    fn version_compare_handles_preview_2_progression() {
+        assert!(version_is_newer("0.3.0-preview.2", "0.3.0-preview.1"));
+        assert!(!version_is_newer("0.3.0-preview.2", "0.3.0-preview.2"));
+        assert!(!version_is_newer("0.3.0-preview.1", "0.3.0-preview.2"));
+        assert!(version_is_newer("0.3.0-preview.10", "0.3.0-preview.2"));
+        assert!(version_is_newer("0.3.0", "0.3.0-preview.2"));
+        assert!(!version_is_newer("0.3.0-preview.2", "0.3.0"));
+    }
+
+    #[test]
     fn manifest_keeps_stable_and_preview_channels_isolated() {
         let asset = crate::model::UpdateAsset {
             url: "https://example.test/Weir-zh.exe".into(),

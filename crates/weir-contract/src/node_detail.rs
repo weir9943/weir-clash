@@ -219,7 +219,10 @@ mod tests {
             "11111111",
             "top-secret",
         ] {
-            assert!(!summary.contains(secret), "summary leaked {secret}");
+            assert!(
+                !summary.contains(secret),
+                "redacted summary must hide sensitive input"
+            );
         }
         assert!(!mask_secret(&detail.uuid).contains("11111111-2222"));
         assert!(!mask_secret(&detail.password).contains("secret-password"));

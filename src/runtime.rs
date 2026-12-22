@@ -1,9 +1,37 @@
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use weir_contract::{RuntimePaths, SHELL_QUIT_MARKER, resolve_home};
+use weir_contract::{
+    DEFAULT_CONTROL_PORT, RuntimePaths, SHELL_QUIT_MARKER, instance, resolve_home,
+};
 
 static SHELL_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstanceStartupDecision {
+    Proceed,
+    BlockedCrossPath,
+}
+
+pub(crate) fn decide_instance_startup(
+    same_home_owner: bool,
+    other_home_owner: bool,
+    legacy_shell_active: bool,
+    legacy_control_port_busy: bool,
+) -> InstanceStartupDecision {
+    if other_home_owner {
+        return InstanceStartupDecision::BlockedCrossPath;
+    }
+    if same_home_owner {
+        return InstanceStartupDecision::Proceed;
+    }
+    if legacy_shell_active || legacy_control_port_busy {
+        return InstanceStartupDecision::BlockedCrossPath;
+    }
+    InstanceStartupDecision::Proceed
+}
 
 pub fn shell_exit_requested() -> bool {
     SHELL_QUIT_REQUESTED.load(Ordering::SeqCst)
@@ -204,8 +232,6 @@ pub fn reveal_in_folder(path: &std::path::Path) {
     }
 }
 
-const PIPE_PATH: &str = r"\\.\pipe\weir-shell-v1";
-
 #[cfg(target_os = "windows")]
 fn current_user_sid_string() -> Option<String> {
     use std::ffi::c_void;
@@ -285,24 +311,91 @@ fn pipe_sddl() -> Option<String> {
     Some(format!("D:P(A;;GA;;;{sid})"))
 }
 
-pub fn acquire_single_instance() -> bool {
-    let Ok(instance) = single_instance::SingleInstance::new("weir-shell-single-instance-v1") else {
-        return false;
-    };
-    if instance.is_single() {
-        std::mem::forget(instance);
-        start_ipc_server();
-        true
-    } else {
-        notify_existing_instance();
-        false
+#[cfg(target_os = "windows")]
+fn show_instance_blocked_notice() {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, style: u32)
+        -> i32;
+    }
+    let caption: Vec<u16> = "Weir".encode_utf16().chain(std::iter::once(0)).collect();
+    let message = weir_contract::weir_text!(
+        "检测到另一个 Weir 实例正在运行并占用系统代理或虚拟网卡。\n\n请先完全退出该实例（包括托盘图标），再启动当前版本。",
+        "Another Weir instance is already running and controls the system proxy or virtual adapter.\n\nQuit that instance completely (including its tray icon) before starting this build."
+    );
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            0x0000_0030 | 0x0001_0000,
+        );
     }
 }
 
-fn start_ipc_server() {
+#[cfg(not(target_os = "windows"))]
+fn show_instance_blocked_notice() {}
+
+fn control_port_busy() -> bool {
+    let port = std::env::var("WEIR_CONTROL_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_CONTROL_PORT);
+    if port == 0 {
+        return false;
+    }
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(120),
+    )
+    .is_ok()
+}
+
+/// Claims the per-directory shell slot and blocks a second installation from
+/// taking over an already-owned session-wide control plane.
+pub fn acquire_single_instance(home: &Path) -> bool {
+    let Ok(shell_guard) =
+        single_instance::SingleInstance::new(&instance::shell_instance_name(home))
+    else {
+        show_instance_blocked_notice();
+        return false;
+    };
+    if !shell_guard.is_single() {
+        notify_existing_instance(&instance::shell_pipe_path(home));
+        return false;
+    }
+    let owner = instance::probe_control_plane_owner();
+    let same_home_owner = owner
+        .as_ref()
+        .is_some_and(|current| instance::is_same_home(home, &current.home));
+    let other_home_owner = owner.is_some() && !same_home_owner;
+    let legacy_shell_active = instance::legacy_shell_instance_active();
+    let legacy_control_port_busy = owner.is_none() && control_port_busy();
+    match decide_instance_startup(
+        same_home_owner,
+        other_home_owner,
+        legacy_shell_active,
+        legacy_control_port_busy,
+    ) {
+        InstanceStartupDecision::Proceed => {
+            std::mem::forget(shell_guard);
+            start_ipc_server(instance::shell_pipe_path(home));
+            true
+        }
+        InstanceStartupDecision::BlockedCrossPath => {
+            drop(shell_guard);
+            show_instance_blocked_notice();
+            false
+        }
+    }
+}
+
+fn start_ipc_server(pipe_path: String) {
     std::thread::Builder::new()
         .name("weir-ipc".into())
-        .spawn(|| {
+        .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -334,7 +427,7 @@ fn start_ipc_server() {
                         schedule_shell_exit();
                         HttpResponse::json(&serde_json::json!({ "quitting": true }))
                     });
-                match IpcHttpServer::new(PIPE_PATH) {
+                match IpcHttpServer::new(&pipe_path) {
                     Ok(mut server) => {
                         #[cfg(target_os = "windows")]
                         {
@@ -358,7 +451,7 @@ fn start_ipc_server() {
         .ok();
 }
 
-fn notify_existing_instance() {
+fn notify_existing_instance(pipe_path: &str) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -367,7 +460,7 @@ fn notify_existing_instance() {
     };
     rt.block_on(async {
         for _ in 0..3 {
-            if let Ok(client) = kode_bridge::IpcHttpClient::new(PIPE_PATH)
+            if let Ok(client) = kode_bridge::IpcHttpClient::new(pipe_path)
                 && client
                     .post("/summon")
                     .timeout(Duration::from_secs(2))
@@ -380,4 +473,109 @@ fn notify_existing_instance() {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InstanceStartupDecision, decide_instance_startup};
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-runtime-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cross_path_startup_decision_blocks_only_foreign_or_legacy_owners() {
+        assert_eq!(
+            decide_instance_startup(false, false, false, false),
+            InstanceStartupDecision::Proceed
+        );
+        assert_eq!(
+            decide_instance_startup(true, false, false, true),
+            InstanceStartupDecision::Proceed
+        );
+        assert_eq!(
+            decide_instance_startup(false, true, false, false),
+            InstanceStartupDecision::BlockedCrossPath
+        );
+        assert_eq!(
+            decide_instance_startup(false, false, true, false),
+            InstanceStartupDecision::BlockedCrossPath
+        );
+        assert_eq!(
+            decide_instance_startup(false, false, false, true),
+            InstanceStartupDecision::BlockedCrossPath
+        );
+    }
+
+    #[test]
+    fn daily_and_portable_directories_stay_isolated_when_daily_owns_control_plane() {
+        use weir_contract::{PORTABLE_MARKER, instance, resolve_home_from};
+
+        let namespace = format!(
+            "weir-runtime-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let daily_root = temp_dir("daily");
+        let portable_root = temp_dir("portable");
+        let daily_runtime = daily_root.join("runtime");
+        std::fs::create_dir_all(&daily_runtime).unwrap();
+        let daily_settings = daily_runtime.join("settings.json");
+        let daily_override = daily_runtime.join("override.json");
+        let settings_bytes = br#"{"dark":true,"update_channel":"stable","marker":"daily"}"#;
+        let override_bytes = br#"{"mode":"rule","marker":"daily-override"}"#;
+        std::fs::write(&daily_settings, settings_bytes).unwrap();
+        std::fs::write(&daily_override, override_bytes).unwrap();
+        let settings_meta = std::fs::metadata(&daily_settings).unwrap();
+        let override_meta = std::fs::metadata(&daily_override).unwrap();
+
+        std::fs::write(portable_root.join(PORTABLE_MARKER), "weir-portable-v1").unwrap();
+        let portable_exe = portable_root.join("Weir.exe");
+        let resolved_portable = resolve_home_from(Some(&portable_exe), daily_root.to_str());
+        assert_eq!(resolved_portable, portable_root.join("runtime"));
+
+        let guard = instance::acquire_control_plane_in(&namespace, &daily_runtime).unwrap();
+        let owner = instance::probe_control_plane_owner_in(&namespace).unwrap();
+        assert!(instance::is_same_home(&daily_runtime, &owner.home));
+        assert_eq!(
+            decide_instance_startup(false, true, false, false),
+            InstanceStartupDecision::BlockedCrossPath,
+            "a portable launch must not take over the daily control plane"
+        );
+        assert!(
+            !resolved_portable.exists(),
+            "blocked startup must not create or write portable runtime files"
+        );
+        assert_eq!(std::fs::read(&daily_settings).unwrap(), settings_bytes);
+        assert_eq!(std::fs::read(&daily_override).unwrap(), override_bytes);
+        assert_eq!(
+            std::fs::metadata(&daily_settings).unwrap().len(),
+            settings_meta.len()
+        );
+        assert_eq!(
+            std::fs::metadata(&daily_override).unwrap().len(),
+            override_meta.len()
+        );
+        drop(guard);
+        assert!(instance::probe_control_plane_owner_in(&namespace).is_none());
+        assert_eq!(
+            decide_instance_startup(false, false, false, false),
+            InstanceStartupDecision::Proceed
+        );
+        let _ = std::fs::remove_dir_all(&daily_root);
+        let _ = std::fs::remove_dir_all(&portable_root);
+    }
 }

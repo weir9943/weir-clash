@@ -20,6 +20,30 @@ use crate::bridge::BridgeCommand;
 use crate::theme::{MONO_FAMILY, Palette, palette};
 use crate::widgets::{flat_card, sans_title};
 
+const LOCAL_YAML_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalYamlReadError {
+    Unreadable,
+    TooLarge,
+    InvalidUtf8,
+}
+
+pub(crate) fn read_local_yaml_file(path: &std::path::Path) -> Result<String, LocalYamlReadError> {
+    let metadata = std::fs::metadata(path).map_err(|_| LocalYamlReadError::Unreadable)?;
+    if !metadata.is_file() {
+        return Err(LocalYamlReadError::Unreadable);
+    }
+    if metadata.len() > LOCAL_YAML_MAX_BYTES {
+        return Err(LocalYamlReadError::TooLarge);
+    }
+    let bytes = std::fs::read(path).map_err(|_| LocalYamlReadError::Unreadable)?;
+    if bytes.len() as u64 > LOCAL_YAML_MAX_BYTES {
+        return Err(LocalYamlReadError::TooLarge);
+    }
+    String::from_utf8(bytes).map_err(|_| LocalYamlReadError::InvalidUtf8)
+}
+
 pub(crate) fn subscription_onboarding_needed(
     mock_mode: bool,
     has_supervisor: bool,
@@ -118,9 +142,22 @@ impl WeirApp {
     }
 
     pub(crate) fn import_subscription_file(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = crate::os_integration::pick_yaml_file() {
-            self.import_subscription_path(path, cx);
+        if self.file_dialog_busy {
+            return;
         }
+        self.file_dialog_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let path = smol::unblock(crate::os_integration::pick_yaml_file).await;
+            let _ = this.update(cx, |app, cx| {
+                app.file_dialog_busy = false;
+                if let Some(path) = path {
+                    app.import_subscription_path(path, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn import_subscription_path(
@@ -128,15 +165,12 @@ impl WeirApp {
         path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if !path.is_file() {
-            return;
-        }
         let name = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())
             .unwrap_or_default();
-        match std::fs::read_to_string(&path) {
-            Ok(yaml) if yaml.len() <= 8 * 1024 * 1024 => {
+        match read_local_yaml_file(&path) {
+            Ok(yaml) => {
                 self.tun_error = None;
                 self.tun_notice = Some(
                     weir_text!(
@@ -149,17 +183,21 @@ impl WeirApp {
                     .send(BridgeCommand::SubscriptionImportYaml { name, yaml });
                 cx.notify();
             }
-            Ok(_) => {
+            Err(err) => {
                 self.tun_notice = None;
                 self.tun_error = Some(
-                    weir_text!("文件过大，最大 8 MB", "File is too large (max 8 MB)").to_string(),
-                );
-                cx.notify();
-            }
-            Err(_) => {
-                self.tun_notice = None;
-                self.tun_error = Some(
-                    weir_text!("无法读取所选文件", "Could not read the selected file").to_string(),
+                    match err {
+                        LocalYamlReadError::TooLarge => {
+                            weir_text!("文件过大，最大 8 MB", "File is too large (max 8 MB)")
+                        }
+                        LocalYamlReadError::InvalidUtf8 => {
+                            weir_text!("文件不是有效的 UTF-8 文本", "File is not valid UTF-8 text")
+                        }
+                        LocalYamlReadError::Unreadable => {
+                            weir_text!("无法读取所选文件", "Could not read the selected file")
+                        }
+                    }
+                    .to_string(),
                 );
                 cx.notify();
             }
@@ -726,7 +764,49 @@ fn subscription_entry_card(
 
 #[cfg(test)]
 mod tests {
-    use super::subscription_onboarding_needed;
+    use super::{LocalYamlReadError, read_local_yaml_file, subscription_onboarding_needed};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-sub-ui-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn local_yaml_reader_handles_valid_oversize_and_invalid_utf8_files() {
+        let dir = temp_dir("yaml");
+        let valid = dir.join("valid.yaml");
+        std::fs::write(&valid, "proxies:\n  - { name: A }\n").unwrap();
+        assert!(read_local_yaml_file(&valid).unwrap().contains("proxies:"));
+
+        let invalid = dir.join("invalid.yaml");
+        std::fs::write(&invalid, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(
+            read_local_yaml_file(&invalid),
+            Err(LocalYamlReadError::InvalidUtf8)
+        );
+
+        let oversized = dir.join("oversized.yaml");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(8 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert_eq!(
+            read_local_yaml_file(&oversized),
+            Err(LocalYamlReadError::TooLarge)
+        );
+        assert_eq!(
+            read_local_yaml_file(&dir),
+            Err(LocalYamlReadError::Unreadable)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn onboarding_is_bypassed_when_skipped_profile_present_or_mock() {

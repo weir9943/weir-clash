@@ -37,6 +37,26 @@ pub fn run(args: &[String]) -> i32 {
 
 fn supervise() {
     let paths = RuntimePaths::new(weir_contract::resolve_home());
+    let _control_plane_guard = match weir_contract::instance::acquire_control_plane(&paths.home) {
+        Ok(guard) => guard,
+        Err(err) => {
+            let line = weir_diagnostics::redact_text(&format!(
+                "[{}] supervisor refused control-plane takeover: {}\n",
+                Local::now().format("%Y-%m-%d %H:%M:%S"),
+                err
+            ));
+            let _ = std::fs::create_dir_all(&paths.logs);
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&paths.supervisor_log)
+            {
+                let _ = file.write_all(line.as_bytes());
+            }
+            eprintln!("{line}");
+            return;
+        }
+    };
     match Supervisor::bootstrap(paths.clone()) {
         Ok((sup, listener)) => {
             let control_port = sup.control_port();

@@ -377,10 +377,8 @@ fn ui_pipe_quit_once() -> bool {
         ) -> i32;
         fn CloseHandle(h: *mut c_void) -> i32;
     }
-    let name: Vec<u16> = r"\\.\pipe\weir-shell-v1"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let pipe = weir_contract::instance::shell_pipe_path(&resolve_home());
+    let name: Vec<u16> = pipe.encode_utf16().chain(std::iter::once(0)).collect();
     let req =
         b"POST /quit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     unsafe {

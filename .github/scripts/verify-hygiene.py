@@ -503,7 +503,7 @@ def check_release_pins(root: Path):
         failures.append("release.yml preview feed refresh does not update the rolling nightly manifests")
     if "gh release view nightly" not in release_text:
         failures.append("release.yml preview feed refresh does not detect an existing rolling nightly release")
-    if '--title "Weir Preview Feed"' not in release_text or '--target "$WEIR_TAG"' not in release_text:
+    if '--title "Weir Preview Feed"' not in release_text or '--target "$GITHUB_SHA"' not in release_text:
         failures.append("release.yml preview feed bootstrap does not create a pinned Weir Preview Feed prerelease")
     if 'pins["mihomo"]["version"]' not in release_text:
         failures.append("release.yml gh-pages manifest does not read release-pins.json mihomo version")

@@ -1262,7 +1262,10 @@ mod tests {
         let url = detect_import("https://sub.example.test/path?token=secret#frag").unwrap();
         match url {
             ImportInput::RemoteUrl(raw) => {
-                assert_eq!(raw, "https://sub.example.test/path?token=secret#frag");
+                assert!(
+                    raw == "https://sub.example.test/path?token=secret#frag",
+                    "remote URL must stay intact after detection"
+                );
                 assert_eq!(redacted_remote_host(&raw), "sub.example.test");
             }
             _ => panic!("remote URL not recognized"),
@@ -1348,7 +1351,7 @@ mod tests {
         ] {
             assert!(
                 !summary.contains(secret),
-                "summary leaked {secret}: {summary}"
+                "redacted summary must hide sensitive input"
             );
         }
         let profile_text = render_local_profile(&merged);

@@ -174,14 +174,13 @@ fn parse_args() -> LaunchOptions {
 
 fn main() {
     PROCESS_START.get_or_init(std::time::Instant::now);
-    runtime::init_logging();
     let home = weir_contract::resolve_home();
     let exe = std::env::current_exe().unwrap_or_default();
     let version = weir_contract::build_info::DISPLAY_VERSION;
-    if !runtime::acquire_single_instance() {
-        tracing::info!(target: "weir::shell", "existing instance summoned; exiting duplicate shell");
+    if !runtime::acquire_single_instance(&home) {
         return;
     }
+    runtime::init_logging();
     runtime::clear_stale_quit_marker();
     let boot = weir_updater::boot_guard::startup_check(&home, &exe, version);
     if matches!(boot, weir_updater::StartupOutcome::RolledBack(_)) {

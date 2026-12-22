@@ -430,7 +430,43 @@ fn origin_parts(url: &str) -> Option<(String, String)> {
     Some((scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
 }
 
-fn resolve_same_origin_redirect(current: &str, location: &str) -> Result<String, String> {
+const GITHUB_RELEASE_HOSTS: &[&str] = &["github.com", "www.github.com"];
+const GITHUB_ASSET_HOSTS: &[&str] = &[
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
+
+fn authority_host(authority: &str) -> &str {
+    authority.split(':').next().unwrap_or(authority)
+}
+
+fn trusted_github_asset_hop(current_authority: &str, next_authority: &str) -> bool {
+    GITHUB_RELEASE_HOSTS.contains(&authority_host(current_authority))
+        && GITHUB_ASSET_HOSTS.contains(&authority_host(next_authority))
+}
+
+fn allow_local_http(url: &str) -> bool {
+    if !cfg!(any(debug_assertions, test)) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("");
+    host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost")
+}
+
+fn resolve_trusted_redirect(current: &str, location: &str) -> Result<String, String> {
     let location = location.trim();
     if location.is_empty()
         || location
@@ -453,14 +489,20 @@ fn resolve_same_origin_redirect(current: &str, location: &str) -> Result<String,
     } else if location.starts_with('/') {
         format!("https://{current_authority}{location}")
     } else {
-        return Err("refused non-same-origin redirect".to_string());
+        return Err("refused relative redirect".to_string());
     };
     let (next_scheme, next_authority) =
         origin_parts(&next).ok_or_else(|| "invalid redirect URL".to_string())?;
-    if next_scheme != "https" || next_authority != current_authority {
+    if next_scheme != "https" {
         return Err("refused cross-origin or downgraded redirect".to_string());
     }
-    Ok(next)
+    if next_authority == current_authority
+        || trusted_github_asset_hop(&current_authority, &next_authority)
+    {
+        Ok(next)
+    } else {
+        Err("refused cross-origin redirect".to_string())
+    }
 }
 
 fn http_get(
@@ -476,7 +518,7 @@ fn http_get(
             let Some(location) = response.location.as_deref() else {
                 return Err("redirect response is missing Location".to_string());
             };
-            current = resolve_same_origin_redirect(&current, location)?;
+            current = resolve_trusted_redirect(&current, location)?;
             continue;
         }
         return Ok(response);
@@ -490,12 +532,13 @@ fn request_with_proxy(
     proxy_port: Option<u16>,
     max_body: usize,
 ) -> Result<HttpResponse, String> {
+    let https_only = !allow_local_http(url);
     if let Some(port) = proxy_port
         && let Ok(proxy) = ureq::Proxy::new(format!("http://127.0.0.1:{port}"))
     {
         let agent = ureq::AgentBuilder::new()
             .timeout(HTTP_TIMEOUT)
-            .https_only(true)
+            .https_only(https_only)
             .redirects(0)
             .proxy(proxy)
             .build();
@@ -505,7 +548,7 @@ fn request_with_proxy(
     }
     let agent = ureq::AgentBuilder::new()
         .timeout(HTTP_TIMEOUT)
-        .https_only(true)
+        .https_only(https_only)
         .redirects(0)
         .build();
     request(&agent, url, etag, max_body)
@@ -585,6 +628,12 @@ fn run_command_with_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::thread::JoinHandle;
 
     fn engine() -> UpdateEngine {
         UpdateEngine {
@@ -595,6 +644,196 @@ mod tests {
             current_version: "0.2.0".into(),
             public_key: String::new(),
             exe: PathBuf::from("Weir.exe"),
+        }
+    }
+
+    fn fresh_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-updater-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp home");
+        dir
+    }
+
+    fn test_keypair() -> (minisign::KeyPair, String) {
+        let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .expect("generate keypair");
+        let public_key = pair.pk.to_box().expect("public key box").into_string();
+        (pair, public_key)
+    }
+
+    fn sign_bytes(pair: &minisign::KeyPair, bytes: &[u8]) -> String {
+        minisign::sign(
+            None,
+            &pair.sk,
+            std::io::Cursor::new(bytes),
+            None,
+            Some("weir release asset"),
+        )
+        .expect("sign bytes")
+        .into_string()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn manifest_bytes(
+        track: &str,
+        version: &str,
+        lang: &str,
+        ui_url: &str,
+        ui_bytes: &[u8],
+        ui_signature: &str,
+        core_url: &str,
+        core_bytes: &[u8],
+        core_signature: &str,
+    ) -> Vec<u8> {
+        let asset = |url: &str, bytes: &[u8], signature: &str| {
+            json!({
+                "url": url,
+                "sha256": sha256_hex(bytes),
+                "size": bytes.len(),
+                "signature": signature,
+            })
+        };
+        let mut channels = serde_json::Map::new();
+        channels.insert(
+            track.to_string(),
+            json!({
+                "version": version,
+                "published_at": "2026-12-22T08:08:39Z",
+                "notes": format!("Weir {version} ({track}, {lang})"),
+                "lang": lang,
+                "ui": asset(ui_url, ui_bytes, ui_signature),
+                "core": asset(core_url, core_bytes, core_signature),
+            }),
+        );
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "min_contract": 1,
+            "core_recommended": "v1.19.35",
+            "channels": Value::Object(channels),
+        }))
+        .expect("serialize manifest")
+    }
+
+    struct MockFeed {
+        base: String,
+        requests: Arc<StdMutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockFeed {
+        fn start<F>(build_routes: F) -> Self
+        where
+            F: FnOnce(&str) -> HashMap<String, Vec<u8>>,
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock feed");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking mock feed");
+            let port = listener.local_addr().expect("mock addr").port();
+            let base = format!("http://127.0.0.1:{port}");
+            let routes = Arc::new(build_routes(&base));
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_requests = requests.clone();
+            let thread_stop = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let Ok(clone) = stream.try_clone() else {
+                                continue;
+                            };
+                            let mut reader = BufReader::new(clone);
+                            let mut request_line = String::new();
+                            if reader.read_line(&mut request_line).is_err() {
+                                continue;
+                            }
+                            let target = request_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("")
+                                .to_string();
+                            let path = target.split('?').next().unwrap_or("").to_string();
+                            let mut etag_in = String::new();
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0
+                                    || line == "\r\n"
+                                    || line == "\n"
+                                {
+                                    break;
+                                }
+                                if let Some((key, value)) = line.split_once(':')
+                                    && key.eq_ignore_ascii_case("if-none-match")
+                                {
+                                    etag_in = value.trim().to_string();
+                                }
+                            }
+                            thread_requests.lock().unwrap().push(path.clone());
+                            let Some(body) = routes.get(&path) else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            };
+                            let digest = sha256_hex(body);
+                            let etag = format!("\"{}\"", &digest[..24]);
+                            if !etag_in.is_empty() && etag_in == etag {
+                                let response = format!(
+                                    "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(response.as_bytes());
+                                continue;
+                            }
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(body);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{}", self.base, path)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn clear_requests(&self) {
+            self.requests.lock().unwrap().clear();
+        }
+    }
+
+    impl Drop for MockFeed {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -681,19 +920,239 @@ mod tests {
     }
 
     #[test]
-    fn redirect_policy_allows_only_same_origin_https() {
+    fn redirect_policy_allows_same_origin_and_trusted_github_asset_hops() {
         let base = "https://example.test/releases/update-manifest.json";
         assert_eq!(
-            resolve_same_origin_redirect(base, "https://example.test/releases/other.json").unwrap(),
+            resolve_trusted_redirect(base, "https://example.test/releases/other.json").unwrap(),
             "https://example.test/releases/other.json"
         );
         assert_eq!(
-            resolve_same_origin_redirect(base, "/releases/other.json").unwrap(),
+            resolve_trusted_redirect(base, "/releases/other.json").unwrap(),
             "https://example.test/releases/other.json"
         );
-        assert!(resolve_same_origin_redirect(base, "http://example.test/x").is_err());
-        assert!(resolve_same_origin_redirect(base, "https://evil.test/x").is_err());
-        assert!(resolve_same_origin_redirect(base, "//evil.test/x").is_err());
-        assert!(resolve_same_origin_redirect(base, "relative/path").is_err());
+        assert!(resolve_trusted_redirect(base, "http://example.test/x").is_err());
+        assert!(resolve_trusted_redirect(base, "https://evil.test/x").is_err());
+        assert!(resolve_trusted_redirect(base, "//evil.test/x").is_err());
+        assert!(resolve_trusted_redirect(base, "relative/path").is_err());
+
+        let github = "https://github.com/weir9943/weir-clash/releases/download/nightly/update-manifest-zh.json";
+        let asset = "https://release-assets.githubusercontent.com/github-production-release-asset/1504070468/blob?sp=r&sig=x";
+        assert_eq!(
+            resolve_trusted_redirect(github, asset).unwrap(),
+            asset.to_string()
+        );
+        assert!(
+            resolve_trusted_redirect(
+                github,
+                "https://objects.githubusercontent.com/github-production-release-asset/x"
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_trusted_redirect(
+                "https://github.com.evil.test/releases/download/nightly/x.json",
+                asset
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_trusted_redirect(
+                "https://release-assets.githubusercontent.com/x",
+                "https://evil.test/x"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn preview_manifest_discovers_higher_version_and_stable_feed_never_pulls_preview() {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let (pair, public_key) = test_keypair();
+        let preview_ui = b"preview-ui-binary-fixture-0.3.0-preview.2".to_vec();
+        let stable_ui = b"stable-ui-binary-fixture-0.2.0".to_vec();
+        let core = b"core-binary-fixture".to_vec();
+        let preview_ui_sig = sign_bytes(&pair, &preview_ui);
+        let stable_ui_sig = sign_bytes(&pair, &stable_ui);
+        let core_sig = sign_bytes(&pair, &core);
+        let feed = MockFeed::start(|base| {
+            let mut routes = HashMap::new();
+            let preview_ui_url = format!("{base}/assets/preview-ui.exe");
+            let stable_ui_url = format!("{base}/assets/stable-ui.exe");
+            let core_url = format!("{base}/assets/mihomo.exe");
+            let nightly = manifest_bytes(
+                "nightly",
+                "0.3.0-preview.2",
+                lang,
+                &preview_ui_url,
+                &preview_ui,
+                &preview_ui_sig,
+                &core_url,
+                &core,
+                &core_sig,
+            );
+            let nightly_sig = sign_bytes(&pair, &nightly);
+            let nightly_path = format!("/nightly/update-manifest-{lang}.json");
+            routes.insert(nightly_path.clone(), nightly);
+            routes.insert(format!("{nightly_path}.minisig"), nightly_sig.into_bytes());
+
+            let stable = manifest_bytes(
+                "stable",
+                "0.2.0",
+                lang,
+                &stable_ui_url,
+                &stable_ui,
+                &stable_ui_sig,
+                &core_url,
+                &core,
+                &core_sig,
+            );
+            let stable_sig = sign_bytes(&pair, &stable);
+            let stable_path = format!("/stable/update-manifest-{lang}.json");
+            routes.insert(stable_path.clone(), stable);
+            routes.insert(format!("{stable_path}.minisig"), stable_sig.into_bytes());
+            routes.insert("/assets/preview-ui.exe".into(), preview_ui.clone());
+            routes.insert("/assets/stable-ui.exe".into(), stable_ui.clone());
+            routes.insert("/assets/mihomo.exe".into(), core.clone());
+            routes
+        });
+        let nightly_feed = feed.url(&format!("/nightly/update-manifest-{lang}.json"));
+        let stable_feed = feed.url(&format!("/stable/update-manifest-{lang}.json"));
+
+        let home = fresh_home("preview-available");
+        let engine = UpdateEngine {
+            home: home.clone(),
+            feed_url: String::new(),
+            feed_stable: Some(stable_feed.clone()),
+            feed_nightly: Some(nightly_feed.clone()),
+            current_version: "0.3.0-preview.1".into(),
+            public_key: public_key.clone(),
+            exe: PathBuf::from("Weir.exe"),
+        };
+        feed.clear_requests();
+        let outcome = engine.check(UpdateTrack::Nightly, UpdateMode::Notify, None);
+        assert_eq!(
+            outcome,
+            CheckOutcome::Available {
+                version: "0.3.0-preview.2".into()
+            }
+        );
+        let requests = feed.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|path| path == &format!("/nightly/update-manifest-{lang}.json")),
+            "preview channel must request the nightly manifest: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|path| path.ends_with(".minisig")),
+            "manifest signature must be fetched: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|path| !path.starts_with("/stable/")),
+            "preview check must never touch the stable feed: {requests:?}"
+        );
+
+        let home = fresh_home("preview-latest");
+        let latest_engine = UpdateEngine {
+            home: home.clone(),
+            feed_url: String::new(),
+            feed_stable: Some(stable_feed.clone()),
+            feed_nightly: Some(nightly_feed.clone()),
+            current_version: "0.3.0-preview.2".into(),
+            public_key: public_key.clone(),
+            exe: PathBuf::from("Weir.exe"),
+        };
+        assert_eq!(
+            latest_engine.check(UpdateTrack::Nightly, UpdateMode::Notify, None),
+            CheckOutcome::UpToDate {
+                latest: "0.3.0-preview.2".into()
+            }
+        );
+
+        let home = fresh_home("stable-isolated");
+        let stable_engine = UpdateEngine {
+            home: home.clone(),
+            feed_url: String::new(),
+            feed_stable: Some(stable_feed),
+            feed_nightly: Some(nightly_feed),
+            current_version: "0.2.0".into(),
+            public_key,
+            exe: PathBuf::from("Weir.exe"),
+        };
+        feed.clear_requests();
+        let stable_outcome = stable_engine.check(UpdateTrack::Stable, UpdateMode::Notify, None);
+        assert_eq!(
+            stable_outcome,
+            CheckOutcome::UpToDate {
+                latest: "0.2.0".into()
+            }
+        );
+        let requests = feed.requests();
+        assert!(
+            requests.iter().all(|path| path.starts_with("/stable/")),
+            "stable channel must never fetch preview manifests: {requests:?}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn official_preview_2_manifest_signature_and_schema_verify() {
+        const REAL_PREVIEW_2_MANIFEST_ZH: &str = r#"{
+  "schema": 1,
+  "min_contract": 1,
+  "core_recommended": "v1.19.35",
+  "channels": {
+    "nightly": {
+      "version": "0.3.0-preview.2",
+      "published_at": "2026-12-22T08:08:39Z",
+      "notes": "Weir 0.3.0-preview.2 (preview, zh)",
+      "lang": "zh",
+      "ui": {
+        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.0-preview.2/Weir-zh.exe",
+        "sha256": "c72f8fb2287c2f70f67f4222413bb57c850bf9fb390e8d8d1452f28b37e20805",
+        "size": 31676928,
+        "signature": "untrusted comment: weir release asset\nRUT/9Pu9UTbUP9LtYOxg9huMOCXPkQPe25FSkiVuj2zy6sL03BhG8JQSS4kw3B74DZsmo5Rg1dFCgNBVsogid7ssZlZmJtn1+AU=\ntrusted comment: timestamp:1797926919\n9ytO+VZyyRKfjKo2SoBWmP/GSwLv9BWSTYX1DORNbrAbUJwPpS7rU5I8tuaufc70lHFvHr+7s4+UD4Tgq5FyAA==\n"
+      },
+      "core": {
+        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.0-preview.2/mihomo.exe",
+        "sha256": "c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27",
+        "size": 61241856,
+        "signature": "untrusted comment: weir release asset\nRUT/9Pu9UTbUPyRImWR178+MGXJUGKSfVjqugYMqZN2BXU1txrO5thfLaJTqzVEADAiFzODZFSMvlO3v7vnuPAwhWR/+MLJmEQE=\ntrusted comment: timestamp:1797926919\nwJ/M2Pt1hCbkgaSL51kce4CrFGbtF/dg4JUHmAccgyedSj9YXFnHpzwoMpZzZbV+gws0KYV5T/3ljIJIAx5LBA==\n"
+      }
+    }
+  }
+}"#;
+        const REAL_PREVIEW_2_SIG_ZH: &str = "untrusted comment: weir release asset\nRUT/9Pu9UTbUPz43XIOZWXdCiiO16IyLJcBYyx9d+I4MAcaK007NJ38hwmohixEXG+0kLLvNw23hubSNuJL0tR9466V3fHuW6A4=\ntrusted comment: timestamp:1797926919\nS58aNzw6RhbgfmIUD9TWIEWjhv6Tsh6WYJ5S7mOw/1FcxTHS2FxchI0yoI5nhLEA+xP/g41Cfe291FhmgALcDg==\n";
+        const RELEASE_PUBKEY: &str = "untrusted comment: minisign public key\nRWT/9Pu9UTbUPxLbkzTA+S8M+I5qKbriAHEmsIaBTa4giD1thgdWhsR9";
+
+        // The Windows release runner writes json.dumps output with CRLF, and
+        // that exact byte stream is what Minisign signs.
+        let official_manifest = REAL_PREVIEW_2_MANIFEST_ZH.replace('\n', "\r\n");
+        verify_manifest_bytes(
+            official_manifest.as_bytes(),
+            REAL_PREVIEW_2_SIG_ZH,
+            RELEASE_PUBKEY,
+        )
+        .expect("official preview.2 manifest signature must verify");
+        let manifest: UpdateManifest =
+            serde_json::from_str(&official_manifest).expect("parse official manifest");
+        assert_eq!(manifest.schema, 1);
+        assert_eq!(manifest.min_contract, 1);
+        assert_eq!(manifest.core_recommended, "v1.19.35");
+        let release = manifest
+            .release_for(UpdateTrack::Nightly)
+            .expect("nightly channel");
+        assert_eq!(release.version, "0.3.0-preview.2");
+        assert_eq!(release.lang, "zh");
+        assert!(
+            release
+                .ui
+                .url
+                .ends_with("/releases/download/v0.3.0-preview.2/Weir-zh.exe")
+        );
+        assert!(manifest.release_for(UpdateTrack::Stable).is_none());
+        assert!(version_is_newer("0.3.0-preview.2", "0.3.0-preview.1"));
+        assert!(!version_is_newer("0.3.0-preview.2", "0.3.0-preview.2"));
+        assert!(version_is_newer("0.3.0", "0.3.0-preview.2"));
     }
 }

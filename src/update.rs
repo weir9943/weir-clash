@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::component::{
@@ -79,6 +80,36 @@ pub(crate) fn mock_update_outcome_view() -> UpdateOutcomeView {
     }
 }
 
+static UPDATE_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+fn update_wake_state() -> &'static (Mutex<u64>, Condvar) {
+    UPDATE_WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+fn update_wake_generation() -> u64 {
+    let (lock, _) = update_wake_state();
+    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn request_update_recheck() {
+    let (lock, ready) = update_wake_state();
+    let mut generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *generation = generation.wrapping_add(1);
+    ready.notify_all();
+}
+
+fn wait_for_update_tick(observed_generation: u64, timeout: Duration) -> u64 {
+    let (lock, ready) = update_wake_state();
+    let generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *generation != observed_generation {
+        return *generation;
+    }
+    let (generation, _) = ready
+        .wait_timeout(generation, timeout)
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *generation
+}
+
 fn env_secs(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -97,15 +128,27 @@ pub fn spawn_update_loop(
         .spawn(move || {
             let start_delay = env_secs("WEIR_UPDATE_START_DELAY_SECS", 8);
             let interval = env_secs("WEIR_UPDATE_INTERVAL_SECS", 4 * 60 * 60).max(1);
-            std::thread::sleep(Duration::from_secs(start_delay));
-            let Some(engine) = UpdateEngine::from_env(home.clone(), exe, current_version) else {
-                let _ = tx.try_send(UpdaterEvent::Status {
-                    line: weir_text!("未配置更新源", "Update feed not configured").to_string(),
-                    last_check: String::new(),
-                });
-                return;
-            };
+            let mut wait_for = Duration::from_secs(start_delay);
+            let mut observed_generation = update_wake_generation();
+            let mut engine: Option<UpdateEngine> = None;
             loop {
+                observed_generation = wait_for_update_tick(observed_generation, wait_for);
+                if engine.is_none() {
+                    let Some(created) =
+                        UpdateEngine::from_env(home.clone(), exe.clone(), current_version)
+                    else {
+                        let _ = tx.try_send(UpdaterEvent::Status {
+                            line: weir_text!("未配置更新源", "Update feed not configured")
+                                .to_string(),
+                            last_check: String::new(),
+                        });
+                        return;
+                    };
+                    engine = Some(created);
+                }
+                let Some(engine) = engine.as_ref() else {
+                    continue;
+                };
                 let prefs = read_prefs(&home);
                 let mode = std::env::var("WEIR_UPDATE_MODE")
                     .map(|v| UpdateMode::parse(&v))
@@ -174,7 +217,7 @@ pub fn spawn_update_loop(
                         });
                     }
                 }
-                std::thread::sleep(Duration::from_secs(interval));
+                wait_for = Duration::from_secs(interval);
             }
         })
         .ok();
@@ -185,33 +228,49 @@ fn read_prefs(home: &std::path::Path) -> (String, String, String) {
     let value: Option<Value> = std::fs::read(home.join("settings.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let mode = value
-        .as_ref()
-        .and_then(|v| v.get("update_mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("auto")
-        .to_string();
-    let channel = value
-        .as_ref()
-        .and_then(|v| v.get("update_channel"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let track = value
-        .as_ref()
-        .and_then(|v| v.get("update_track"))
-        .and_then(Value::as_str)
-        .unwrap_or("stable")
-        .to_string();
-    (mode, channel, track)
+    let field = |key: &str, default: &str| {
+        value
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or(default)
+            .to_string()
+    };
+    (
+        field("update_mode", "auto"),
+        field("update_channel", ""),
+        field("update_track", ""),
+    )
 }
 
 /// Resolves the update track from `update_channel` (preferred) with a
 /// backward-compatible fallback to the legacy v0.2.0 `update_track` field.
 fn resolve_update_track(channel: Option<&str>, legacy_track: Option<&str>) -> UpdateTrack {
+    resolve_update_track_for_build(
+        channel,
+        legacy_track,
+        weir_contract::build_info::BUILD_CHANNEL,
+    )
+}
+
+fn resolve_update_track_for_build(
+    channel: Option<&str>,
+    legacy_track: Option<&str>,
+    build_channel: &str,
+) -> UpdateTrack {
     match channel.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => crate::prefs::UpdateChannel::parse(value).as_track(),
-        None => UpdateTrack::parse(legacy_track.unwrap_or("stable")),
+        None => match legacy_track
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("nightly") | Some("preview") => UpdateTrack::Nightly,
+            _ => crate::prefs::UpdateChannel::parse(crate::prefs::default_update_channel_for(
+                build_channel,
+            ))
+            .as_track(),
+        },
     }
 }
 
@@ -592,7 +651,10 @@ impl WeirApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{mock_update_outcome_view, resolve_update_track, update_outcome_view};
+    use super::{
+        mock_update_outcome_view, resolve_update_track, resolve_update_track_for_build,
+        update_outcome_view,
+    };
     use weir_contract::weir_text;
     use weir_updater::{CheckOutcome, UpdateTrack};
 
@@ -668,5 +730,59 @@ mod tests {
             UpdateTrack::Stable
         );
         assert_eq!(resolve_update_track(None, None), UpdateTrack::Stable);
+    }
+
+    #[test]
+    fn preview_build_track_resolution_defaults_to_nightly_but_honors_explicit_stable() {
+        assert_eq!(
+            resolve_update_track_for_build(None, None, "preview"),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            resolve_update_track_for_build(None, Some("stable"), "preview"),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            resolve_update_track_for_build(None, Some("nightly"), "preview"),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            resolve_update_track_for_build(Some("stable"), Some("nightly"), "preview"),
+            UpdateTrack::Stable
+        );
+        assert_eq!(
+            resolve_update_track_for_build(Some("preview"), Some("stable"), "stable"),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            resolve_update_track_for_build(None, None, "stable"),
+            UpdateTrack::Stable
+        );
+    }
+
+    #[test]
+    fn update_recheck_wake_interrupts_long_sleep() {
+        use super::{request_update_recheck, update_wake_generation, wait_for_update_tick};
+        use std::time::{Duration, Instant};
+
+        let observed = update_wake_generation();
+        let start = Instant::now();
+        let next = wait_for_update_tick(observed, Duration::from_millis(30));
+        assert_eq!(next, observed);
+        assert!(start.elapsed() >= Duration::from_millis(20));
+
+        let observed = update_wake_generation();
+        let start = Instant::now();
+        let waker = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(40));
+            request_update_recheck();
+        });
+        let next = wait_for_update_tick(observed, Duration::from_secs(5));
+        waker.join().expect("waker thread");
+        assert_ne!(next, observed);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "channel switch must wake the update loop promptly"
+        );
     }
 }

@@ -113,6 +113,9 @@ if ($Clean -and (Test-Path -LiteralPath $OutDir)) {
 
 $binDir = Join-Path $OutDir "bin"
 New-Item -ItemType Directory -Force -Path $OutDir, $binDir | Out-Null
+# A fixed marker makes portable trees self-contained: resolve_home keeps all
+# runtime writes beside Weir.exe and ignores inherited environment overrides.
+Set-Content -LiteralPath (Join-Path $OutDir ".portable") -Value "weir-portable-v1" -Encoding ASCII -NoNewline
 
 # Retire the legacy flat layout before copying the new root Weir.exe. Windows
 # paths are case-insensitive, so this must happen first: removing "weir.exe"

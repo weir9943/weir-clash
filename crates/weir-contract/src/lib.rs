@@ -15,6 +15,7 @@ use serde_json::Value;
 pub mod autostart;
 pub mod build_info;
 pub mod config_schema;
+pub mod instance;
 pub mod local_nodes;
 pub mod node_detail;
 
@@ -22,6 +23,8 @@ pub const CONTRACT_VERSION: u32 = 1;
 pub const DEFAULT_CONTROL_PORT: u16 = 47811;
 pub const RUNTIME_DIR_NAME: &str = "runtime";
 pub const BIN_DIR_NAME: &str = "bin";
+/// Marker shipped at the portable root by `scripts/stage_portable.ps1`.
+pub const PORTABLE_MARKER: &str = ".portable";
 /// Single visible GUI entry point at the portable root.
 pub const UI_EXE_NAME: &str = "Weir.exe";
 /// Legacy GUI binary name kept only for development-tree fallbacks.
@@ -265,8 +268,32 @@ pub fn resolve_ui_binary() -> Option<PathBuf> {
     None
 }
 
-/// Pure resolver used by `resolve_home` and unit tests.
+/// True when `root` carries the portable distribution marker.
+pub fn is_portable_root(root: &Path) -> bool {
+    root.join(PORTABLE_MARKER).is_file()
+}
+
+/// Pure resolver used by `resolve_home` and unit tests. A marked portable tree
+/// always resolves to its own sibling `runtime/` and never follows an inherited
+/// environment override or a public user directory.
 pub fn resolve_home_from(exe: Option<&Path>, env_home: Option<&str>) -> PathBuf {
+    let portable = exe
+        .and_then(app_root_for)
+        .is_some_and(|root| is_portable_root(&root));
+    resolve_home_from_parts(exe, env_home, portable)
+}
+
+pub fn resolve_home_from_parts(
+    exe: Option<&Path>,
+    env_home: Option<&str>,
+    portable_marker: bool,
+) -> PathBuf {
+    if let Some(exe) = exe
+        && let Some(root) = app_root_for(exe)
+        && (portable_marker || is_portable_root(&root))
+    {
+        return root.join(RUNTIME_DIR_NAME);
+    }
     if let Some(value) = env_home.map(str::trim).filter(|value| !value.is_empty()) {
         return PathBuf::from(value);
     }
@@ -281,10 +308,10 @@ pub fn resolve_home_from(exe: Option<&Path>, env_home: Option<&str>) -> PathBuf 
             return root.join(RUNTIME_DIR_NAME);
         }
         // Cargo workspace development tree: target/<profile>/binary.
-        if let Some(root) = exe_dir.parent().and_then(|p| p.parent())
-            && root.join("Cargo.toml").exists()
+        if let Some(workspace) = exe_dir.parent().and_then(|p| p.parent())
+            && workspace.join("Cargo.toml").exists()
         {
-            return root.join(RUNTIME_DIR_NAME);
+            return workspace.join(RUNTIME_DIR_NAME);
         }
         return exe_dir.join(RUNTIME_DIR_NAME);
     }
