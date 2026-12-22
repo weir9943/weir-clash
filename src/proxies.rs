@@ -1,10 +1,8 @@
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, IndexPath, Placement, SelectionKey, Sizable as _,
-    WindowExt as _,
+    ActiveTheme as _, Icon, IconName, IndexPath, SelectionKey, Sizable as _,
     button::Button,
-    button::ButtonVariants as _,
     h_flex,
     list::{List, ListDelegate, ListItem, ListState},
     v_flex,
@@ -17,8 +15,7 @@ use crate::bridge::BridgeCommand;
 use crate::mock::NodeInfo;
 use crate::theme::{MONO_FAMILY, palette, tnum};
 use crate::widgets::{
-    caps_label, latency_color, latency_text, mono_label, region_badge, region_display, sans_title,
-    search_input, status_dot,
+    latency_color, latency_text, region_badge, region_display, sans_title, search_input, status_dot,
 };
 use weir_contract::{OTHER_REGION, REGION_ORDER, normalize_region, weir_text};
 
@@ -245,12 +242,11 @@ impl ListDelegate for ProxiesDelegate {
                             .font_family(MONO_FAMILY)
                             .font_features(tnum())
                             .text_size(px(12.))
-                            .text_color(if !tested {
-                                p.faint
-                            } else if latency.is_none() {
-                                p.red.opacity(0.92)
-                            } else {
-                                p.fg
+                            .text_color(match crate::widgets::latency_tier(latency, tested) {
+                                crate::widgets::LatencyTier::Untested => p.faint,
+                                crate::widgets::LatencyTier::Good => p.fg,
+                                crate::widgets::LatencyTier::Elevated => p.muted,
+                                crate::widgets::LatencyTier::Bad => p.red.opacity(0.92),
                             })
                             .child(latency_str),
                     ),
@@ -276,6 +272,23 @@ impl ListDelegate for ProxiesDelegate {
         cx: &mut Context<ListState<Self>>,
     ) -> impl IntoElement {
         let p = palette(cx.theme().is_dark());
+        let no_nodes = self.nodes.is_empty();
+        let title = if no_nodes {
+            weir_text!("暂无可用节点", "No nodes available")
+        } else {
+            weir_text!("没有匹配的节点", "No matching nodes")
+        };
+        let hint = if no_nodes {
+            weir_text!(
+                "按 Ctrl+V 粘贴订阅链接或单条节点（纯本地解析）",
+                "Press Ctrl+V to paste a subscription URL or a node (parsed locally)"
+            )
+        } else {
+            weir_text!(
+                "换个地区、协议或更短的关键词试试。",
+                "Try another region, protocol, or a shorter keyword."
+            )
+        };
         v_flex()
             .size_full()
             .items_center()
@@ -287,21 +300,8 @@ impl ListDelegate for ProxiesDelegate {
                     .text_color(p.muted)
                     .child(Icon::new(IconName::Search)),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(p.fg)
-                    .child(weir_text!("没有匹配的节点", "No matching nodes")),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(p.muted)
-                    .child(weir_text!(
-                        "换个地区、协议或更短的关键词试试。",
-                        "Try another region, protocol, or a shorter keyword."
-                    )),
-            )
+            .child(div().text_size(px(13.)).text_color(p.fg).child(title))
+            .child(div().text_size(px(11.)).text_color(p.muted).child(hint))
     }
 }
 
@@ -398,209 +398,6 @@ impl WeirApp {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn open_node_sheet(
-        &mut self,
-        node_id: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(node) = self
-            .groups
-            .get(self.selected_group)
-            .and_then(|group| group.nodes.get(node_id))
-            .cloned()
-        else {
-            return;
-        };
-        let p = palette(self.dark);
-        let (latency, tested) = node.latency_state(self.snapshot.jitter as i32, self.test_shift());
-        let active = self
-            .groups
-            .get(self.selected_group)
-            .map(|group| group.active_node_id == node.id)
-            .unwrap_or(false);
-        let weak = cx.weak_entity();
-
-        window.open_sheet_at(Placement::Right, cx, move |sheet, _, _| {
-            let node = node.clone();
-            let p = p;
-            let weak = weak.clone();
-            let node_id = node_id;
-            let latency_str = latency_text(latency, tested);
-            let dot_color = latency_color(latency, tested, p);
-
-            let detail_row = move |label: &'static str, value: String, mono: bool| {
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(16.))
-                    .child(div().flex_shrink_0().w(px(92.)).child(caps_label(label, p)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_right()
-                            .text_size(px(12.5))
-                            .text_color(p.fg)
-                            .when(mono, |this| this.font_family(MONO_FAMILY))
-                            .truncate()
-                            .child(value),
-                    )
-            };
-
-            let head = v_flex()
-                .gap(px(6.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .w(px(42.))
-                                .flex()
-                                .items_center()
-                                .child(region_badge(node.region.as_str(), active, p)),
-                        )
-                        .child(status_dot(dot_color, 5.5))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(if active { p.fg } else { p.muted })
-                                .child(if active {
-                                    weir_text!("当前节点", "Current node")
-                                } else {
-                                    weir_text!("可用节点", "Available node")
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.fg)
-                        .child(node.name.clone()),
-                )
-                .child(mono_label(node.code.clone(), p.muted));
-
-            let footer = h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    Button::new("sheet-close")
-                        .small()
-                        .ghost()
-                        .label(weir_text!("关闭", "Close"))
-                        .on_click(|_, window, cx| window.close_sheet(cx)),
-                )
-                .child(if active {
-                    div()
-                        .text_size(px(11.))
-                        .text_color(p.muted)
-                        .child(weir_text!("当前正在使用", "Currently in use"))
-                        .into_any_element()
-                } else {
-                    Button::new("sheet-use")
-                        .primary()
-                        .label(weir_text!("使用此节点", "Use this node"))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak.update(cx, |app, cx| {
-                                app.select_node(node_id, window, cx);
-                            });
-                            window.close_sheet(cx);
-                        })
-                        .into_any_element()
-                });
-
-            sheet
-                .size(px(392.))
-                .title(sans_title(weir_text!("节点详情", "Node details"), 24., p.fg))
-                .child(
-                    v_flex()
-                        .size_full()
-                        .gap(px(18.))
-                        .pt(px(4.))
-                        .child(head)
-                        .child(div().w_full().h(px(1.)).bg(p.border))
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(12.))
-                                .child(detail_row(weir_text!("延迟", "Latency"), latency_str.clone(), true))
-                                .child(detail_row(weir_text!("协议", "Protocol"), node.protocol.to_string(), false))
-                                .child(detail_row(
-                                    weir_text!("传输", "Transport"),
-                                    if node.real {
-                                        format!(
-                                            weir_text!("{} · 经后台核心转发", "{} · relayed by core"),
-                                            node.protocol
-                                        )
-                                    } else if node.region == "US" {
-                                        "QUIC · TLS 1.3".to_string()
-                                    } else {
-                                        "TCP · TLS 1.3".to_string()
-                                    },
-                                    false,
-                                ))
-                                .child(detail_row(
-                                    weir_text!("服务器", "Server"),
-                                    if node.real {
-                                        weir_text!("定义于 profile.yaml", "Defined in profile.yaml")
-                                            .to_string()
-                                    } else {
-                                        format!("{}.node.weir.mock:443", node.code.to_lowercase())
-                                    },
-                                    true,
-                                ))
-                                .child(detail_row(
-                                    weir_text!("分组", "Group"),
-                                    if node.multiplier == "live" {
-                                        node.group.clone()
-                                    } else {
-                                        format!("{} · {}", node.group, node.multiplier)
-                                    },
-                                    false,
-                                ))
-                                .child(detail_row(
-                                    weir_text!("来源", "Source"),
-                                    if node.real {
-                                        weir_text!(
-                                            "实时后台核心 · profile.yaml",
-                                            "Live background core · profile.yaml"
-                                        )
-                                        .to_string()
-                                    } else {
-                                        weir_text!("演示数据 · --mock", "Demo data · --mock")
-                                            .to_string()
-                                    },
-                                    false,
-                                )),
-                        )
-                        .child(div().w_full().h(px(1.)).bg(p.border))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .child(if node.real {
-                                    weir_text!(
-                                        "节点来自正在运行的后台核心，分组切换与延迟数据均为实时值。",
-                                        "Nodes come from the running core; groups and latency are live."
-                                    )
-                                } else {
-                                    weir_text!(
-                                        "演示数据仅在 --mock 下启用，不代表真实流量。",
-                                        "Demo data only appears under --mock and is not real traffic."
-                                    )
-                                }),
-                        ),
-                )
-                .footer(footer)
-        });
     }
 
     pub(crate) fn render_proxies(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

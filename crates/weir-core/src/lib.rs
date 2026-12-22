@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 #[cfg(all(feature = "lang-zh", feature = "lang-en"))]
 compile_error!("features `lang-zh` and `lang-en` are mutually exclusive");
 #[cfg(not(any(feature = "lang-zh", feature = "lang-en")))]
@@ -14,8 +16,10 @@ pub mod config_pipeline;
 pub mod daemon;
 pub mod data_plane;
 mod delay_test;
+pub mod local_nodes;
 pub mod mcp;
 pub mod mihomo_api;
+pub mod node_detail;
 pub mod override_doc;
 pub mod override_store;
 pub mod probe;
@@ -26,3 +30,4 @@ pub mod sysproxy_guard;
 pub mod takeover;
 pub mod tray;
 pub mod tun;
+pub mod uwp;

@@ -112,6 +112,136 @@ pub(crate) enum ConsoleMsg {
     Exit(Option<i32>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutRun {
+    Direct,
+    Template,
+}
+
+pub(crate) struct ConsoleShortcut {
+    pub category: &'static str,
+    pub command: &'static str,
+    pub run: ShortcutRun,
+}
+
+pub(crate) const CONSOLE_SHORTCUTS: &[ConsoleShortcut] = &[
+    ConsoleShortcut {
+        category: weir_text!("体检", "Audit"),
+        command: "weir audit",
+        run: ShortcutRun::Direct,
+    },
+    ConsoleShortcut {
+        category: weir_text!("设置", "Settings"),
+        command: "weir settings list",
+        run: ShortcutRun::Direct,
+    },
+    ConsoleShortcut {
+        category: weir_text!("设置", "Settings"),
+        command: "weir settings set log_level info",
+        run: ShortcutRun::Template,
+    },
+    ConsoleShortcut {
+        category: weir_text!("设置", "Settings"),
+        command: "weir settings set speed_test_concurrency 16",
+        run: ShortcutRun::Template,
+    },
+    ConsoleShortcut {
+        category: weir_text!("规则与覆写", "Rules & override"),
+        command: "weir rule list --effective",
+        run: ShortcutRun::Direct,
+    },
+    ConsoleShortcut {
+        category: weir_text!("规则与覆写", "Rules & override"),
+        command: "weir override diff",
+        run: ShortcutRun::Direct,
+    },
+    ConsoleShortcut {
+        category: weir_text!("规则与覆写", "Rules & override"),
+        command: "weir override validate",
+        run: ShortcutRun::Direct,
+    },
+    ConsoleShortcut {
+        category: weir_text!("规则与覆写", "Rules & override"),
+        command: "weir override rollback",
+        run: ShortcutRun::Template,
+    },
+    ConsoleShortcut {
+        category: weir_text!("UWP 回环", "UWP loopback"),
+        command: "weir uwp list",
+        run: ShortcutRun::Direct,
+    },
+    ConsoleShortcut {
+        category: "Schema",
+        command: "weir schema",
+        run: ShortcutRun::Direct,
+    },
+];
+
+pub(crate) fn shortcut_args(command: &str) -> Option<Vec<String>> {
+    let args: Vec<&str> = match command {
+        "weir audit" => vec![
+            "audit",
+            "run",
+            "--checks",
+            "connectivity,dns,stun,ip",
+            "--json",
+            "--progress",
+        ],
+        "weir settings list" => vec!["settings", "list", "--json"],
+        "weir rule list --effective" => vec!["rule", "list", "--effective", "--json"],
+        "weir override diff" => vec!["override", "diff", "--json"],
+        "weir override validate" => vec!["override", "validate", "--json"],
+        "weir uwp list" => vec!["uwp", "list", "--json"],
+        "weir schema" => vec!["schema"],
+        _ => return None,
+    };
+    Some(args.into_iter().map(str::to_string).collect())
+}
+
+/// Parses a command template typed or filled by a shortcut chip. Arguments are
+/// passed to `weir.exe` as separate argv entries; shell metacharacters are never
+/// evaluated. Structured read/write commands get `--json` appended when absent.
+pub(crate) fn parse_console_command(input: &str) -> Result<Vec<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(weir_text!("命令为空", "Command is empty").to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '`' | ';' | '|' | '&' | '>' | '<'))
+    {
+        return Err(weir_text!(
+            "命令包含不支持的Shell元字符",
+            "Command contains unsupported shell metacharacters"
+        )
+        .to_string());
+    }
+    let mut tokens: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    if tokens.len() > 32 || tokens.iter().any(|token| token.chars().count() > 240) {
+        return Err(weir_text!("命令过长", "Command is too long").to_string());
+    }
+    let first = tokens.first().map(String::as_str).unwrap_or("");
+    if matches!(first, "weir" | "weir.exe" | "WEIR" | "WEIR.EXE") {
+        tokens.remove(0);
+    } else if first == "audit" {
+        tokens.insert(0, "weir".to_string());
+        tokens.remove(0);
+    } else {
+        return Err(weir_text!("命令需以 weir 开头", "Command must start with `weir`").to_string());
+    }
+    if tokens.is_empty() {
+        return Err(weir_text!("缺少子命令", "Missing subcommand").to_string());
+    }
+    let needs_json = matches!(tokens[0].as_str(), "settings" | "rule" | "override" | "uwp");
+    if needs_json && !tokens.iter().any(|token| token == "--json") {
+        tokens.push("--json".to_string());
+    }
+    if tokens[0] == "audit" && tokens.len() == 1 {
+        tokens = shortcut_args("weir audit").unwrap_or(tokens);
+    }
+    Ok(tokens)
+}
+
 pub struct ConsoleState {
     pub(crate) module: ConsoleModule,
     pub(crate) audit_checks: [bool; 4],
@@ -119,6 +249,7 @@ pub struct ConsoleState {
     pub(crate) with_mcp: bool,
     pub(crate) dry_run: bool,
     pub(crate) sandbox: Option<String>,
+    pub(crate) command_draft: String,
     pub(crate) running: bool,
     pub(crate) lines: Vec<ConsoleLine>,
     pub(crate) scroll: ScrollHandle,
@@ -144,6 +275,7 @@ impl ConsoleState {
             with_mcp: true,
             dry_run: true,
             sandbox,
+            command_draft: String::new(),
             running: false,
             lines: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -514,6 +646,258 @@ pub(crate) fn summarize_result(value: &Value) -> Vec<(LineKind, String)> {
                 out.push((LineKind::Info, format!("  → {note}")));
             }
         }
+        "uwp.list" => {
+            let count = data["count"].as_u64().unwrap_or(0);
+            let exempt = data["exempt_count"].as_u64().unwrap_or(0);
+            let elevated = data["elevated"].as_bool().unwrap_or(false);
+            out.push((
+                LineKind::Summary,
+                format!(
+                    weir_text!(
+                        "■ UWP 回环 · {} 个应用 · {} 个已豁免 · elevated={}",
+                        "■ UWP loopback · {} apps · {} exempt · elevated={}"
+                    ),
+                    count, exempt, elevated
+                ),
+            ));
+            if let Some(apps) = data["apps"].as_array() {
+                for app in apps.iter().filter(|app| app["exempt"] == true).take(8) {
+                    out.push((
+                        LineKind::Info,
+                        format!(
+                            "  ● {} · {}",
+                            app["name"].as_str().unwrap_or(""),
+                            app["family"].as_str().unwrap_or("")
+                        ),
+                    ));
+                }
+            }
+            if !elevated {
+                out.push((
+                    LineKind::Warn,
+                    weir_text!(
+                        "  warning: 写入 UWP 豁免需要管理员进程（不自动弹 UAC）",
+                        "  warning: changing UWP exemptions requires an elevated process (no UAC prompt)"
+                    )
+                    .to_string(),
+                ));
+            }
+        }
+        "" if data.get("schema").is_some() && data.get("commands").is_some() => {
+            let commands = data["commands"].as_array().map(Vec::len).unwrap_or(0);
+            out.push((
+                LineKind::Summary,
+                format!(
+                    weir_text!("■ schema · {} 条命令", "■ schema · {} commands"),
+                    commands
+                ),
+            ));
+            out.push((
+                LineKind::Info,
+                format!(
+                    "  version: {} · build: {}",
+                    data["version"].as_str().unwrap_or("—"),
+                    data["build"]["channel"].as_str().unwrap_or("—")
+                ),
+            ));
+        }
+        "" if data["keys"].is_array() => {
+            let keys = data["keys"].as_array().cloned().unwrap_or_default();
+            out.push((
+                LineKind::Summary,
+                format!(
+                    weir_text!("■ settings · {} 项设置", "■ settings · {} keys"),
+                    keys.len()
+                ),
+            ));
+            for entry in keys {
+                let effect = entry["effect"].as_str().unwrap_or("");
+                let kind = match effect {
+                    "live" => LineKind::Pass,
+                    "core_restart" | "ui_restart" => LineKind::Warn,
+                    _ => LineKind::Output,
+                };
+                out.push((
+                    kind,
+                    format!(
+                        "  {} = {} · effect: {}",
+                        entry["key"].as_str().unwrap_or(""),
+                        compact(&entry["value"], 48),
+                        effect
+                    ),
+                ));
+            }
+        }
+        "" if data.get("key").is_some() && data.get("effect").is_some() => {
+            let key = data["key"].as_str().unwrap_or("");
+            let effect = data["effect"].as_str().unwrap_or("");
+            let kind = match effect {
+                "live" => LineKind::Pass,
+                "core_restart" | "ui_restart" => LineKind::Warn,
+                _ => LineKind::Output,
+            };
+            out.push((
+                LineKind::Summary,
+                format!(
+                    "■ settings · {} = {} · changed={}",
+                    key,
+                    compact(&data["value"], 60),
+                    data["changed"].as_bool().unwrap_or(false)
+                ),
+            ));
+            out.push((kind, format!("  effect: {effect}")));
+            out.push((
+                LineKind::Info,
+                format!(
+                    "  applied={} · restart_required={} · core_reload={}",
+                    data["applied"].as_bool().unwrap_or(false),
+                    data["restart_required"].as_bool().unwrap_or(false),
+                    compact(&data["core_reload"], 48)
+                ),
+            ));
+            if let Some(hint) = data["hint"].as_str() {
+                out.push((LineKind::Dim, format!("  hint: {hint}")));
+            }
+        }
+        "" if data.get("total").is_some()
+            && data["rules"].is_array()
+            && data.get("counts").is_some() =>
+        {
+            out.push((
+                LineKind::Summary,
+                format!(
+                    weir_text!(
+                        "■ rule list · {} 条生效规则 · prepend={} profile={} append={}",
+                        "■ rule list · {} effective rules · prepend={} profile={} append={}"
+                    ),
+                    data["total"].as_u64().unwrap_or(0),
+                    data["counts"]["prepend"].as_u64().unwrap_or(0),
+                    data["counts"]["profile"].as_u64().unwrap_or(0),
+                    data["counts"]["append"].as_u64().unwrap_or(0)
+                ),
+            ));
+            if let Some(rules) = data["rules"].as_array() {
+                for entry in rules.iter().take(12) {
+                    out.push((
+                        LineKind::Info,
+                        format!(
+                            "  [{:>02}] {:<8} {}",
+                            entry["index"].as_u64().unwrap_or(0),
+                            entry["origin"].as_str().unwrap_or(""),
+                            entry["rule"].as_str().unwrap_or("")
+                        ),
+                    ));
+                }
+            }
+            if let Some(disabled) = data["disabled_matched"].as_u64()
+                && disabled > 0
+            {
+                out.push((LineKind::Warn, format!("  disabled_matched: {disabled}")));
+            }
+            if let Some(unmatched) = data["unmatched_disable"].as_array()
+                && !unmatched.is_empty()
+            {
+                out.push((
+                    LineKind::Warn,
+                    format!(
+                        weir_text!(
+                            "  warnings: {} 条 disable 未命中任何规则",
+                            "  warnings: {} disable entries matched no rule"
+                        ),
+                        unmatched.len()
+                    ),
+                ));
+            }
+        }
+        "" if data.get("has_backup").is_some() && data.get("added").is_some() => {
+            out.push((
+                LineKind::Summary,
+                format!(
+                    weir_text!(
+                        "■ override diff · changed={} · backup={}",
+                        "■ override diff · changed={} · backup={}"
+                    ),
+                    data["changed"].as_bool().unwrap_or(false),
+                    data["has_backup"].as_bool().unwrap_or(false)
+                ),
+            ));
+            for key in ["added", "removed", "changed_keys"] {
+                if let Some(items) = data[key].as_array()
+                    && !items.is_empty()
+                {
+                    let joined: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                    let kind = if key == "changed_keys" {
+                        LineKind::Warn
+                    } else {
+                        LineKind::Info
+                    };
+                    out.push((kind, format!("  {key}: {}", joined.join(", "))));
+                }
+            }
+        }
+        "" if data.get("preflight").is_some() && data.get("valid").is_some() => {
+            let valid = data["valid"].as_bool().unwrap_or(false);
+            let mode = data["preflight"]["mode"].as_str().unwrap_or("—");
+            let duration = data["preflight"]["duration_ms"].as_u64().unwrap_or(0);
+            let warnings = data["warnings"].as_array().map(Vec::len).unwrap_or(0);
+            let action = data["action"]
+                .as_str()
+                .or_else(|| data["format"].as_str())
+                .unwrap_or("validate");
+            out.push((
+                if valid {
+                    LineKind::Summary
+                } else {
+                    LineKind::Fail
+                },
+                format!(
+                    "■ override {action} · valid={} · preflight={mode} {duration}ms",
+                    valid
+                ),
+            ));
+            if let Some(applied) = data["applied"].as_bool() {
+                out.push((
+                    LineKind::Info,
+                    format!(
+                        "  applied={} · changed={} · backup_written={} · reload={}",
+                        applied,
+                        data["changed"].as_bool().unwrap_or(false),
+                        data["backup_written"].as_bool().unwrap_or(false),
+                        data["reload"].as_str().unwrap_or("—")
+                    ),
+                ));
+            }
+            out.push((
+                if warnings == 0 {
+                    LineKind::Info
+                } else {
+                    LineKind::Warn
+                },
+                format!("  warnings: {warnings}"),
+            ));
+            if let Some(items) = data["warnings"].as_array() {
+                for warning in items.iter().take(6) {
+                    out.push((
+                        LineKind::Warn,
+                        format!(
+                            "  warning: {}",
+                            warning["message"]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| compact(warning, 160))
+                        ),
+                    ));
+                }
+            }
+            if let Some(items) = data["unmatched_disable"].as_array()
+                && !items.is_empty()
+            {
+                out.push((
+                    LineKind::Warn,
+                    format!("  unmatched_disable: {}", items.len()),
+                ));
+            }
+        }
         other => {
             if let Some(note) = data["note"].as_str() {
                 out.push((LineKind::Summary, format!("■ {other} · {note}")));
@@ -706,9 +1090,114 @@ impl WeirApp {
         let sandbox = self.console_sandbox.clone();
         self.console = Some(ConsoleState::new(sandbox));
         window.set_window_title(weir_text!("Weir 控制台", "Weir Console"));
+        self.focus_handle.focus(window, cx);
         tracing::info!(target: "weir::console", "CLI console view opened");
         self.sync_radial(cx);
         cx.notify();
+    }
+
+    pub(crate) fn run_console_shortcut(
+        &mut self,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(console) = self.console.as_ref() else {
+            return;
+        };
+        if console.running {
+            return;
+        }
+        if let Some(args) = shortcut_args(command) {
+            self.start_console_args(args, window, cx);
+            return;
+        }
+        if let Some(console) = self.console.as_mut() {
+            console.command_draft = command.to_string();
+            console.push_mini(format!("TEMPLATE · {command}"));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn execute_console_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(console) = self.console.as_ref() else {
+            return;
+        };
+        if console.running {
+            return;
+        }
+        let draft = console.command_draft.clone();
+        match parse_console_command(&draft) {
+            Ok(args) => {
+                self.start_console_args(args, window, cx);
+            }
+            Err(message) => {
+                if let Some(console) = self.console.as_mut() {
+                    console.push_line(LineKind::Fail, format!("■ {message}"));
+                    console.push_mini(format!("ERROR · {message}"));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn clear_console_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(console) = self.console.as_mut() {
+            console.command_draft.clear();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_console_command_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(console) = self.console.as_mut() else {
+            return false;
+        };
+        if console.running {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return false;
+        }
+        match key {
+            "backspace" => {
+                console.command_draft.pop();
+                cx.notify();
+                true
+            }
+            "enter" => {
+                self.execute_console_draft(window, cx);
+                true
+            }
+            "escape" => {
+                if console.command_draft.is_empty() {
+                    false
+                } else {
+                    console.command_draft.clear();
+                    cx.notify();
+                    true
+                }
+            }
+            _ => {
+                let Some(ch) = event.keystroke.key_char.as_deref() else {
+                    return false;
+                };
+                if ch.chars().any(|c| c.is_control())
+                    || console.command_draft.chars().count() >= 240
+                {
+                    return false;
+                }
+                console.command_draft.push_str(ch);
+                cx.notify();
+                true
+            }
+        }
     }
 
     pub(crate) fn close_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1002,6 +1491,119 @@ mod tests {
             lines
                 .iter()
                 .any(|(k, t)| *k == LineKind::Fail && t.contains("AGENT_READ_ONLY"))
+        );
+    }
+
+    #[test]
+    fn console_shortcuts_cover_five_categories_and_parse_templates() {
+        use super::{CONSOLE_SHORTCUTS, ShortcutRun, parse_console_command, shortcut_args};
+        let commands: Vec<&str> = CONSOLE_SHORTCUTS.iter().map(|item| item.command).collect();
+        for wanted in [
+            "weir audit",
+            "weir settings list",
+            "weir settings set log_level info",
+            "weir settings set speed_test_concurrency 16",
+            "weir rule list --effective",
+            "weir override diff",
+            "weir override validate",
+            "weir override rollback",
+            "weir uwp list",
+            "weir schema",
+        ] {
+            assert!(commands.contains(&wanted), "missing shortcut {wanted}");
+        }
+        let categories: std::collections::BTreeSet<&str> =
+            CONSOLE_SHORTCUTS.iter().map(|item| item.category).collect();
+        assert_eq!(categories.len(), 5);
+        assert_eq!(
+            CONSOLE_SHORTCUTS
+                .iter()
+                .filter(|item| item.run == ShortcutRun::Template)
+                .count(),
+            3
+        );
+        assert_eq!(
+            shortcut_args("weir settings list").unwrap(),
+            vec!["settings", "list", "--json"]
+        );
+        assert!(shortcut_args("weir settings set log_level info").is_none());
+        assert_eq!(
+            parse_console_command("weir settings set log_level info").unwrap(),
+            vec!["settings", "set", "log_level", "info", "--json"]
+        );
+        assert_eq!(
+            parse_console_command("weir uwp list --json").unwrap(),
+            vec!["uwp", "list", "--json"]
+        );
+        assert_eq!(
+            parse_console_command("weir schema").unwrap(),
+            vec!["schema"]
+        );
+        assert_eq!(
+            parse_console_command("weir audit").unwrap(),
+            shortcut_args("weir audit").unwrap()
+        );
+        assert!(parse_console_command("").is_err());
+        assert!(parse_console_command("rm -rf /").is_err());
+        assert!(parse_console_command("weir settings list; whoami").is_err());
+    }
+
+    #[test]
+    fn summarize_highlights_effect_warnings_and_error_codes() {
+        let live = parse(
+            r#"{"ok":true,"data":{"key":"speed_test_concurrency","value":16,"changed":true,"effect":"live","applied":true,"restart_required":false,"core_reload":null,"hint":"Applied immediately."}}"#,
+        );
+        let lines = summarize_result(&live);
+        assert!(
+            lines
+                .iter()
+                .any(|(k, t)| *k == LineKind::Pass && t.contains("effect: live"))
+        );
+        let core = parse(
+            r#"{"ok":true,"data":{"key":"log_level","value":"info","changed":true,"effect":"core_restart","applied":true,"restart_required":false,"core_reload":"hot_reloaded","hint":"Applied immediately."}}"#,
+        );
+        assert!(
+            summarize_result(&core)
+                .iter()
+                .any(|(k, t)| *k == LineKind::Warn && t.contains("effect: core_restart"))
+        );
+        let validation = parse(
+            r#"{"ok":true,"data":{"valid":true,"format":"structured","preflight":{"mode":"mihomo_t","duration_ms":42,"valid":true,"issue":null},"warnings":[{"rule":"DOMAIN,x,Ghost","target":"Ghost","message":"rule target Ghost not found"}],"unmatched_disable":["DOMAIN,gone.test,DIRECT"],"summary":{}}}"#,
+        );
+        let lines = summarize_result(&validation);
+        assert!(
+            lines
+                .iter()
+                .any(|(_, t)| t.contains("preflight=mihomo_t 42ms"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(k, t)| *k == LineKind::Warn && t.contains("warnings: 1"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(k, t)| *k == LineKind::Warn && t.contains("rule target Ghost"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(k, t)| *k == LineKind::Warn && t.contains("unmatched_disable: 1"))
+        );
+        let uwp = parse(
+            r#"{"ok":true,"data":{"kind":"uwp.list","elevated":true,"count":1,"exempt_count":1,"apps":[{"name":"Microsoft.WindowsStore","family":"Microsoft.WindowsStore_8wekyb3d8bbwe","sid":"S-1-15-2-1","exempt":true}]}}"#,
+        );
+        let lines = summarize_result(&uwp);
+        assert!(
+            lines
+                .iter()
+                .any(|(_, t)| t.contains("UWP loopback") || t.contains("UWP 回环"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(_, t)| t.contains("Microsoft.WindowsStore"))
         );
     }
 

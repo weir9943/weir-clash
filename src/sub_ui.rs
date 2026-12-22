@@ -13,14 +13,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use weir_contract::{
-    SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage, register_redacted_url, weir_text,
-};
+use weir_contract::{SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage, weir_text};
 
 use crate::app::WeirApp;
 use crate::bridge::BridgeCommand;
 use crate::theme::{MONO_FAMILY, Palette, palette};
 use crate::widgets::{flat_card, sans_title};
+
+pub(crate) fn subscription_onboarding_needed(
+    mock_mode: bool,
+    has_supervisor: bool,
+    has_profile: bool,
+    entries_empty: bool,
+    skipped: bool,
+) -> bool {
+    !mock_mode && has_supervisor && !has_profile && entries_empty && !skipped
+}
 
 pub(crate) fn format_bytes(value: u64) -> String {
     if value == 0 {
@@ -78,14 +86,26 @@ impl WeirApp {
     }
 
     pub(crate) fn needs_subscription_onboarding(&self) -> bool {
-        if self.mock_mode {
-            return false;
-        }
         let Some(supervisor) = self.supervisor.as_ref() else {
             return false;
         };
         let subs = &supervisor.subscriptions;
-        !subs.has_profile && subs.entries.is_empty()
+        subscription_onboarding_needed(
+            self.mock_mode,
+            true,
+            subs.has_profile,
+            subs.entries.is_empty(),
+            self.prefs.onboarding_skipped,
+        )
+    }
+
+    pub(crate) fn skip_onboarding(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs.onboarding_skipped {
+            self.prefs.onboarding_skipped = true;
+            self.prefs.save();
+            tracing::info!(target: "weir::subscription", "onboarding skipped");
+        }
+        cx.notify();
     }
 
     pub(crate) fn add_subscription_from_input(
@@ -93,26 +113,8 @@ impl WeirApp {
         source: Entity<InputState>,
         cx: &mut Context<Self>,
     ) {
-        let url = source.read(cx).value().trim().to_string();
-        if url.is_empty() {
-            self.tun_notice = None;
-            self.tun_error =
-                Some(weir_text!("请输入订阅链接", "Enter a subscription URL").to_string());
-            cx.notify();
-            return;
-        }
-        register_redacted_url(&url);
-        self.tun_error = None;
-        self.tun_notice = Some(
-            weir_text!(
-                "正在拉取并校验订阅…",
-                "Fetching and validating subscription…"
-            )
-            .to_string(),
-        );
-        self.bridge
-            .send(BridgeCommand::SubscriptionAdd { url, name: None });
-        cx.notify();
+        let raw = source.read(cx).value().trim().to_string();
+        self.smart_import_from_text(&raw, cx);
     }
 
     pub(crate) fn import_subscription_file(&mut self, cx: &mut Context<Self>) {
@@ -205,6 +207,7 @@ impl WeirApp {
     ) -> AnyElement {
         let weak = cx.weak_entity();
         let weak_pick = cx.weak_entity();
+        let weak_skip = cx.weak_entity();
         let busy = self.subscription_snapshot().busy;
         let input = self.onboarding_url_input.clone();
         let pad_x = if compact { 28. } else { 48. };
@@ -232,8 +235,8 @@ impl WeirApp {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.muted)
                             .child(weir_text!(
-                                "首次使用 · 导入订阅",
-                                "GET STARTED · IMPORT A SUBSCRIPTION"
+                                "首次使用 · 导入订阅或节点",
+                                "GET STARTED · IMPORT A SUBSCRIPTION OR NODE"
                             )),
                     )
                     .child(sans_title(
@@ -247,8 +250,8 @@ impl WeirApp {
                             .line_height(px(20.))
                             .text_color(p.muted)
                             .child(weir_text!(
-                                "粘贴订阅链接或选择本地 YAML。校验前会自动跳过损坏节点，失败时保留上一份可用配置。",
-                                "Paste a subscription URL or pick a local YAML. Corrupt nodes are skipped, and the last-good profile is kept on failure."
+                                "粘贴订阅链接、节点 URI（vless、vmess、trojan、ss、hysteria2、tuic、anytls）或本地 YAML；纯本地解析，失败时保留上一份可用配置。",
+                                "Paste a subscription URL, node URIs (vless, vmess, trojan, ss, hysteria2, tuic, anytls), or a local YAML. Parsed locally; failed checks keep the last-good profile."
                             )),
                     )
                     .child(
@@ -262,7 +265,10 @@ impl WeirApp {
                                     Input::new(&input)
                                         .w_full()
                                         .h(px(36.))
-                                        .aria_label(weir_text!("订阅链接", "Subscription URL")),
+                                        .aria_label(weir_text!(
+                                            "订阅链接或节点",
+                                            "Subscription URL or node"
+                                        )),
                                 ),
                             )
                             .child(
@@ -326,13 +332,27 @@ impl WeirApp {
             .child(
                 h_flex()
                     .w_full()
-                    .items_start()
+                    .items_center()
                     .justify_between()
                     .child(sans_title(
                         weir_text!("概览", "Overview"),
                         if compact { 32. } else { 40. },
                         p.fg,
-                    )),
+                    ))
+                    .child(
+                        Button::new("onboarding-skip")
+                            .ghost()
+                            .small()
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .label(weir_text!("跳过，先进入", "Skip for now"))
+                            .on_click(move |_, _window, cx| {
+                                let _ = weak_skip.update(cx, |app, cx| {
+                                    app.skip_onboarding(cx);
+                                });
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -555,7 +575,11 @@ fn subscription_entry_card(
                     .text_color(p.muted)
                     .truncate()
                     .child(if entry.host.is_empty() {
-                        weir_text!("本地 YAML 文件", "Local YAML file").to_string()
+                        if entry.id == "local-nodes" {
+                            weir_text!("本地自建节点", "Local self-built nodes").to_string()
+                        } else {
+                            weir_text!("本地 YAML 文件", "Local YAML file").to_string()
+                        }
                     } else {
                         entry.host.clone()
                     }),
@@ -698,4 +722,32 @@ fn subscription_entry_card(
         );
     }
     card.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subscription_onboarding_needed;
+
+    #[test]
+    fn onboarding_is_bypassed_when_skipped_profile_present_or_mock() {
+        assert!(subscription_onboarding_needed(
+            false, true, false, true, false
+        ));
+        assert!(
+            !subscription_onboarding_needed(false, true, false, true, true),
+            "persisted skip keeps the user out of the onboarding lock"
+        );
+        assert!(!subscription_onboarding_needed(
+            false, true, true, true, false
+        ));
+        assert!(!subscription_onboarding_needed(
+            false, true, false, false, false
+        ));
+        assert!(!subscription_onboarding_needed(
+            true, true, false, true, false
+        ));
+        assert!(!subscription_onboarding_needed(
+            false, false, false, true, false
+        ));
+    }
 }

@@ -15,6 +15,8 @@ use serde_json::Value;
 pub mod autostart;
 pub mod build_info;
 pub mod config_schema;
+pub mod local_nodes;
+pub mod node_detail;
 
 pub const CONTRACT_VERSION: u32 = 1;
 pub const DEFAULT_CONTROL_PORT: u16 = 47811;

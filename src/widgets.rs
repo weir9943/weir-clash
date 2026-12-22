@@ -41,16 +41,35 @@ pub fn latency_text(latency: Option<u16>, tested: bool) -> String {
     }
 }
 
-pub fn latency_color(latency: Option<u16>, tested: bool, p: Palette) -> Hsla {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatencyTier {
+    Untested,
+    Good,
+    Elevated,
+    Bad,
+}
+
+/// Three calibrated thresholds shared by the node list and node details:
+/// `< 200 ms` good, `200..=600 ms` elevated but usable (never red), and
+/// `> 600 ms` or timeout/error bad.
+pub fn latency_tier(latency: Option<u16>, tested: bool) -> LatencyTier {
     if !tested {
-        p.faint
-    } else {
-        match latency {
-            None => p.red,
-            Some(ms) if ms < 80 => p.green,
-            Some(ms) if ms < 170 => p.amber,
-            Some(_) => p.red,
-        }
+        return LatencyTier::Untested;
+    }
+    match latency {
+        None => LatencyTier::Bad,
+        Some(ms) if ms < 200 => LatencyTier::Good,
+        Some(ms) if ms <= 600 => LatencyTier::Elevated,
+        Some(_) => LatencyTier::Bad,
+    }
+}
+
+pub fn latency_color(latency: Option<u16>, tested: bool, p: Palette) -> Hsla {
+    match latency_tier(latency, tested) {
+        LatencyTier::Untested => p.faint,
+        LatencyTier::Good => p.green,
+        LatencyTier::Elevated => p.amber,
+        LatencyTier::Bad => p.red,
     }
 }
 
@@ -786,14 +805,6 @@ fn paint_radial(
     }
 }
 
-pub fn mono_label(text: impl Into<SharedString>, color: Hsla) -> Div {
-    div()
-        .font_family(MONO_FAMILY)
-        .text_size(px(11.))
-        .text_color(color)
-        .child(text.into())
-}
-
 #[allow(dead_code)]
 pub fn sans_label(text: impl Into<SharedString>, color: Hsla) -> Div {
     div()
@@ -1122,5 +1133,31 @@ mod tests {
         assert!(settled.effective_pulse().is_none());
         let no_pulse = visual(RadialBaseState::CoreReady, false, None);
         assert!(no_pulse.effective_pulse().is_none());
+    }
+}
+
+#[cfg(test)]
+mod latency_threshold_tests {
+    use super::{LatencyTier, latency_color, latency_tier};
+    use crate::theme::palette;
+
+    #[test]
+    fn latency_tiers_follow_calibrated_thresholds() {
+        assert_eq!(latency_tier(None, false), LatencyTier::Untested);
+        assert_eq!(latency_tier(None, true), LatencyTier::Bad);
+        assert_eq!(latency_tier(Some(0), true), LatencyTier::Good);
+        assert_eq!(latency_tier(Some(199), true), LatencyTier::Good);
+        assert_eq!(latency_tier(Some(200), true), LatencyTier::Elevated);
+        assert_eq!(latency_tier(Some(320), true), LatencyTier::Elevated);
+        assert_eq!(latency_tier(Some(600), true), LatencyTier::Elevated);
+        assert_eq!(latency_tier(Some(601), true), LatencyTier::Bad);
+        let p = palette(false);
+        assert_eq!(latency_color(Some(199), true, p), p.green);
+        assert_eq!(latency_color(Some(200), true, p), p.amber);
+        assert_eq!(latency_color(Some(600), true, p), p.amber);
+        assert_ne!(latency_color(Some(600), true, p), p.red);
+        assert_eq!(latency_color(Some(601), true, p), p.red);
+        assert_eq!(latency_color(None, true, p), p.red);
+        assert_eq!(latency_color(None, false, p), p.faint);
     }
 }

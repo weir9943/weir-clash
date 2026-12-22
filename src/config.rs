@@ -427,6 +427,18 @@ impl WeirApp {
         });
     }
 
+    pub(crate) fn open_config_dir(&mut self) {
+        if self.mock_mode {
+            tracing::info!(target: "weir::shell", "demo preview skips opening the config folder");
+            return;
+        }
+        let dir = PathBuf::from(&self.config.override_path)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::config::runtime_home);
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    }
+
     pub(crate) fn open_config_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mock_mode {
             window.push_notification(

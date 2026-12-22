@@ -54,9 +54,11 @@ fn main() {
         "preview" => "preview",
         _ => "dev",
     };
-    // Preview tags (vX.Y.Z-preview.N) keep the exact Cargo.toml version string;
-    // only local/dev builds get the `-dev-<count>` suffix.
+    // Preview tags (vX.Y.Z-preview.N) and stable tags keep the exact
+    // Cargo.toml version string. Only local/dev builds get a `-dev-<count>`
+    // suffix, applied to the core version so `-preview.1-dev-0` never stacks.
     let is_dev = channel == "dev";
+    let feedback_enabled = channel != "stable";
 
     let git = probe_git(&root);
     let commit_hash = env::var("WEIR_BUILD_COMMIT")
@@ -104,6 +106,7 @@ fn main() {
 pub const BASE_VERSION: &str = {base_version:?};\n\
 pub const BUILD_CHANNEL: &str = {channel:?};\n\
 pub const IS_DEV_BUILD: bool = {is_dev};\n\
+pub const FEEDBACK_ENABLED: bool = {feedback_enabled};\n\
 pub const DISPLAY_VERSION: &str = {display_version:?};\n\
 pub const COMMIT_HASH: &str = {commit_hash:?};\n\
 pub const COMMIT_DIRTY: bool = {commit_dirty};\n\
@@ -203,7 +206,8 @@ fn parse_bool(value: &str) -> Option<bool> {
 
 pub fn format_display_version(base: &str, is_dev: bool, commit_count: u64) -> String {
     if is_dev {
-        format!("{base}-dev-{commit_count}")
+        let core = base.split(['-', '+']).next().unwrap_or(base);
+        format!("{core}-dev-{commit_count}")
     } else {
         base.to_string()
     }

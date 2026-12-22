@@ -428,6 +428,13 @@ impl SubscriptionManager {
         let was_active = self.store.active_id == id;
         self.store.entries.remove(pos);
         let _ = fs::remove_file(saved_path(&self.paths.home, id));
+        if id == "local-nodes" {
+            let _ = fs::remove_file(
+                self.paths
+                    .home
+                    .join(weir_contract::local_nodes::LOCAL_NODES_STORE_FILE),
+            );
+        }
         if !was_active {
             let _ = save_store(&self.paths.home, &self.store);
             return Ok(None);
@@ -491,6 +498,60 @@ impl SubscriptionManager {
             name.trim().to_string()
         };
         let _ = write_saved(&self.paths.home, &id, &cleaned.yaml);
+        if let Some(entry) = self.store.entries.iter_mut().find(|e| e.id == id) {
+            entry.name = entry_name;
+            entry.updated_at = now.clone();
+            entry.last_attempt_at = now;
+            entry.last_error.clear();
+            entry.last_success_unix = now_unix();
+            entry.skipped_nodes = cleaned.skipped_count();
+            entry.total_nodes = cleaned.total_proxies as u32;
+            entry.url.clear();
+        } else {
+            self.store.entries.push(StoredSubscription {
+                id: id.clone(),
+                name: entry_name,
+                url: String::new(),
+                auto_update: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                last_attempt_at: now,
+                last_error: String::new(),
+                last_success_unix: now_unix(),
+                skipped_nodes: cleaned.skipped_count(),
+                total_nodes: cleaned.total_proxies as u32,
+                usage: SubscriptionUsage::default(),
+            });
+        }
+        self.store.active_id = id;
+        self.last_notice = skipped_notice(cleaned.skipped_count(), cleaned.total_proxies as u32);
+        self.last_notice_error = false;
+        save_store(&self.paths.home, &self.store)
+    }
+
+    /// Cleans and validates a locally generated self-built node profile. DNS
+    /// stays because the document is generated in-process, never downloaded.
+    pub fn prepare_local_nodes(&self, raw_yaml: &str) -> Result<CleanOutcome, String> {
+        clean_local_nodes_profile(raw_yaml)
+    }
+
+    /// Persists the unified Local Nodes entry under a stable id so every
+    /// subsequent paste updates the same saved profile and entry.
+    pub fn commit_local_nodes(
+        &mut self,
+        name: &str,
+        cleaned: &CleanOutcome,
+        nodes: &[serde_json::Value],
+    ) -> Result<(), String> {
+        let now = timestamp();
+        let id = "local-nodes".to_string();
+        let entry_name = if name.trim().is_empty() {
+            weir_text!("我的自建", "Local Nodes").to_string()
+        } else {
+            name.trim().to_string()
+        };
+        write_saved(&self.paths.home, &id, &cleaned.yaml).map_err(|err| err.to_string())?;
+        crate::local_nodes::save_nodes(&self.paths.home, nodes)?;
         if let Some(entry) = self.store.entries.iter_mut().find(|e| e.id == id) {
             entry.name = entry_name;
             entry.updated_at = now.clone();
@@ -1192,11 +1253,17 @@ fn sanitize_provider_section(
     }
 }
 
-fn strip_remote_top_level(root: &mut serde_yaml::Mapping, warnings: &mut Vec<String>) {
+fn strip_remote_top_level(
+    root: &mut serde_yaml::Mapping,
+    warnings: &mut Vec<String>,
+    allow_dns: bool,
+) {
     let keys: Vec<YamlValue> = root.keys().cloned().collect();
     for key in keys {
         let name = key.as_str().map(str::to_string).unwrap_or_default();
-        if !REMOTE_TOP_LEVEL_KEYS.contains(&name.as_str()) {
+        let allowed =
+            REMOTE_TOP_LEVEL_KEYS.contains(&name.as_str()) || (allow_dns && name == "dns");
+        if !allowed {
             root.remove(&key);
             if !name.is_empty() {
                 warnings.push(format!("stripped remote top-level key `{name}`"));
@@ -1212,6 +1279,16 @@ fn strip_remote_top_level(root: &mut serde_yaml::Mapping, warnings: &mut Vec<Str
 /// Tolerant cleaning before `mihomo -t`: strips unsafe remote top-level keys,
 /// sanitizes providers and removes dangling proxy-group references.
 pub fn clean_subscription(raw: &str) -> Result<CleanOutcome, String> {
+    clean_subscription_with(raw, false)
+}
+
+/// Cleaning for the in-process generated self-built node profile: identical
+/// proxy/group sanitizing, but the clean DNS template is retained.
+pub fn clean_local_nodes_profile(raw: &str) -> Result<CleanOutcome, String> {
+    clean_subscription_with(raw, true)
+}
+
+fn clean_subscription_with(raw: &str, allow_dns: bool) -> Result<CleanOutcome, String> {
     yaml_precheck(raw)?;
     let mut doc: YamlValue = serde_yaml::from_str(raw).map_err(|_| {
         weir_text!(
@@ -1236,7 +1313,7 @@ pub fn clean_subscription(raw: &str) -> Result<CleanOutcome, String> {
         )
         .to_string());
     };
-    strip_remote_top_level(root, &mut warnings);
+    strip_remote_top_level(root, &mut warnings, allow_dns);
     let Some(proxies_value) = root.get_mut(yaml_key("proxies")) else {
         return Err(weir_text!(
             "订阅缺少 proxies 节点列表",

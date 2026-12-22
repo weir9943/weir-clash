@@ -53,6 +53,14 @@ mod view;
 pub use settings::{LaunchOptions, SettingsState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisibilityEffect {
+    IgnoreWarmup,
+    Pause,
+    Resume,
+    Unchanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TakeoverMemory {
     SystemProxy,
     Tun,
@@ -256,6 +264,8 @@ pub struct WeirApp {
     delay_results_cache: std::collections::BTreeMap<String, Option<u16>>,
     pub(crate) testing_generation: Option<u64>,
     pub(crate) autostart_pending: bool,
+    pub(crate) autostart_probe_requested: bool,
+    pub(crate) autostart_status: Option<weir_contract::autostart::AutostartStatus>,
     window_presented: bool,
     seen_visible: bool,
     first_frame_rendered: bool,
@@ -270,6 +280,7 @@ pub struct WeirApp {
     pub(crate) update_available: Option<String>,
     pub(crate) update_status: String,
     pub(crate) update_last_check: String,
+    pub(crate) update_checking: bool,
     pub(crate) rollback_notice: Option<String>,
     updater_rx: Receiver<UpdaterEvent>,
     pub(crate) test_start_tick: u64,
@@ -310,10 +321,21 @@ pub struct WeirApp {
     pub(crate) onboarding_url_input: Entity<InputState>,
     pub(crate) subscription_url_input: Entity<InputState>,
     pub(crate) whitelist_path_input: Entity<InputState>,
+    pub(crate) pending_import: Option<crate::local_import::PendingImport>,
+    pub(crate) import_notice: Option<String>,
     pub(crate) running_apps: Vec<RunningApp>,
     pub(crate) whitelist_pending_view: Option<AppWhitelistSnapshot>,
+    pub(crate) node_detail: Option<weir_contract::node_detail::NodeDetail>,
+    pub(crate) node_detail_revealed: bool,
+    pub(crate) node_detail_loading: bool,
+    pub(crate) node_detail_error: Option<String>,
+    pub(crate) node_detail_target: Option<(String, String)>,
+    pub(crate) node_detail_copied: bool,
+    pub(crate) uwp: crate::uwp_ui::UwpUiState,
+    pub(crate) uwp_search: Entity<InputState>,
     last_subscription_notice: String,
     last_subscription_busy: bool,
+    pub(crate) pending_profile_notice_seq: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -459,20 +481,26 @@ impl WeirApp {
         });
         let onboarding_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(weir_text!(
-                "粘贴订阅链接（https://…）",
-                "Paste subscription URL (https://…)"
+                "粘贴订阅链接、节点 URI 或 YAML…",
+                "Paste subscription URL, node URI, or YAML…"
             ))
         });
         let subscription_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(weir_text!(
-                "粘贴新的订阅链接…",
-                "Paste a new subscription URL…"
+                "粘贴订阅链接或节点 URI…",
+                "Paste subscription URL or node URI…"
             ))
         });
         let whitelist_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(weir_text!(
                 "输入应用名、.exe 或目录路径…",
                 "App name, .exe or folder path…"
+            ))
+        });
+        let uwp_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(weir_text!(
+                "搜索 UWP 应用名、包族或 SID…",
+                "Search UWP name, family, or SID…"
             ))
         });
 
@@ -535,6 +563,18 @@ impl WeirApp {
                 if matches!(event, InputEvent::Change) {
                     this.feedback_copied = false;
                     this.feedback_status = None;
+                    cx.notify();
+                }
+            },
+        ));
+
+        let uwp_search_source = uwp_search.clone();
+        subscriptions.push(cx.subscribe_in(
+            &uwp_search,
+            window,
+            move |this: &mut WeirApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.uwp.query = uwp_search_source.read(cx).value().to_string();
                     cx.notify();
                 }
             },
@@ -604,6 +644,8 @@ impl WeirApp {
             delay_results_cache: std::collections::BTreeMap::new(),
             testing_generation: None,
             autostart_pending: false,
+            autostart_probe_requested: false,
+            autostart_status: None,
             window_presented: false,
             seen_visible: false,
             first_frame_rendered: false,
@@ -618,6 +660,7 @@ impl WeirApp {
             update_available: None,
             update_status: String::new(),
             update_last_check: String::new(),
+            update_checking: false,
             rollback_notice: launch.rollback_notice,
             updater_rx: spawn_update_loop(
                 crate::config::runtime_home(),
@@ -666,27 +709,43 @@ impl WeirApp {
             onboarding_url_input,
             subscription_url_input,
             whitelist_path_input,
+            pending_import: None,
+            import_notice: None,
             running_apps: Vec::new(),
             whitelist_pending_view: None,
+            node_detail: None,
+            node_detail_revealed: false,
+            node_detail_loading: false,
+            node_detail_error: None,
+            node_detail_target: None,
+            node_detail_copied: false,
+            uwp: crate::uwp_ui::UwpUiState::default(),
+            uwp_search,
             last_subscription_notice: String::new(),
             last_subscription_busy: false,
+            pending_profile_notice_seq: None,
             _subscriptions: subscriptions,
         };
-        app.spawn_autostart_probe();
+        if WeirApp::startup_autostart_probe_needed(app.mock_mode, app.settings.autostart_mode) {
+            app.spawn_autostart_probe(cx);
+        }
         app.sync_radial(cx);
         let loop_started = Instant::now();
 
         cx.spawn(async move |this, cx| {
             loop {
-                let tick_ms = if loop_started.elapsed() < Duration::from_millis(1500) {
-                    25
-                } else {
-                    200
-                };
-                smol::Timer::after(Duration::from_millis(tick_ms)).await;
                 if task_paused.load(Ordering::Relaxed) {
                     // Hidden/minimized: park this task until the window is visible again.
                     let _ = resume_rx.recv().await;
+                } else {
+                    let tick_ms = if loop_started.elapsed() < Duration::from_millis(1500) {
+                        25
+                    } else {
+                        200
+                    };
+                    smol::Timer::after(Duration::from_millis(tick_ms)).await;
+                }
+                if task_paused.load(Ordering::Relaxed) {
                     continue;
                 }
                 let updated = this.update(cx, |app, cx| {
@@ -722,6 +781,14 @@ impl WeirApp {
                             }
                             BridgeEvent::ActionResult { op, ok, message } => {
                                 app.apply_bridge_action(op, ok, message, cx);
+                            }
+                            BridgeEvent::Data {
+                                op,
+                                ok,
+                                data,
+                                message,
+                            } => {
+                                app.apply_bridge_data(op, ok, data, message, cx);
                             }
                         }
                     }
@@ -944,21 +1011,42 @@ impl WeirApp {
         }
     }
 
+    /// Pure visibility transition used by the pause/resume state machine.
+    pub(crate) fn visibility_effect(
+        seen_visible: bool,
+        window_paused: bool,
+        visible: bool,
+    ) -> VisibilityEffect {
+        if !visible && !seen_visible {
+            // Initial hidden-window warm-up keeps polling for the first snapshot.
+            return VisibilityEffect::IgnoreWarmup;
+        }
+        match (window_paused, !visible) {
+            (false, true) => VisibilityEffect::Pause,
+            (true, false) => VisibilityEffect::Resume,
+            _ => VisibilityEffect::Unchanged,
+        }
+    }
+
     /// Window became hidden or visible again.
     pub(crate) fn set_window_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let effect = Self::visibility_effect(self.seen_visible, self.window_paused, visible);
         if visible {
             self.seen_visible = true;
-        } else if !self.seen_visible {
-            // Initial hidden-window warm-up keeps polling for the first snapshot.
+        }
+        if matches!(
+            effect,
+            VisibilityEffect::IgnoreWarmup | VisibilityEffect::Unchanged
+        ) {
             return;
         }
-        if visible == !self.window_paused {
-            return;
-        }
-        self.window_paused = !visible;
-        self.paused_flag.store(!visible, Ordering::Relaxed);
-        self.bridge.set_visible(visible);
-        if visible {
+        let pause = effect == VisibilityEffect::Pause;
+        self.window_paused = pause;
+        self.paused_flag.store(pause, Ordering::Relaxed);
+        self.bridge.set_visible(!pause);
+        if !pause {
+            // Wakes the parked shell loop immediately so the restored frame
+            // processes fresh bridge events without waiting for the next tick.
             let _ = self.resume_tx.try_send(());
         }
         tracing::info!(
@@ -968,7 +1056,7 @@ impl WeirApp {
             self.window_paused
         );
         self.sync_radial(cx);
-        if visible {
+        if !pause {
             cx.notify();
         }
     }
@@ -1067,6 +1155,21 @@ impl WeirApp {
         );
         self.bridge.send(BridgeCommand::UninstallTunService);
         cx.notify();
+    }
+
+    fn apply_bridge_data(
+        &mut self,
+        op: &'static str,
+        ok: bool,
+        data: serde_json::Value,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if op == "node_detail" {
+            self.apply_node_detail_event(ok, data, message, cx);
+        } else {
+            self.apply_uwp_event(op, ok, data, message, cx);
+        }
     }
 
     fn apply_bridge_action(
@@ -1218,8 +1321,10 @@ impl WeirApp {
             "subscription_add"
             | "subscription_import_yaml"
             | "subscription_select"
-            | "subscription_delete" => {
+            | "subscription_delete"
+            | "local_nodes_import" => {
                 if !ok {
+                    self.pending_profile_notice_seq = None;
                     self.tun_notice = None;
                     self.tun_error = Some(message);
                     cx.notify();
@@ -1331,17 +1436,32 @@ impl WeirApp {
             let subs = &supervisor.subscriptions;
             let became_idle = self.last_subscription_busy && !subs.busy;
             self.last_subscription_busy = subs.busy;
-            if (!subs.last_notice.is_empty()
-                && (subs.last_notice != self.last_subscription_notice || became_idle))
-                || (subs.last_notice_error && subs.last_notice != self.last_subscription_notice)
-            {
+            let notice_changed = subs.last_notice != self.last_subscription_notice;
+            if notice_changed || became_idle {
                 self.last_subscription_notice = subs.last_notice.clone();
-                if subs.last_notice_error {
-                    self.tun_notice = None;
-                    self.tun_error = Some(subs.last_notice.clone());
-                } else {
-                    self.tun_error = None;
-                    self.tun_notice = Some(subs.last_notice.clone());
+                if notice_changed && !subs.last_notice.is_empty() {
+                    if subs.last_notice_error {
+                        self.tun_notice = None;
+                        self.tun_error = Some(subs.last_notice.clone());
+                    } else {
+                        self.tun_error = None;
+                        self.tun_notice = Some(subs.last_notice.clone());
+                    }
+                }
+            }
+            if let Some(base_seq) = self.pending_profile_notice_seq
+                && supervisor.config.seq != base_seq
+            {
+                self.pending_profile_notice_seq = None;
+                if !subs.last_notice.is_empty() {
+                    if subs.last_notice_error {
+                        self.tun_notice = None;
+                        self.tun_error = Some(subs.last_notice.clone());
+                    } else {
+                        self.tun_error = None;
+                        self.tun_notice = Some(subs.last_notice.clone());
+                    }
+                    self.last_subscription_notice = subs.last_notice.clone();
                 }
             }
             if self.whitelist_pending_view.as_ref() == Some(&supervisor.app_whitelist) {
@@ -1768,7 +1888,9 @@ impl WeirApp {
     }
 
     pub(crate) fn bottom_capsule_visible(&self) -> bool {
-        self.config.capsule_visible()
+        self.pending_import.is_some()
+            || self.import_notice.is_some()
+            || self.config.capsule_visible()
             || self.rollback_notice.is_some()
             || self.update_ready.is_some()
             || self.update_available.is_some()
@@ -2106,7 +2228,7 @@ impl WeirApp {
                     let _ = self.sync_overview_visible();
                 }
             }
-            Page::Settings => {}
+            Page::Settings => self.ensure_autostart_probe(cx),
         }
         self.sync_radial(cx);
         cx.notify();
@@ -2213,6 +2335,9 @@ impl WeirApp {
         if self.config.capsule_visible() {
             self.config.dismissed_seq = None;
         }
+        if self.page == Page::Settings {
+            self.ensure_autostart_probe(cx);
+        }
     }
 }
 
@@ -2223,8 +2348,41 @@ pub(crate) fn _assert_theme_is_installed(cx: &App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TakeoverMemory, latency_test_allowed, master_command_row, master_pill_text};
+    use super::{
+        TakeoverMemory, VisibilityEffect, latency_test_allowed, master_command_row,
+        master_pill_text,
+    };
     use weir_contract::weir_text;
+
+    #[test]
+    fn visibility_state_machine_ignores_warmup_and_pauses_resumes_cleanly() {
+        use super::WeirApp;
+        assert_eq!(
+            WeirApp::visibility_effect(false, false, false),
+            VisibilityEffect::IgnoreWarmup,
+            "initial minimized warm-up stays active until first presentation"
+        );
+        assert_eq!(
+            WeirApp::visibility_effect(true, false, false),
+            VisibilityEffect::Pause
+        );
+        assert_eq!(
+            WeirApp::visibility_effect(true, true, false),
+            VisibilityEffect::Unchanged
+        );
+        assert_eq!(
+            WeirApp::visibility_effect(true, true, true),
+            VisibilityEffect::Resume
+        );
+        assert_eq!(
+            WeirApp::visibility_effect(true, false, true),
+            VisibilityEffect::Unchanged
+        );
+        assert_eq!(
+            WeirApp::visibility_effect(false, false, true),
+            VisibilityEffect::Unchanged
+        );
+    }
 
     #[test]
     fn master_pill_copy_covers_every_state() {

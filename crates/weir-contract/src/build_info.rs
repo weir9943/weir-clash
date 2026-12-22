@@ -35,10 +35,21 @@ pub const PLATFORM_LABEL: &str = if cfg!(target_os = "windows") {
 
 pub fn format_display_version(base: &str, is_dev: bool, commit_count: u64) -> String {
     if is_dev {
-        format!("{base}-dev-{commit_count}")
+        let core = base.split(['-', '+']).next().unwrap_or(base);
+        format!("{core}-dev-{commit_count}")
     } else {
         base.to_string()
     }
+}
+
+/// Feedback gating is intentionally distinct from the version suffix: both
+/// `dev` and `preview` builds expose the `!` entry and its setting, while
+/// `stable` builds always hide them.
+pub fn feedback_enabled_for_channel(channel: &str) -> bool {
+    matches!(
+        channel.trim().to_ascii_lowercase().as_str(),
+        "dev" | "preview"
+    )
 }
 
 /// `Weir 0.2.0-dev-320 (394092fc45, 2026-12-18) · mihomo Meta v1.19.35 · Windows`
@@ -56,6 +67,7 @@ pub fn build_json() -> serde_json::Value {
         "base_version": BASE_VERSION,
         "channel": BUILD_CHANNEL,
         "is_dev_build": IS_DEV_BUILD,
+        "feedback_enabled": FEEDBACK_ENABLED,
         "commit": COMMIT_HASH,
         "dirty": COMMIT_DIRTY,
         "commit_label": COMMIT_LABEL,
@@ -86,6 +98,28 @@ mod tests {
         assert_eq!(format_display_version("0.2.0", true, 320), "0.2.0-dev-320");
         assert_eq!(format_display_version("1.4.2", false, 9), "1.4.2");
         assert_eq!(format_display_version("1.4.2", true, 0), "1.4.2-dev-0");
+        assert_eq!(
+            format_display_version("0.3.0-preview.1", false, 12),
+            "0.3.0-preview.1"
+        );
+        assert_eq!(
+            format_display_version("0.3.0-preview.1", true, 0),
+            "0.3.0-dev-0",
+            "dev builds must not stack a second -preview suffix"
+        );
+    }
+
+    #[test]
+    fn feedback_channel_gate_enables_preview_and_dev_only() {
+        assert!(feedback_enabled_for_channel("dev"));
+        assert!(feedback_enabled_for_channel("preview"));
+        assert!(feedback_enabled_for_channel("PreView"));
+        assert!(!feedback_enabled_for_channel("stable"));
+        assert!(!feedback_enabled_for_channel(""));
+        assert_eq!(
+            FEEDBACK_ENABLED,
+            feedback_enabled_for_channel(BUILD_CHANNEL)
+        );
     }
 
     #[test]
@@ -102,6 +136,11 @@ mod tests {
         let expected = format_display_version(BASE_VERSION, IS_DEV_BUILD, GIT_COMMIT_COUNT);
         assert_eq!(DISPLAY_VERSION, expected);
         assert_eq!(IS_DEV_BUILD, BUILD_CHANNEL == "dev");
+        assert_eq!(FEEDBACK_ENABLED, BUILD_CHANNEL != "stable");
+        assert_eq!(
+            FEEDBACK_ENABLED,
+            feedback_enabled_for_channel(BUILD_CHANNEL)
+        );
         assert_eq!(COMMIT_HASH.len(), 10);
         assert!(COMMIT_HASH.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_eq!(

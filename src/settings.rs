@@ -7,6 +7,7 @@ use gpui_kit::component::{
     switch::Switch,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use weir_contract::autostart::AutostartMode;
 use weir_contract::{AgentControl, weir_text};
@@ -111,51 +112,6 @@ impl WeirApp {
             .gap(px(5.))
             .child(caps_label(label, p))
             .child(card)
-    }
-
-    /// One-line TUN service status used by both the settings row and the sheet.
-    pub(crate) fn tun_service_summary(&self) -> String {
-        if self.mock_mode {
-            return weir_text!("演示预览", "Demo preview").to_string();
-        }
-        let Some(snapshot) = self.supervisor.as_ref() else {
-            return weir_text!("后台核心离线", "Background core offline").to_string();
-        };
-        let tun = &snapshot.tun;
-        if !tun.installed {
-            weir_text!(
-                "未安装 · 开启虚拟网卡前需安装 Weir 系统服务（需管理员授权）",
-                "Not installed · install the Weir system service before enabling the virtual adapter (admin required)"
-            )
-            .to_string()
-        } else if tun.service_upgrade_required {
-            format!(
-                weir_text!(
-                    "需更新 · 已安装 {} 与随包 {} 不一致，点右侧更新",
-                    "Update needed · installed {} differs from bundled {}; update on the right"
-                ),
-                if tun.service_version.is_empty() {
-                    weir_text!("旧版服务", "Legacy service")
-                } else {
-                    tun.service_version.as_str()
-                },
-                if tun.bundled_service_version.is_empty() {
-                    weir_text!("版本", "bundled")
-                } else {
-                    tun.bundled_service_version.as_str()
-                }
-            )
-        } else if !tun.service_running {
-            weir_text!(
-                "已安装 · 服务未运行，请重新安装",
-                "Installed · service stopped, reinstall"
-            )
-            .to_string()
-        } else if tun.enabled {
-            weir_text!("运行中 · 虚拟网卡已开启", "Running · virtual adapter on").to_string()
-        } else {
-            weir_text!("已安装 · 服务运行中", "Installed · service running").to_string()
-        }
     }
 
     /// Explicit UAC pre-flight dialog. The user must confirm here, then clicks
@@ -319,462 +275,133 @@ impl WeirApp {
         });
     }
 
-    /// Right-hand sheet: everything that is not daily-use lives here.
-    pub(crate) fn open_advanced_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let weak = cx.weak_entity();
-        window.open_sheet_at(Placement::Right, cx, move |sheet, _, cx| {
-            let Some(entity) = weak.upgrade() else {
-                return sheet;
-            };
-            let app = entity.read(cx);
-            let p = palette(app.dark);
-            let compact = false;
-            let weak_agent = weak.clone();
-            let weak_track = weak.clone();
-
-            let verified = app.config.verified();
-            let preflight_dot = if verified { p.green } else { p.red };
-            let short_time = app
-                .config
-                .checked_at
-                .split(' ')
-                .nth(1)
-                .unwrap_or(&app.config.checked_at);
-            let preflight_status = if verified {
-                if short_time.is_empty() || !app.config.core_running {
-                    weir_text!("已验证", "Verified").to_string()
-                } else {
-                    format!(weir_text!("已验证 · {}", "Verified · {}"), short_time)
-                }
-            } else if let Some(issue) = &app.config.issue {
-                format!(
-                    weir_text!("已拒绝 · {}:{}", "Rejected · {}:{}"),
-                    issue.line, issue.column
-                )
-            } else {
-                weir_text!("已拒绝", "Rejected").to_string()
-            };
-
-            let runtime_state = if app.mock_mode {
-                dot_value(
-                    p.faint,
-                    weir_text!("演示预览", "Demo preview").to_string(),
-                    p,
-                )
-                .into_any_element()
-            } else if app.config.core_running {
-                dot_value(
-                    p.green,
-                    format!(weir_text!("运行中 · {}", "Running · {}"), app.config.slot),
-                    p,
-                )
-                .into_any_element()
-            } else if app.supervisor.is_some() {
-                dot_value(p.faint, weir_text!("已暂停", "Paused").to_string(), p).into_any_element()
-            } else {
-                dot_value(p.faint, weir_text!("离线", "Offline").to_string(), p).into_any_element()
-            };
-
-            let boot_summary = crate::update::boot_guard_summary();
-            // Keep in sync with update::boot_guard_summary()'s healthy prefix.
-            let boot_dot = if boot_summary.starts_with(weir_text!("运行正常", "Running fine")) {
-                p.green
-            } else {
-                p.amber
-            };
-            let tun = app.supervisor.as_ref().map(|snapshot| snapshot.tun.clone());
-            let tun_state_text = if app.mock_mode {
-                weir_text!("演示预览", "Demo preview").to_string()
-            } else {
-                match tun.as_ref() {
-                    None => weir_text!("后台核心离线", "Background core offline").to_string(),
-                    Some(info) if !info.installed => {
-                        weir_text!("未安装", "Not installed").to_string()
-                    }
-                    Some(info) if !info.service_running => {
-                        weir_text!("已安装 · 服务未运行", "Installed · service stopped").to_string()
-                    }
-                    Some(info) if info.enabled => {
-                        weir_text!("运行中 · 虚拟网卡已开启", "Running · virtual adapter on")
-                            .to_string()
-                    }
-                    Some(_) => weir_text!("已安装 · 运行中", "Installed · running").to_string(),
-                }
-            };
-            let wintun_detail = tun
-                .as_ref()
-                .map(|info| info.wintun_detail.clone())
-                .filter(|detail| !detail.is_empty())
-                .unwrap_or_else(|| weir_text!("尚未自检", "Not checked yet").to_string());
-
-            let detail_row = |label: &'static str, control: AnyElement| {
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .min_h(px(34.))
-                    .py(px(3.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child(label),
-                    )
-                    .child(control)
-            };
-
-            sheet
-                .size(px(420.))
-                .title(sans_title(weir_text!("高级与开发者", "Advanced & developer"), 24., p.fg))
-                .child(
-                    v_flex()
-                        .size_full()
-                        .gap(px(10.))
-                        .pt(px(2.))
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(2.))
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(caps_label(weir_text!("后台核心状态", "Core status"), p))
-                                        .child(status_dot(
-                                            if app.config.core_running {
-                                                p.green
-                                            } else {
-                                                p.faint
-                                            },
-                                            5.,
-                                        )),
-                                )
-                                .child(detail_row(weir_text!("运行状态", "Runtime"), runtime_state))
-                                .child(detail_row(
-                                    weir_text!("核心版本", "Core version"),
-                                    static_value(
-                                        if app.config.core_label.is_empty() {
-                                            "—".to_string()
-                                        } else {
-                                            app.config.core_label.clone()
-                                        },
-                                        p,
-                                    )
-                                    .into_any_element(),
-                                ))
-                                .child(detail_row(
-                                    weir_text!("本地代理", "Local proxy"),
-                                    static_value(app.config.local_proxy.clone(), p).into_any_element(),
-                                ))
-                                .child(detail_row(
-                                    weir_text!("配置检查", "Config check"),
-                                    dot_value(preflight_dot, preflight_status, p).into_any_element(),
-                                ))
-                                .child(detail_row(
-                                    weir_text!("虚拟网卡服务", "Virtual adapter service"),
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_right()
-                                        .text_size(px(11.))
-                                        .text_color(p.muted)
-                                        .child(tun_state_text)
-                                        .into_any_element(),
-                                ))
-                                .child(detail_row(
-                                    weir_text!("驱动自检", "Driver check"),
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_right()
-                                        .text_size(px(10.5))
-                                        .text_color(p.muted)
-                                        .truncate()
-                                        .child(wintun_detail)
-                                        .into_any_element(),
-                                )),
-                        )
-                        .child(row_divider(p))
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(8.))
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(10.))
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap(px(2.))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(15.))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(p.fg)
-                                                        .child(weir_text!("Agent 接管权限", "Agent control"))
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(p.muted)
-                                                        .child(weir_text!(
-                                                            "供命令行与 MCP 调用；写入操作需要“完全”权限。",
-                                                            "Used by the CLI and MCP; write operations require Full access."
-                                                        )),
-                                                ),
-                                        )
-                                        .child(segmented_control(
-                                            "advanced-agent-control",
-                                            vec![
-                                                (weir_text!("关闭", "Off"), AgentControl::Off),
-                                                (weir_text!("只读", "Read-only"), AgentControl::ReadOnly),
-                                                (weir_text!("完全", "Full"), AgentControl::Full),
-                                            ],
-                                            app.settings.agent_control,
-                                            p,
-                                            move |control, _window, cx| {
-                                                let _ = weak_agent.update(cx, |app, cx| {
-                                                    app.set_agent_control(control, cx)
-                                                });
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(row_divider(p))
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(8.))
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.fg)
-                                                .child(weir_text!("启动防护", "Boot guard")),
-                                        )
-                                        .child(dot_value(boot_dot, boot_summary, p)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(p.muted)
-                                        .child(weir_text!(
-                                            "新版稳定运行 15 秒后确认健康；早退三次自动回滚并屏蔽该版本。",
-                                            "A release is confirmed healthy after 15s; three early exits roll back and block that version."
-                                        )),
-                                ),
-                        )
-                        .child(row_divider(p))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.fg)
-                                                .child(weir_text!("更新通道", "Update channel")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(p.muted)
-                                                .child(weir_text!(
-                                                    "正式版来自 vX.Y.Z 正式标签；预览版仅在你显式切换后拉取 vX.Y.Z-preview.N 预发布版，同样强制 Minisign 验签。",
-                                                    "Stable comes from vX.Y.Z stable tags; Preview only fetches vX.Y.Z-preview.N prereleases after you opt in, with the same Minisign verification."
-                                                )),
-                                        ),
-                                )
-                                .child(segmented_control(
-                                    "advanced-update-track",
-                                    vec![
-                                        (weir_text!("正式版", "Stable"), UpdateChannel::Stable),
-                                        (weir_text!("预览版", "Preview"), UpdateChannel::Preview),
-                                    ],
-                                    app.settings.update_channel,
-                                    p,
-                                    move |channel, _window, cx| {
-                                        let _ = weak_track.update(cx, |app, cx| {
-                                            app.set_update_channel(channel, cx)
-                                        });
-                                    },
-                                )),
-                        )
-                        .child(row_divider(p))
-                        .child({
-                            let weak_motion = weak.clone();
-                            let checked = app.settings.reduce_motion;
-                            setting_row(
-                                weir_text!("减少动效", "Reduce motion"),
-                                weir_text!(
-                                    "冻结同心点阵推进与非必要动画；低配设备更安静。",
-                                    "Freezes concentric-dot phase motion and non-essential animation; quieter on low-end devices."
-                                )
-                                .to_string(),
-                                p,
-                                compact,
-                                Switch::new("advanced-reduce-motion")
-                                    .checked(checked)
-                                    .label(weir_text!("减少动效", "Reduce motion"))
-                                    .on_change(move |next, _window, cx| {
-                                        let _ = weak_motion.update(cx, |app, cx| {
-                                            app.toggle_setting("reduce_motion", *next, cx);
-                                        });
-                                    }),
-                            )
-                        })
-                        .child(div().w_full().h(px(1.)).bg(p.border))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(p.muted)
-                                .child(weir_text!(
-                                    "这些选项面向高级用户与自动化排查，日常使用无需调整。",
-                                    "These options target power users and automated troubleshooting; daily use needs no changes."
-                                )),
-                        ),
-                )
-        });
+    pub(crate) fn tun_service_brief(&self) -> String {
+        if self.mock_mode {
+            return weir_text!("演示预览", "Demo preview").to_string();
+        }
+        let Some(snapshot) = self.supervisor.as_ref() else {
+            return weir_text!("后台离线", "Core offline").to_string();
+        };
+        let tun = &snapshot.tun;
+        if !tun.installed {
+            weir_text!("未安装服务", "Not installed").to_string()
+        } else if tun.service_upgrade_required {
+            weir_text!("需更新服务", "Update needed").to_string()
+        } else if !tun.service_running {
+            weir_text!("服务未运行", "Service stopped").to_string()
+        } else if tun.enabled {
+            weir_text!("网卡已开启", "Adapter on").to_string()
+        } else {
+            weir_text!("已安装服务", "Installed").to_string()
+        }
     }
 
-    pub(crate) fn render_settings(
+    fn settings_theme_row(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.weak_entity();
+        setting_row(
+            weir_text!("外观主题", "Theme"),
+            weir_text!("纸白 · 墨黑", "Paper · Ink").to_string(),
+            p,
+            compact,
+            segmented_control(
+                "settings-theme",
+                vec![
+                    (weir_text!("纸白", "Paper"), false),
+                    (weir_text!("墨黑", "Ink"), true),
+                ],
+                self.dark,
+                p,
+                move |dark, window, cx| {
+                    let _ = weak.update(cx, |app, cx| app.set_dark(dark, window, cx));
+                },
+            ),
+        )
+        .into_any_element()
+    }
+
+    fn settings_autostart_row(
         &self,
-        window: &mut Window,
+        p: Palette,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let p = palette(self.dark);
-        let compact = is_compact(window);
-        let pad_x = if compact { 24. } else { 36. };
-        let weak_theme = cx.weak_entity();
-        let weak_autostart = cx.weak_entity();
-        let weak_config = cx.weak_entity();
-        let weak_update = cx.weak_entity();
-        let weak_diag = cx.weak_entity();
-        let weak_advanced = cx.weak_entity();
-        let weak_tun_button = cx.weak_entity();
-        let weak_console = cx.weak_entity();
-        let weak_about = cx.weak_entity();
-        let weak_subs = cx.weak_entity();
-        let weak_whitelist = cx.weak_entity();
+        let weak = cx.weak_entity();
+        setting_row(
+            weir_text!("开机自启", "Launch at login"),
+            self.autostart_status_text().to_string(),
+            p,
+            compact,
+            segmented_control(
+                "settings-autostart-mode",
+                vec![
+                    (weir_text!("关闭", "Off"), AutostartMode::Off),
+                    (weir_text!("标准免 UAC", "Standard"), AutostartMode::User),
+                    (
+                        weir_text!("极速授权 UAC", "Fast (UAC)"),
+                        AutostartMode::Elevated,
+                    ),
+                ],
+                self.settings.autostart_mode,
+                p,
+                move |mode, window, cx| {
+                    let _ = weak.update(cx, |app, cx| app.set_autostart_mode(mode, window, cx));
+                },
+            ),
+        )
+        .into_any_element()
+    }
 
-        let appearance = self
-            .settings_card(p)
-            .child(setting_row(
-                weir_text!("外观主题", "Theme"),
-                weir_text!(
-                    "纸白是明亮的画廊白；墨黑是其沉静的深色反转。",
-                    "Paper is a bright gallery white; Ink is its calm dark inverse."
-                )
-                .to_string(),
-                p,
-                compact,
-                segmented_control(
-                    "settings-theme",
-                    vec![
-                        (weir_text!("纸白", "Paper"), false),
-                        (weir_text!("墨黑", "Ink"), true),
-                    ],
-                    self.dark,
-                    p,
-                    move |dark, window, cx| {
-                        let _ = weak_theme.update(cx, |app, cx| app.set_dark(dark, window, cx));
-                    },
-                ),
-            ))
-            .child(row_divider(p))
-            .child(setting_row(
-                weir_text!("开机自启", "Launch at login"),
-                weir_text!(
-                    "随当前 Windows 用户登录自动启动 Weir。",
-                    "Start Weir automatically when the current Windows user signs in."
-                )
-                .to_string(),
-                p,
-                compact,
-                segmented_control(
-                    "settings-autostart-mode",
-                    vec![
-                        (weir_text!("关闭", "Off"), AutostartMode::Off),
-                        (weir_text!("标准免 UAC", "Standard"), AutostartMode::User),
-                        (
-                            weir_text!("极速授权 UAC", "Fast (UAC)"),
-                            AutostartMode::Elevated,
-                        ),
-                    ],
-                    self.settings.autostart_mode,
-                    p,
-                    move |mode, window, cx| {
-                        let _ = weak_autostart
-                            .update(cx, |app, cx| app.set_autostart_mode(mode, window, cx));
-                    },
-                ),
-            ))
-            .child(row_divider(p))
-            .child(setting_row(
-                weir_text!("启动时最小化", "Start minimized"),
-                weir_text!(
-                    "随系统启动时先最小化到托盘，不打断当前工作。",
-                    "Minimize to the tray on login so startup never interrupts your work."
-                )
-                .to_string(),
-                p,
-                compact,
-                toggle(
-                    "settings-start-minimized",
-                    self.settings.start_minimized,
-                    cx,
-                    "start_minimized",
-                ),
-            ))
-            .child(row_divider(p))
-            .child(setting_row(
-                weir_text!("自动更新", "Auto update"),
-                weir_text!(
-                    "自动检查并静默预热已签名的正式版本，零遥测。",
-                    "Checks and silently stages signed stable releases; zero telemetry."
-                )
-                .to_string(),
-                p,
-                compact,
-                segmented_control(
-                    "settings-update-mode",
-                    vec![
-                        (weir_text!("关闭", "Off"), "off"),
-                        (weir_text!("自动", "Auto"), "auto"),
-                        (weir_text!("提醒", "Notify"), "notify"),
-                    ],
-                    match self.settings.update_mode.as_str() {
-                        "off" => "off",
-                        "notify" => "notify",
-                        _ => "auto",
-                    },
-                    p,
-                    move |mode, _window, cx| {
-                        let _ = weak_update.update(cx, |app, cx| app.set_update_mode(mode, cx));
-                    },
-                ),
-            ));
+    fn settings_start_minimized_row(
+        &self,
+        p: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        setting_row(
+            weir_text!("启动时最小化", "Start minimized"),
+            weir_text!("登录后驻留托盘", "Stay in tray at login").to_string(),
+            p,
+            compact,
+            toggle(
+                "settings-start-minimized",
+                self.settings.start_minimized,
+                cx,
+                "start_minimized",
+            ),
+        )
+        .into_any_element()
+    }
 
+    fn settings_update_row(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.weak_entity();
+        setting_row(
+            weir_text!("自动更新", "Auto update"),
+            update_mode_caption(self.settings.update_channel).to_string(),
+            p,
+            compact,
+            segmented_control(
+                "settings-update-mode",
+                vec![
+                    (weir_text!("关闭", "Off"), "off"),
+                    (weir_text!("自动", "Auto"), "auto"),
+                    (weir_text!("提醒", "Notify"), "notify"),
+                ],
+                match self.settings.update_mode.as_str() {
+                    "off" => "off",
+                    "notify" => "notify",
+                    _ => "auto",
+                },
+                p,
+                move |mode, _window, cx| {
+                    let _ = weak.update(cx, |app, cx| app.set_update_mode(mode, cx));
+                },
+            ),
+        )
+        .into_any_element()
+    }
+
+    fn settings_tun_row(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.weak_entity();
         let tun_installed = self
             .supervisor
             .as_ref()
@@ -798,7 +425,6 @@ impl WeirApp {
             .as_ref()
             .is_some_and(|snapshot| snapshot.tun.service_upgrade_required)
         {
-            let weak = weak_tun_button.clone();
             Button::new("settings-upgrade-tun")
                 .small()
                 .primary()
@@ -813,7 +439,6 @@ impl WeirApp {
                 })
                 .into_any_element()
         } else if tun_installed {
-            let weak = weak_tun_button.clone();
             Button::new("settings-uninstall-tun")
                 .small()
                 .outline()
@@ -828,7 +453,6 @@ impl WeirApp {
                 })
                 .into_any_element()
         } else {
-            let weak = weak_tun_button.clone();
             Button::new("settings-install-tun")
                 .small()
                 .outline()
@@ -843,183 +467,126 @@ impl WeirApp {
                 })
                 .into_any_element()
         };
+        setting_row(
+            weir_text!("虚拟网卡 (TUN) 服务", "Virtual adapter (TUN) service"),
+            self.tun_service_brief(),
+            p,
+            compact,
+            tun_control,
+        )
+        .into_any_element()
+    }
 
-        let mut connection = self
-            .settings_card(p)
-            .child(setting_row(
-                weir_text!("虚拟网卡 (TUN) 服务", "Virtual adapter (TUN) service"),
-                self.tun_service_summary(),
-                p,
-                compact,
-                tun_control,
-            ))
-            .child(row_divider(p))
-            .child(setting_row(
-                weir_text!("订阅管理", "Subscriptions"),
-                {
-                    let subs = self.subscription_snapshot();
-                    if subs.entries.is_empty() {
-                        weir_text!(
-                            "粘贴订阅链接或导入本地 YAML；支持多订阅与流量、到期日展示。",
-                            "Paste a subscription URL or import local YAML; supports multiple entries with usage and expiry."
-                        )
-                        .to_string()
-                    } else {
-                        format!(
-                            weir_text!("{} 个订阅 · {}", "{} subscriptions · {}"),
-                            subs.entries.len(),
-                            subs.entries
-                                .iter()
-                                .find(|entry| entry.active)
-                                .map(|entry| entry.name.clone())
-                                .unwrap_or_else(|| {
-                                    weir_text!("未选择", "None selected").to_string()
-                                })
-                        )
-                    }
-                },
-                p,
-                compact,
-                Button::new("settings-subscriptions")
-                    .small()
-                    .outline()
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .icon(IconName::FileText)
-                    .label(weir_text!("管理订阅", "Manage subscriptions"))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_subs.update(cx, |app, cx| {
-                            app.open_subscription_sheet(window, cx);
-                        });
-                    }),
-            ))
-            .child(row_divider(p))
-            .child(setting_row(
-                weir_text!("分应用代理（白名单）", "Per-app proxy (whitelist)"),
-                {
-                    let wl = self.current_whitelist();
-                    if wl.enabled && !wl.apps.is_empty() {
-                        format!(
-                            weir_text!(
-                                "已启用 · {} 个应用 · 仅虚拟网卡 (TUN) 模式下生效",
-                                "Enabled · {} apps · TUN mode only"
-                            ),
-                            wl.apps.len()
-                        )
-                    } else {
-                        weir_text!(
-                            "仅所选应用走代理，其余直连；仅在虚拟网卡 (TUN) 模式下生效。",
-                            "Only selected apps use the proxy, everything else goes direct; TUN mode only."
-                        )
-                        .to_string()
-                    }
-                },
-                p,
-                compact,
-                Button::new("settings-app-whitelist")
-                    .small()
-                    .outline()
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .label(weir_text!("配置应用", "Configure apps"))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_whitelist.update(cx, |app, cx| {
-                            app.open_whitelist_sheet(window, cx);
-                        });
-                    }),
-            ))
-            .child(row_divider(p))
-            .child(setting_row(
-                weir_text!("自定义配置", "Custom config"),
-                weir_text!(
-                    "DNS、Fake-IP、规则与虚拟网卡细节都写在 runtime\\override.json。",
-                    "DNS, Fake-IP, rules, and virtual adapter details live in runtime\\override.json."
-                )
-                .to_string(),
-                p,
-                compact,
-                Button::new("settings-inspect-config")
-                    .small()
-                    .outline()
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .icon(IconName::FileText)
-                    .label(weir_text!("打开", "Open"))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_config.update(cx, |app, cx| app.open_config_sheet(window, cx));
-                    }),
-            ))
-            .child(row_divider(p))
-            .child(setting_row(
-                weir_text!("导出脱敏诊断", "Export redacted diagnostics"),
-                weir_text!(
-                    "在本机生成脱敏诊断包，写入 runtime\\diagnostics，全程零网络。",
-                    "Build a redacted diagnostics bundle locally in runtime\\diagnostics with zero network access."
-                )
-                .to_string(),
-                p,
-                compact,
-                Button::new("settings-export-diagnostics")
-                    .small()
-                    .outline()
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .icon(IconName::FileText)
-                    .label(weir_text!("导出诊断", "Export"))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_diag.update(cx, |app, cx| {
-                            app.export_diagnostics_action(window, cx);
-                        });
-                    }),
-            ))
-            .child(row_divider(p))
-            .child(setting_row(
-                weir_text!("CLI 控制台", "CLI console"),
-                weir_text!(
-                    "按需打开纯黑终端可视化控制台：安全体检 (weir audit) 与 AI Agent 集成 (weir ai)；关闭即释放资源。",
-                    "Open the all-black terminal console on demand: security audit (weir audit) and AI agent integration (weir ai); closing frees its resources."
-                )
-                .to_string(),
-                p,
-                compact,
-                Button::new("settings-open-console")
-                    .small()
-                    .outline()
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .icon(IconName::SquareTerminal)
-                    .label(weir_text!("打开控制台", "Open console"))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_console.update(cx, |app, cx| app.open_console(window, cx));
-                    }),
-            ));
-        if weir_contract::build_info::IS_DEV_BUILD {
-            connection = connection.child(row_divider(p)).child(setting_row(
-                weir_text!(
-                    "右下角反馈按钮（开发版）",
-                    "Feedback button in corner (dev build)"
-                ),
-                weir_text!(
-                    "在底部导航栏最右侧显示「!」反馈入口；可随时隐藏，稳定版不显示。",
-                    "Shows a minimal \"!\" feedback trigger at the far right of the bottom bar; hide anytime, never shown in stable builds."
-                )
-                .to_string(),
-                p,
-                compact,
-                toggle(
-                    "settings-show-dev-bug",
-                    self.settings.show_dev_bug_button,
-                    cx,
-                    "show_dev_bug_button",
-                ),
-            ));
-        }
+    fn settings_subscriptions_row(
+        &self,
+        p: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.weak_entity();
+        let subs = self.subscription_snapshot();
+        let description = if subs.entries.is_empty() {
+            weir_text!("粘贴链接或节点 URI", "Paste URL or node URI").to_string()
+        } else {
+            format!(
+                weir_text!("{} 个订阅", "{} subscriptions"),
+                subs.entries.len()
+            )
+        };
+        setting_row(
+            weir_text!("订阅与节点管理", "Subscriptions & nodes"),
+            description,
+            p,
+            compact,
+            Button::new("settings-subscriptions")
+                .small()
+                .outline()
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .icon(IconName::FileText)
+                .label(weir_text!("管理", "Manage"))
+                .on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.open_subscription_sheet(window, cx);
+                    });
+                }),
+        )
+        .into_any_element()
+    }
 
+    fn settings_whitelist_row(
+        &self,
+        p: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.weak_entity();
+        let wl = self.current_whitelist();
+        let description = if wl.enabled && !wl.apps.is_empty() {
+            format!(
+                weir_text!("已启用 · {} 个应用", "Enabled · {} apps"),
+                wl.apps.len()
+            )
+        } else {
+            weir_text!("仅 TUN 生效", "TUN mode only").to_string()
+        };
+        setting_row(
+            weir_text!("分应用代理（白名单）", "Per-app proxy (whitelist)"),
+            description,
+            p,
+            compact,
+            Button::new("settings-app-whitelist")
+                .small()
+                .outline()
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .label(weir_text!("配置应用", "Configure apps"))
+                .on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.open_whitelist_sheet(window, cx);
+                    });
+                }),
+        )
+        .into_any_element()
+    }
+
+    fn render_settings_daily_card(
+        &self,
+        p: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.settings_card(p)
+            .child(self.settings_theme_row(p, compact, cx))
+            .child(row_divider(p))
+            .child(self.settings_autostart_row(p, compact, cx))
+            .child(row_divider(p))
+            .child(self.settings_start_minimized_row(p, compact, cx))
+            .child(row_divider(p))
+            .child(self.settings_update_row(p, compact, cx))
+            .into_any_element()
+    }
+
+    fn render_settings_connection_card(
+        &self,
+        p: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.settings_card(p)
+            .child(self.settings_tun_row(p, compact, cx))
+            .child(row_divider(p))
+            .child(self.settings_subscriptions_row(p, compact, cx))
+            .child(row_divider(p))
+            .child(self.settings_whitelist_row(p, compact, cx))
+            .into_any_element()
+    }
+
+    fn render_settings_footer(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let weak_advanced = cx.weak_entity();
+        let weak_about = cx.weak_entity();
         let footer_state = if self.supervisor.is_some() {
             weir_text!("后台核心已连接", "Background core connected")
         } else if self.mock_mode {
@@ -1031,7 +598,66 @@ impl WeirApp {
             "Weir {} · {footer_state}",
             weir_contract::build_info::DISPLAY_VERSION
         );
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .pt(px(1.))
+            .child(
+                Button::new("settings-advanced-entry")
+                    .ghost()
+                    .small()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .icon(IconName::Settings2)
+                    .label(weir_text!("高级与维护", "Advanced & maintenance"))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_advanced.update(cx, |app, cx| {
+                            app.open_advanced_sheet(window, cx);
+                        });
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("settings-version-bar")
+                    .role(Role::Button)
+                    .aria_label(weir_text!("关于 Weir", "About Weir"))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(7.))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .hover(move |style| style.bg(p.hover))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_about.update(cx, |app, cx| {
+                            app.open_about_dialog(window, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .font_family(MONO_FAMILY)
+                            .text_size(px(10.5))
+                            .text_color(p.faint)
+                            .child(footer_status),
+                    )
+                    .child(div().text_size(px(12.)).text_color(p.faint).child("›")),
+            )
+            .into_any_element()
+    }
 
+    pub(crate) fn render_settings(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(self.dark);
+        let compact = is_compact(window);
+        let pad_x = if compact { 24. } else { 36. };
+        let daily = self.render_settings_daily_card(p, compact, cx);
+        let connection = self.render_settings_connection_card(p, compact, cx);
+        let footer = self.render_settings_footer(p, cx);
         div()
             .id("settings-scroll")
             .size_full()
@@ -1042,73 +668,554 @@ impl WeirApp {
                         .w_full()
                         .max_w(px(860.))
                         .px(px(pad_x))
-                        .pt(px(if compact { 10. } else { 14. }))
-                        .pb(px(if compact { 8. } else { 10. }))
-                        .gap(px(if compact { 8. } else { 9. }))
+                        .pt(px(if compact { 10. } else { 12. }))
+                        .pb(px(8.))
+                        .gap(px(8.))
                         .child(sans_title(
                             weir_text!("设置", "Settings"),
                             if compact { 28. } else { 36. },
                             p.fg,
                         ))
-                        .child(Self::section(weir_text!("日常", "Daily"), appearance, p))
+                        .child(Self::section(weir_text!("日常", "Daily"), daily, p))
                         .child(Self::section(
-                            weir_text!("连接与维护", "Connection & maintenance"),
+                            weir_text!("连接", "Connection"),
                             connection,
                             p,
                         ))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .pt(px(2.))
-                                .child(
-                                    Button::new("settings-advanced-entry")
-                                        .ghost()
-                                        .small()
-                                        .h(px(30.))
-                                        .px(px(10.))
-                                        .rounded(px(8.))
-                                        .icon(IconName::Settings2)
-                                        .label(weir_text!("高级与开发者", "Advanced & developer"))
-                                        .on_click(move |_, window, cx| {
-                                            let _ = weak_advanced.update(cx, |app, cx| {
-                                                app.open_advanced_sheet(window, cx);
-                                            });
-                                        }),
-                                )
-                                .child({
-                                    let weak = weak_about.clone();
-                                    h_flex()
-                                        .id("settings-version-bar")
-                                        .role(Role::Button)
-                                        .aria_label(weir_text!("关于 Weir", "About Weir"))
-                                        .cursor_pointer()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .rounded(px(7.))
-                                        .px(px(6.))
-                                        .py(px(3.))
-                                        .hover(move |style| style.bg(p.hover))
-                                        .on_click(move |_, window, cx| {
-                                            let _ = weak.update(cx, |app, cx| {
-                                                app.open_about_dialog(window, cx);
-                                            });
-                                        })
-                                        .child(
-                                            div()
-                                                .font_family(MONO_FAMILY)
-                                                .text_size(px(10.5))
-                                                .text_color(p.faint)
-                                                .child(footer_status),
-                                        )
-                                        .child(
-                                            div().text_size(px(12.)).text_color(p.faint).child("›"),
-                                        )
-                                }),
-                        ),
+                        .child(footer),
                 ),
             )
             .into_any_element()
+    }
+}
+
+fn update_mode_caption(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => weir_text!("正式版本通道", "Stable channel"),
+        UpdateChannel::Preview => weir_text!("预览版本通道", "Preview channel"),
+    }
+}
+
+fn detail_row(label: &'static str, control: AnyElement, p: Palette) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .min_h(px(27.))
+        .py(px(1.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(p.muted)
+                .child(label),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+fn right_text(value: String, p: Palette) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .text_right()
+        .text_size(px(10.5))
+        .line_height(px(14.))
+        .text_color(p.muted)
+        .child(value)
+        .into_any_element()
+}
+
+fn tool_row(label: &'static str, p: Palette, control: impl IntoElement) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .min_h(px(34.))
+        .py(px(2.))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.fg)
+                .child(label),
+        )
+        .child(div().flex_shrink_0().child(control))
+        .into_any_element()
+}
+
+fn switch_control(
+    id: &'static str,
+    checked: bool,
+    key: &'static str,
+    weak: WeakEntity<WeirApp>,
+) -> Switch {
+    Switch::new(id)
+        .checked(checked)
+        .on_change(move |next, _window, cx| {
+            let next = *next;
+            let _ = weak.update(cx, |app, cx| {
+                app.toggle_setting(key, next, cx);
+            });
+        })
+}
+
+fn switch_row(
+    label: &'static str,
+    description: &'static str,
+    p: Palette,
+    switch: Switch,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .min_h(px(34.))
+        .py(px(2.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.fg)
+                        .child(label),
+                )
+                .when(!description.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(description),
+                    )
+                }),
+        )
+        .child(switch)
+        .into_any_element()
+}
+
+fn advanced_update_row(
+    app: &WeirApp,
+    p: Palette,
+    weak_check: WeakEntity<WeirApp>,
+    weak_track: WeakEntity<WeirApp>,
+) -> AnyElement {
+    let update_status = app.update_status.trim();
+    let update_status_note = if update_status.is_empty() {
+        String::new()
+    } else {
+        format!(" · {update_status}")
+    };
+    let update_checking = app.update_checking;
+    let update_check_label = if update_checking {
+        weir_text!("检查中…", "Checking…")
+    } else {
+        weir_text!("检查更新", "Check now")
+    };
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.fg)
+                        .child(weir_text!("更新通道", "Update channel")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .text_color(p.muted)
+                        .child(format!(
+                            "{}{}",
+                            weir_text!("正式版 / 预览版 · 强制验签", "Stable / preview · signed"),
+                            update_status_note
+                        )),
+                ),
+        )
+        .child(
+            v_flex()
+                .flex_shrink_0()
+                .items_end()
+                .gap(px(5.))
+                .child(
+                    Button::new("advanced-check-updates")
+                        .small()
+                        .outline()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .label(update_check_label)
+                        .disabled(update_checking)
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_check.update(cx, |app, cx| {
+                                app.check_updates_now(window, cx);
+                            });
+                        }),
+                )
+                .child(segmented_control(
+                    "advanced-update-track",
+                    vec![
+                        (weir_text!("正式版", "Stable"), UpdateChannel::Stable),
+                        (weir_text!("预览版", "Preview"), UpdateChannel::Preview),
+                    ],
+                    app.settings.update_channel,
+                    p,
+                    move |channel, _window, cx| {
+                        let _ = weak_track.update(cx, |app, cx| {
+                            app.set_update_channel(channel, cx);
+                        });
+                    },
+                )),
+        )
+        .into_any_element()
+}
+
+fn advanced_agent_row(app: &WeirApp, p: Palette, weak_agent: WeakEntity<WeirApp>) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.fg)
+                        .child(weir_text!("Agent 接管权限", "Agent control")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(p.muted)
+                        .child(weir_text!(
+                            "供 CLI 与 MCP 调用 · 写入需完全权限",
+                            "Used by CLI and MCP · writes need Full"
+                        )),
+                ),
+        )
+        .child(segmented_control(
+            "advanced-agent-control",
+            vec![
+                (weir_text!("关闭", "Off"), AgentControl::Off),
+                (weir_text!("只读", "Read-only"), AgentControl::ReadOnly),
+                (weir_text!("完全", "Full"), AgentControl::Full),
+            ],
+            app.settings.agent_control,
+            p,
+            move |control, _window, cx| {
+                let _ = weak_agent.update(cx, |app, cx| app.set_agent_control(control, cx));
+            },
+        ))
+        .into_any_element()
+}
+
+fn advanced_tools(_app: &WeirApp, p: Palette, weak: &WeakEntity<WeirApp>) -> AnyElement {
+    let weak_config = weak.clone();
+    let weak_dir = weak.clone();
+    let weak_diag = weak.clone();
+    let weak_console = weak.clone();
+    v_flex()
+        .w_full()
+        .gap(px(1.))
+        .child(caps_label(weir_text!("维护工具", "Maintenance"), p))
+        .child(tool_row(
+            weir_text!("自定义配置", "Custom config"),
+            p,
+            h_flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    Button::new("advanced-config-open")
+                        .small()
+                        .outline()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .label(weir_text!("打开配置", "Open config"))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_config.update(cx, |app, cx| {
+                                app.open_config_sheet(window, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("advanced-config-dir")
+                        .small()
+                        .outline()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .label(weir_text!("配置目录", "Config folder"))
+                        .on_click(move |_, _window, cx| {
+                            let _ = weak_dir.update(cx, |app, _cx| {
+                                app.open_config_dir();
+                            });
+                        }),
+                ),
+        ))
+        .child(tool_row(
+            weir_text!("导出脱敏诊断", "Redacted diagnostics"),
+            p,
+            Button::new("advanced-export-diagnostics")
+                .small()
+                .outline()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .label(weir_text!("导出", "Export"))
+                .on_click(move |_, window, cx| {
+                    let _ = weak_diag.update(cx, |app, cx| {
+                        app.export_diagnostics_action(window, cx);
+                    });
+                }),
+        ))
+        .child(tool_row(
+            weir_text!("CLI 控制台", "CLI console"),
+            p,
+            Button::new("advanced-open-console")
+                .small()
+                .outline()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .label(weir_text!("打开", "Open"))
+                .on_click(move |_, window, cx| {
+                    let _ = weak_console.update(cx, |app, cx| {
+                        app.open_console(window, cx);
+                    });
+                    window.close_sheet(cx);
+                }),
+        ))
+        .into_any_element()
+}
+
+fn advanced_feedback_row(app: &WeirApp, p: Palette, weak: WeakEntity<WeirApp>) -> AnyElement {
+    switch_row(
+        weir_text!("右下角反馈按钮", "Corner feedback button"),
+        weir_text!("底部导航「!」入口", "Bottom bar \"!\" trigger"),
+        p,
+        switch_control(
+            "advanced-show-dev-bug",
+            app.settings.show_dev_bug_button,
+            "show_dev_bug_button",
+            weak,
+        ),
+    )
+}
+
+fn advanced_motion_row(app: &WeirApp, p: Palette, weak: WeakEntity<WeirApp>) -> AnyElement {
+    switch_row(
+        weir_text!("减少动效", "Reduce motion"),
+        weir_text!("冻结同心点阵动画", "Freezes radial motion"),
+        p,
+        switch_control(
+            "advanced-reduce-motion",
+            app.settings.reduce_motion,
+            "reduce_motion",
+            weak,
+        ),
+    )
+}
+
+fn advanced_core_rows(app: &WeirApp, p: Palette) -> AnyElement {
+    let verified = app.config.verified();
+    let preflight_dot = if verified { p.green } else { p.red };
+    let short_time = app
+        .config
+        .checked_at
+        .split(' ')
+        .nth(1)
+        .unwrap_or(&app.config.checked_at);
+    let preflight_status = if verified {
+        if short_time.is_empty() || !app.config.core_running {
+            weir_text!("已验证", "Verified").to_string()
+        } else {
+            format!(weir_text!("已验证 · {}", "Verified · {}"), short_time)
+        }
+    } else if let Some(issue) = &app.config.issue {
+        format!(
+            weir_text!("已拒绝 · {}:{}", "Rejected · {}:{}"),
+            issue.line, issue.column
+        )
+    } else {
+        weir_text!("已拒绝", "Rejected").to_string()
+    };
+    let runtime_state = if app.mock_mode {
+        dot_value(
+            p.faint,
+            weir_text!("演示预览", "Demo preview").to_string(),
+            p,
+        )
+        .into_any_element()
+    } else if app.config.core_running {
+        dot_value(
+            p.green,
+            format!(weir_text!("运行中 · {}", "Running · {}"), app.config.slot),
+            p,
+        )
+        .into_any_element()
+    } else if app.supervisor.is_some() {
+        dot_value(p.faint, weir_text!("已暂停", "Paused").to_string(), p).into_any_element()
+    } else {
+        dot_value(p.faint, weir_text!("离线", "Offline").to_string(), p).into_any_element()
+    };
+    let boot_summary = crate::update::boot_guard_summary();
+    // Keep in sync with update::boot_guard_summary()'s healthy prefix.
+    let boot_dot = if boot_summary.starts_with(weir_text!("运行正常", "Running fine")) {
+        p.green
+    } else {
+        p.amber
+    };
+    let tun = app.supervisor.as_ref().map(|snapshot| snapshot.tun.clone());
+    let tun_state_text = if app.mock_mode {
+        weir_text!("演示预览", "Demo preview").to_string()
+    } else {
+        match tun.as_ref() {
+            None => weir_text!("后台核心离线", "Core offline").to_string(),
+            Some(info) if !info.installed => weir_text!("未安装", "Not installed").to_string(),
+            Some(info) if !info.service_running => {
+                weir_text!("已安装 · 服务未运行", "Installed · stopped").to_string()
+            }
+            Some(info) if info.enabled => {
+                weir_text!("运行中 · 虚拟网卡已开启", "Running · virtual adapter on").to_string()
+            }
+            Some(_) => weir_text!("已安装 · 运行中", "Installed · running").to_string(),
+        }
+    };
+    let wintun_detail = tun
+        .as_ref()
+        .map(|info| info.wintun_detail.clone())
+        .filter(|detail| !detail.is_empty())
+        .unwrap_or_else(|| weir_text!("尚未自检", "Not checked yet").to_string());
+    let core_label = if app.config.core_label.is_empty() {
+        "—".to_string()
+    } else {
+        app.config.core_label.clone()
+    };
+    v_flex()
+        .w_full()
+        .gap(px(0.))
+        .child(caps_label(
+            weir_text!("内核与校验", "Core & verification"),
+            p,
+        ))
+        .child(detail_row(
+            weir_text!("运行状态", "Runtime"),
+            runtime_state,
+            p,
+        ))
+        .child(detail_row(
+            weir_text!("内核版本", "Core version"),
+            right_text(core_label, p),
+            p,
+        ))
+        .child(detail_row(
+            weir_text!("校验摘要", "Verification"),
+            dot_value(preflight_dot, preflight_status, p).into_any_element(),
+            p,
+        ))
+        .child(detail_row(
+            weir_text!("本地代理", "Local proxy"),
+            right_text(app.config.local_proxy.clone(), p),
+            p,
+        ))
+        .child(detail_row(
+            weir_text!("虚拟网卡服务", "Virtual adapter service"),
+            right_text(tun_state_text, p),
+            p,
+        ))
+        .child(detail_row(
+            weir_text!("驱动自检", "Driver check"),
+            right_text(wintun_detail, p),
+            p,
+        ))
+        .child(detail_row(
+            weir_text!("启动防护", "Boot guard"),
+            dot_value(boot_dot, boot_summary, p).into_any_element(),
+            p,
+        ))
+        .into_any_element()
+}
+
+impl WeirApp {
+    /// Right-hand sheet: low-frequency maintenance lives here.
+    pub(crate) fn open_advanced_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_autostart_probe(cx);
+        let weak = cx.weak_entity();
+        window.open_sheet_at(Placement::Right, cx, move |sheet, _, cx| {
+            let Some(entity) = weak.upgrade() else {
+                return sheet;
+            };
+            let app = entity.read(cx);
+            let p = palette(app.dark);
+            let weak_check = weak.clone();
+            let weak_track = weak.clone();
+            let weak_agent = weak.clone();
+            let weak_motion = weak.clone();
+            let weak_feedback = weak.clone();
+            let mut body = v_flex().size_full().gap(px(6.)).pt(px(2.));
+            body = body.child(advanced_update_row(app, p, weak_check, weak_track));
+            body = body.child(row_divider(p));
+            body = body.child(advanced_agent_row(app, p, weak_agent));
+            body = body.child(row_divider(p));
+            body = body.child(app.render_uwp_panel(weak.clone()));
+            body = body.child(row_divider(p));
+            body = body.child(advanced_tools(app, p, &weak));
+            if weir_contract::build_info::FEEDBACK_ENABLED {
+                body = body.child(row_divider(p));
+                body = body.child(advanced_feedback_row(app, p, weak_feedback));
+            }
+            body = body.child(row_divider(p));
+            body = body.child(advanced_motion_row(app, p, weak_motion));
+            body = body.child(row_divider(p));
+            body = body.child(advanced_core_rows(app, p));
+            sheet
+                .size(px(440.))
+                .title(sans_title(
+                    weir_text!("高级与维护", "Advanced & maintenance"),
+                    24.,
+                    p.fg,
+                ))
+                .child(body)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_mode_caption;
+    use crate::prefs::UpdateChannel;
+    use weir_contract::weir_text;
+
+    #[test]
+    fn auto_update_caption_follows_the_selected_channel() {
+        assert_eq!(
+            update_mode_caption(UpdateChannel::Stable),
+            weir_text!("正式版本通道", "Stable channel")
+        );
+        assert_eq!(
+            update_mode_caption(UpdateChannel::Preview),
+            weir_text!("预览版本通道", "Preview channel")
+        );
     }
 }

@@ -16,7 +16,9 @@ mod config;
 mod console;
 mod console_ui;
 mod feedback;
+mod local_import;
 mod mock;
+mod node_detail_ui;
 mod os_integration;
 mod overview;
 mod prefs;
@@ -29,6 +31,7 @@ mod theme;
 mod traffic;
 mod ui_diff;
 mod update;
+mod uwp_ui;
 mod whitelist_ui;
 mod widgets;
 

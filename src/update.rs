@@ -21,6 +21,64 @@ pub enum UpdaterEvent {
     Status { line: String, last_check: String },
 }
 
+/// Localized, UI-facing result of one update check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateOutcomeView {
+    pub status: String,
+    pub ready: Option<String>,
+    pub available: Option<String>,
+}
+
+/// Maps every engine outcome to short localized copy and the matching capsule
+/// state. Error details stay out of the UI; the background loop logs them.
+pub(crate) fn update_outcome_view(outcome: &CheckOutcome) -> UpdateOutcomeView {
+    match outcome {
+        CheckOutcome::Disabled => UpdateOutcomeView {
+            status: weir_text!("更新已关闭", "Updates off").to_string(),
+            ready: None,
+            available: None,
+        },
+        CheckOutcome::NotModified => UpdateOutcomeView {
+            status: weir_text!("已是最新 · 304", "Up to date · 304").to_string(),
+            ready: None,
+            available: None,
+        },
+        CheckOutcome::UpToDate { latest } => UpdateOutcomeView {
+            status: format!(weir_text!("已是最新 · v{}", "Up to date · v{}"), latest),
+            ready: None,
+            available: None,
+        },
+        CheckOutcome::Available { version } => UpdateOutcomeView {
+            status: format!(weir_text!("发现新版本 v{}", "v{} available"), version),
+            ready: None,
+            available: Some(version.clone()),
+        },
+        CheckOutcome::Ready { version } => UpdateOutcomeView {
+            status: format!(
+                weir_text!("v{} 已验签 · 可重启", "v{} verified · ready to restart"),
+                version
+            ),
+            ready: Some(version.clone()),
+            available: None,
+        },
+        CheckOutcome::Error(_) => UpdateOutcomeView {
+            status: weir_text!("检查失败 · 请稍后重试", "Check failed · try again later")
+                .to_string(),
+            ready: None,
+            available: None,
+        },
+    }
+}
+
+/// `--mock` never touches the network; manual check returns a local preview.
+pub(crate) fn mock_update_outcome_view() -> UpdateOutcomeView {
+    UpdateOutcomeView {
+        status: weir_text!("演示预览 · 未联网检查", "Demo preview · offline check").to_string(),
+        ready: None,
+        available: None,
+    }
+}
+
 fn env_secs(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -42,7 +100,7 @@ pub fn spawn_update_loop(
             std::thread::sleep(Duration::from_secs(start_delay));
             let Some(engine) = UpdateEngine::from_env(home.clone(), exe, current_version) else {
                 let _ = tx.try_send(UpdaterEvent::Status {
-                    line: "Update feed not configured".to_string(),
+                    line: weir_text!("未配置更新源", "Update feed not configured").to_string(),
                     last_check: String::new(),
                 });
                 return;
@@ -68,40 +126,50 @@ pub fn spawn_update_loop(
                 match outcome {
                     CheckOutcome::Disabled => {
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: "Updates off".to_string(),
+                            line: weir_text!("更新已关闭", "Updates off").to_string(),
                             last_check: now,
                         });
                     }
                     CheckOutcome::NotModified => {
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: format!("Up to date · 304 Not Modified · {}", track.as_str()),
+                            line: weir_text!("已是最新 · 304", "Up to date · 304").to_string(),
                             last_check: now,
                         });
                     }
                     CheckOutcome::UpToDate { latest } => {
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: format!("Up to date · v{latest}"),
+                            line: format!(weir_text!("已是最新 · v{}", "Up to date · v{}"), latest),
                             last_check: now,
                         });
                     }
                     CheckOutcome::Available { version } => {
                         let _ = tx.try_send(UpdaterEvent::Available(version.clone()));
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: format!("v{version} available · notify"),
+                            line: format!(weir_text!("发现新版本 v{}", "v{} available"), version),
                             last_check: now,
                         });
                     }
                     CheckOutcome::Ready { version } => {
                         let _ = tx.try_send(UpdaterEvent::Ready(version.clone()));
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: format!("v{version} verified · restart ready"),
+                            line: format!(
+                                weir_text!(
+                                    "v{} 已验签 · 可重启",
+                                    "v{} verified · ready to restart"
+                                ),
+                                version
+                            ),
                             last_check: now,
                         });
                     }
                     CheckOutcome::Error(err) => {
                         tracing::warn!(target: "weir::updater", %err, "update check failed");
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: format!("Check failed · {err}"),
+                            line: weir_text!(
+                                "检查失败 · 请稍后重试",
+                                "Check failed · try again later"
+                            )
+                            .to_string(),
                             last_check: now,
                         });
                     }
@@ -244,6 +312,83 @@ impl WeirApp {
                     cx,
                 );
             }
+        }
+    }
+
+    fn apply_update_outcome(&mut self, outcome: CheckOutcome) {
+        let view = update_outcome_view(&outcome);
+        self.update_status = view.status;
+        if let Some(version) = view.ready {
+            self.update_ready = Some(version);
+            self.update_available = None;
+        } else if let Some(version) = view.available {
+            self.update_available = Some(version);
+            self.update_ready = None;
+        }
+    }
+
+    pub(crate) fn check_updates_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        if self.mock_mode {
+            let view = mock_update_outcome_view();
+            self.apply_manual_limits(&view);
+            self.update_status = view.status;
+            self.update_last_check = now;
+            cx.notify();
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = weir_text!("检查中…", "Checking…").to_string();
+        cx.notify();
+
+        let home = crate::config::runtime_home();
+        let exe = std::env::current_exe().unwrap_or_default();
+        let version = weir_contract::build_info::DISPLAY_VERSION;
+        let prefs = read_prefs(&home);
+        let saved_mode = std::env::var("WEIR_UPDATE_MODE")
+            .map(|value| UpdateMode::parse(&value))
+            .unwrap_or_else(|_| UpdateMode::parse(&prefs.0));
+        // A manual check must still work when automatic updates are off; it
+        // stays in notify mode in that case instead of silently staging.
+        let mode = if saved_mode == UpdateMode::Off {
+            UpdateMode::Notify
+        } else {
+            saved_mode
+        };
+        let track = std::env::var("WEIR_UPDATE_TRACK")
+            .map(|value| UpdateTrack::parse(&value))
+            .unwrap_or_else(|_| resolve_update_track(Some(&prefs.1), Some(&prefs.2)));
+        let proxy_port = read_proxy_port(&home);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = smol::unblock(move || {
+                let Some(engine) = UpdateEngine::from_env(home, exe, version) else {
+                    return CheckOutcome::Error("no update feed configured".to_string());
+                };
+                engine.check(track, mode, proxy_port)
+            })
+            .await;
+            let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            let _ = this.update_in(cx, |app, _window, cx| {
+                app.update_checking = false;
+                app.update_last_check = finished_at;
+                app.apply_update_outcome(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_manual_limits(&mut self, view: &UpdateOutcomeView) {
+        if let Some(version) = &view.ready {
+            self.update_ready = Some(version.clone());
+            self.update_available = None;
+        } else if let Some(version) = &view.available {
+            self.update_available = Some(version.clone());
+            self.update_ready = None;
         }
     }
 
@@ -447,8 +592,61 @@ impl WeirApp {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_update_track;
-    use weir_updater::UpdateTrack;
+    use super::{mock_update_outcome_view, resolve_update_track, update_outcome_view};
+    use weir_contract::weir_text;
+    use weir_updater::{CheckOutcome, UpdateTrack};
+
+    #[test]
+    fn manual_update_outcomes_map_to_localized_status_and_capsules() {
+        let disabled = update_outcome_view(&CheckOutcome::Disabled);
+        assert!(disabled.ready.is_none() && disabled.available.is_none());
+        assert_eq!(disabled.status, weir_text!("更新已关闭", "Updates off"));
+
+        let not_modified = update_outcome_view(&CheckOutcome::NotModified);
+        assert_eq!(
+            not_modified.status,
+            weir_text!("已是最新 · 304", "Up to date · 304")
+        );
+
+        let up_to_date = update_outcome_view(&CheckOutcome::UpToDate {
+            latest: "0.3.0".into(),
+        });
+        assert!(up_to_date.status.contains("0.3.0"));
+        assert!(up_to_date.ready.is_none() && up_to_date.available.is_none());
+
+        let available = update_outcome_view(&CheckOutcome::Available {
+            version: "0.3.0-preview.2".into(),
+        });
+        assert!(available.status.contains("0.3.0-preview.2"));
+        assert_eq!(available.available.as_deref(), Some("0.3.0-preview.2"));
+        assert!(available.ready.is_none());
+
+        let ready = update_outcome_view(&CheckOutcome::Ready {
+            version: "0.3.0".into(),
+        });
+        assert!(ready.status.contains("0.3.0"));
+        assert_eq!(ready.ready.as_deref(), Some("0.3.0"));
+        assert!(ready.available.is_none());
+
+        let failed = update_outcome_view(&CheckOutcome::Error("http://secret.example/x".into()));
+        assert_eq!(
+            failed.status,
+            weir_text!("检查失败 · 请稍后重试", "Check failed · try again later")
+        );
+        assert!(!failed.status.contains("secret.example"));
+        assert!(failed.ready.is_none() && failed.available.is_none());
+    }
+
+    #[test]
+    fn mock_manual_check_returns_local_status_without_network() {
+        let view = mock_update_outcome_view();
+        assert_eq!(
+            view.status,
+            weir_text!("演示预览 · 未联网检查", "Demo preview · offline check")
+        );
+        assert!(view.ready.is_none() && view.available.is_none());
+        assert!(!view.status.contains("http"));
+    }
 
     #[test]
     fn update_channel_isolates_stable_and_preview_tracks() {

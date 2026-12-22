@@ -56,8 +56,8 @@ pub(crate) fn rules() -> &'static IssueRules {
 
 /// Rule 1 + Rule 2 from the product spec: stable builds never render the `!`
 /// entry or its setting; dev builds show it by default and may hide it.
-pub(crate) fn dev_bug_button_visible(is_dev_build: bool, show_pref: bool) -> bool {
-    is_dev_build && show_pref
+pub(crate) fn feedback_button_visible(feedback_build: bool, show_pref: bool) -> bool {
+    feedback_build && show_pref
 }
 
 pub(crate) fn field_label(key: &str) -> &str {
@@ -803,7 +803,7 @@ impl WeirApp {
                                 .child(submit_button)
                                 .child(copy_button),
                         );
-                    if build_info::IS_DEV_BUILD {
+                    if build_info::FEEDBACK_ENABLED {
                         footer = footer.child(
                             h_flex()
                                 .w_full()
@@ -925,18 +925,18 @@ impl WeirApp {
 mod tests {
     use super::{
         IssueDraft, TextKind, build_prefill_url, canonical_version_matches, check_category,
-        check_text, dev_bug_button_visible, encode_query_value, field_label, is_placeholder,
+        check_text, encode_query_value, feedback_button_visible, field_label, is_placeholder,
         markdown_template, rules,
     };
     use weir_contract::{build_info, weir_text};
 
     #[test]
-    fn dev_bug_button_visibility_matrix() {
-        // 3 product combinations: dev/show, dev/hidden, stable/anything.
-        assert!(dev_bug_button_visible(true, true));
-        assert!(!dev_bug_button_visible(true, false));
-        assert!(!dev_bug_button_visible(false, true));
-        assert!(!dev_bug_button_visible(false, false));
+    fn feedback_button_visibility_matrix() {
+        // Preview/dev builds default to visible; stable builds always hide it.
+        assert!(feedback_button_visible(true, true));
+        assert!(!feedback_button_visible(true, false));
+        assert!(!feedback_button_visible(false, true));
+        assert!(!feedback_button_visible(false, false));
     }
 
     #[test]

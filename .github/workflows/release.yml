@@ -4,8 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  schedule:
-    - cron: "0 19 * * *" # 03:00 Asia/Shanghai nightly
   workflow_dispatch:
     inputs:
       channel:

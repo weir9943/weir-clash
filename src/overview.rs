@@ -833,8 +833,8 @@ impl WeirApp {
                                         .text_size(px(11.))
                                         .text_color(p.muted)
                                         .child(weir_text!(
-                                            "在 runtime\\profile.yaml 中添加节点与策略组，或等待后台核心返回快照。",
-                                            "Add nodes and groups in runtime\\profile.yaml, or wait for a core snapshot."
+                                            "按 Ctrl+V 粘贴订阅链接或单条节点（纯本地解析）",
+                                            "Press Ctrl+V to paste a subscription URL or a node (parsed locally)"
                                         )),
                                 ),
                         ),

@@ -8,7 +8,10 @@ use gpui_kit::*;
 use weir_contract::weir_text;
 
 use crate::app::{WeirApp, is_compact};
-use crate::console::{AI_TARGET_DEFS, AUDIT_CHECK_DEFS, ConsoleModule, LineKind, preview_lines};
+use crate::console::{
+    AI_TARGET_DEFS, AUDIT_CHECK_DEFS, CONSOLE_SHORTCUTS, ConsoleModule, LineKind, ShortcutRun,
+    preview_lines,
+};
 use crate::theme::MONO_FAMILY;
 
 const C_BG: u32 = 0x000000;
@@ -259,10 +262,10 @@ impl WeirApp {
                                     .child(format!(
                                         "v{} · {}",
                                         weir_contract::build_info::DISPLAY_VERSION,
-                                        if weir_contract::build_info::IS_DEV_BUILD {
-                                            "DEV"
-                                        } else {
-                                            "STABLE"
+                                        match weir_contract::build_info::BUILD_CHANNEL {
+                                            "dev" => "DEV",
+                                            "preview" => "PREVIEW",
+                                            _ => "STABLE",
                                         }
                                     )),
                             ),
@@ -1045,7 +1048,7 @@ impl WeirApp {
         // Viewport height is an exact multiple of the 16 px row pitch; with the
         // 4 px top padding and no bottom padding, scrolling to the bottom lands
         // on row boundaries so the first and last visible rows are never clipped.
-        let rows = if compact { 8. } else { 12. };
+        let rows = if compact { 8. } else { 10. };
         let mut out = v_flex()
             .id("console-output")
             .w_full()
@@ -1122,6 +1125,169 @@ impl WeirApp {
             .child(out)
     }
 
+    fn console_shortcut_strip(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(console) = self.console.as_ref() else {
+            return term_box();
+        };
+        let running = console.running;
+        let draft = console.command_draft.clone();
+        let mut chips = h_flex().w_full().items_center().gap(px(3.)).flex_wrap();
+        let mut last_category = "";
+        for (ix, shortcut) in CONSOLE_SHORTCUTS.iter().enumerate() {
+            if shortcut.category != last_category {
+                if !last_category.is_empty() {
+                    chips = chips.child(div().w(px(4.)));
+                }
+                last_category = shortcut.category;
+                chips = chips.child(
+                    div()
+                        .font_family(MONO_FAMILY)
+                        .text_size(px(8.))
+                        .text_color(c(C_DIM))
+                        .pr(px(1.))
+                        .child(shortcut.category),
+                );
+            }
+            let weak = cx.weak_entity();
+            let command = shortcut.command;
+            let chip_label = command.strip_prefix("weir ").unwrap_or(command);
+            let is_template = shortcut.run == ShortcutRun::Template;
+            chips = chips.child(
+                div()
+                    .id(("console-shortcut", ix))
+                    .role(Role::Button)
+                    .aria_label(format!(
+                        "{command} · {}",
+                        if is_template { "template" } else { "run" }
+                    ))
+                    .cursor_pointer()
+                    .h(px(19.))
+                    .px(px(3.))
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(c(C_BORDER_SOFT))
+                    .bg(c(C_BG))
+                    .hover(|style| style.bg(c(0x1C1C1C)).border_color(c(C_BORDER)))
+                    .font_family(MONO_FAMILY)
+                    .text_size(px(8.))
+                    .text_color(c(if is_template { C_GRAY } else { C_TEXT }))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.run_console_shortcut(command, window, cx);
+                        });
+                    })
+                    .child(chip_label),
+            );
+        }
+        let weak_exec = cx.weak_entity();
+        let weak_clear = cx.weak_entity();
+        let has_draft = !draft.is_empty();
+        let draft_label = if has_draft {
+            draft.clone()
+        } else {
+            weir_text!(
+                "点击上方模板填入，或直接输入 weir 命令后回车…",
+                "Click a template above or type a weir command and press Enter…"
+            )
+            .to_string()
+        };
+        let prompt = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .h(px(26.))
+            .px(px(7.))
+            .border_1()
+            .border_color(c(C_BORDER_SOFT))
+            .bg(c(C_BG))
+            .child(
+                div()
+                    .font_family(MONO_FAMILY)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c(C_WHITE))
+                    .child("$"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MONO_FAMILY)
+                    .text_size(px(10.))
+                    .text_color(c(if has_draft { C_WHITE } else { C_DIM }))
+                    .child(draft_label),
+            )
+            .child(
+                div()
+                    .id("console-draft-run")
+                    .role(Role::Button)
+                    .aria_label(weir_text!("执行模板命令", "Run template command"))
+                    .cursor_pointer()
+                    .h(px(20.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(c(if has_draft && !running {
+                        C_WHITE
+                    } else {
+                        C_BORDER_SOFT
+                    }))
+                    .font_family(MONO_FAMILY)
+                    .text_size(px(9.))
+                    .text_color(c(if has_draft && !running {
+                        C_WHITE
+                    } else {
+                        C_DIM
+                    }))
+                    .when(has_draft && !running, |this| {
+                        this.hover(|style| style.bg(c(C_WHITE)).text_color(c(C_BG)))
+                    })
+                    .on_click(move |_, window, cx| {
+                        if !has_draft || running {
+                            return;
+                        }
+                        let _ = weak_exec.update(cx, |app, cx| {
+                            app.execute_console_draft(window, cx);
+                        });
+                    })
+                    .child(weir_text!("[ 执行 ]", "[ Run ]")),
+            )
+            .child(
+                div()
+                    .id("console-draft-clear")
+                    .role(Role::Button)
+                    .aria_label(weir_text!("清空模板命令", "Clear template command"))
+                    .cursor_pointer()
+                    .h(px(20.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(c(C_BORDER_SOFT))
+                    .font_family(MONO_FAMILY)
+                    .text_size(px(9.))
+                    .text_color(c(C_GRAY))
+                    .hover(|style| style.bg(c(0x1C1C1C)))
+                    .on_click(move |_, _window, cx| {
+                        let _ = weak_clear.update(cx, |app, cx| app.clear_console_draft(cx));
+                    })
+                    .child(weir_text!("[ 清空 ]", "[ Clear ]")),
+            );
+        term_box()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(if compact { 8. } else { 10. }))
+            .pt(px(if compact { 6. } else { 7. }))
+            .pb(px(0.))
+            .gap(px(4.))
+            .overflow_hidden()
+            .child(chips)
+            .child(prompt)
+    }
+
     pub(crate) fn render_console(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let compact = is_compact(window);
         let right_w = if compact { 320. } else { 392. };
@@ -1137,6 +1303,7 @@ impl WeirApp {
             .text_size(px(12.))
             .rounded(px(0.))
             .child(self.console_header(cx))
+            .child(self.console_shortcut_strip(compact, cx))
             .child(
                 v_flex()
                     .flex_1()

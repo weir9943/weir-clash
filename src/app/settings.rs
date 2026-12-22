@@ -4,7 +4,7 @@
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::*;
 use weir_contract::AgentControl;
-use weir_contract::autostart::{self, AutostartMode, SystemBackend};
+use weir_contract::autostart::{self, AutostartMode, AutostartStatus, SystemBackend};
 use weir_contract::weir_text;
 
 use super::{Page, WeirApp};
@@ -153,7 +153,7 @@ impl WeirApp {
             }
             "start_minimized" => self.settings.start_minimized = value,
             "show_dev_bug_button" => {
-                if weir_contract::build_info::IS_DEV_BUILD {
+                if weir_contract::build_info::FEEDBACK_ENABLED {
                     self.settings.show_dev_bug_button = value;
                 }
             }
@@ -163,23 +163,89 @@ impl WeirApp {
         cx.notify();
     }
 
+    /// Short 4-6 character status appended to the autostart row description.
+    /// Pure so the state matrix stays unit-tested without touching the host.
+    pub(crate) fn autostart_status_suffix(
+        mock_mode: bool,
+        pending: bool,
+        configured: AutostartMode,
+        status: Option<&AutostartStatus>,
+    ) -> &'static str {
+        if mock_mode {
+            return weir_text!("演示预览", "Demo");
+        }
+        if pending {
+            return weir_text!("处理中…", "Working…");
+        }
+        let Some(status) = status else {
+            return weir_text!("检测中…", "Checking…");
+        };
+        if status.healthy_for(configured) {
+            return match configured {
+                AutostartMode::Off => weir_text!("未开启", "Off"),
+                AutostartMode::User | AutostartMode::Elevated => {
+                    weir_text!("已生效", "Active")
+                }
+            };
+        }
+        match configured {
+            AutostartMode::Elevated if !status.task_registered && !status.run_registered => {
+                weir_text!("待授权", "Authorize")
+            }
+            _ => weir_text!("需修复", "Repair"),
+        }
+    }
+
+    pub(crate) fn autostart_status_text(&self) -> &'static str {
+        Self::autostart_status_suffix(
+            self.mock_mode,
+            self.autostart_pending,
+            self.settings.autostart_mode,
+            self.autostart_status.as_ref(),
+        )
+    }
+
+    /// Cold-start policy: only the elevated (Task Scheduler) mode owns the
+    /// background `schtasks` probe. Off/User launches stay child-process free
+    /// until the user opens Settings or switches autostart.
+    pub(crate) fn startup_autostart_probe_needed(
+        mock_mode: bool,
+        configured: AutostartMode,
+    ) -> bool {
+        !mock_mode && configured == AutostartMode::Elevated
+    }
+
+    pub(crate) fn ensure_autostart_probe(&mut self, cx: &mut Context<Self>) {
+        if self.mock_mode
+            || self.autostart_probe_requested
+            || self.autostart_pending
+            || self.autostart_status.is_some()
+        {
+            return;
+        }
+        self.spawn_autostart_probe(cx);
+    }
+
     /// Read-only startup probe plus standard-mode self-heal for the real
     /// registry / Task Scheduler state. Never triggers UAC and never touches
-    /// the host in demo (`--mock`) mode.
-    pub(crate) fn spawn_autostart_probe(&mut self) {
+    /// the host in demo (`--mock`) mode. The result is sent back to the UI.
+    pub(crate) fn spawn_autostart_probe(&mut self, cx: &mut Context<Self>) {
         if self.mock_mode {
             return;
         }
+        self.autostart_probe_requested = true;
         let configured = self.settings.autostart_mode;
-        std::thread::Builder::new()
-            .name("weir-autostart-probe".into())
-            .spawn(move || {
-                let Ok(exe) = std::env::current_exe() else {
-                    return;
-                };
+        tracing::info!(
+            target: "weir::settings",
+            mode = configured.as_str(),
+            "autostart probe requested"
+        );
+        cx.spawn(async move |this, cx| {
+            let status = smol::unblock(move || -> Option<AutostartStatus> {
+                let exe = std::env::current_exe().ok()?;
                 // Read-only backend: probing never pops a UAC prompt.
                 let backend = SystemBackend::new(false);
-                let status = autostart::probe(&backend, &exe);
+                let mut status = autostart::probe(&backend, &exe);
                 if configured == AutostartMode::User
                     && !status.healthy_for(AutostartMode::User)
                     && exe.is_file()
@@ -189,9 +255,19 @@ impl WeirApp {
                         target: "weir::settings",
                         "standard autostart registration repaired"
                     );
+                    status = autostart::probe(&backend, &exe);
                 }
+                Some(status)
             })
-            .ok();
+            .await;
+            if let Some(status) = status {
+                let _ = this.update(cx, |app, cx| {
+                    app.autostart_status = Some(status);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn set_autostart_mode(
@@ -239,7 +315,8 @@ impl WeirApp {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.autostart_pending = false;
                 match result {
-                    Ok(_) => {
+                    Ok(status) => {
+                        app.autostart_status = Some(status);
                         app.settings.autostart_mode = mode;
                         app.persist_prefs();
                         tracing::info!(
@@ -268,5 +345,100 @@ impl WeirApp {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WeirApp;
+    use weir_contract::autostart::{AutostartMode, AutostartStatus};
+
+    fn status(run: bool, task: bool) -> AutostartStatus {
+        AutostartStatus {
+            current_exe: "C:\\Apps\\Weir.exe".to_string(),
+            run_registered: run,
+            run_command: String::new(),
+            run_matches_current: run,
+            task_registered: task,
+            task_command: String::new(),
+            task_matches_current: task,
+            path_drift: false,
+            double_registered: run && task,
+        }
+    }
+
+    #[test]
+    fn cold_start_schtasks_probe_only_runs_for_elevated_mode() {
+        assert!(!WeirApp::startup_autostart_probe_needed(
+            false,
+            AutostartMode::Off
+        ));
+        assert!(!WeirApp::startup_autostart_probe_needed(
+            false,
+            AutostartMode::User
+        ));
+        assert!(WeirApp::startup_autostart_probe_needed(
+            false,
+            AutostartMode::Elevated
+        ));
+        assert!(!WeirApp::startup_autostart_probe_needed(
+            true,
+            AutostartMode::Elevated
+        ));
+        assert!(!WeirApp::startup_autostart_probe_needed(
+            true,
+            AutostartMode::Off
+        ));
+    }
+
+    #[test]
+    fn autostart_status_suffix_covers_pending_mock_and_registration_states() {
+        assert_eq!(
+            WeirApp::autostart_status_suffix(false, true, AutostartMode::User, None),
+            weir_contract::weir_text!("处理中…", "Working…")
+        );
+        assert_eq!(
+            WeirApp::autostart_status_suffix(true, false, AutostartMode::Off, None),
+            weir_contract::weir_text!("演示预览", "Demo")
+        );
+        assert_eq!(
+            WeirApp::autostart_status_suffix(false, false, AutostartMode::Off, None),
+            weir_contract::weir_text!("检测中…", "Checking…")
+        );
+        let clean = status(false, false);
+        assert_eq!(
+            WeirApp::autostart_status_suffix(false, false, AutostartMode::Off, Some(&clean)),
+            weir_contract::weir_text!("未开启", "Off")
+        );
+        let leftover = status(false, true);
+        assert_eq!(
+            WeirApp::autostart_status_suffix(false, false, AutostartMode::Off, Some(&leftover)),
+            weir_contract::weir_text!("需修复", "Repair")
+        );
+        let user_ok = status(true, false);
+        assert_eq!(
+            WeirApp::autostart_status_suffix(false, false, AutostartMode::User, Some(&user_ok)),
+            weir_contract::weir_text!("已生效", "Active")
+        );
+        let elevated_ok = status(false, true);
+        assert_eq!(
+            WeirApp::autostart_status_suffix(
+                false,
+                false,
+                AutostartMode::Elevated,
+                Some(&elevated_ok)
+            ),
+            weir_contract::weir_text!("已生效", "Active")
+        );
+        assert_eq!(
+            WeirApp::autostart_status_suffix(false, false, AutostartMode::Elevated, Some(&clean)),
+            weir_contract::weir_text!("待授权", "Authorize")
+        );
+        let double = status(true, true);
+        assert_eq!(
+            WeirApp::autostart_status_suffix(false, false, AutostartMode::Elevated, Some(&double)),
+            weir_contract::weir_text!("需修复", "Repair"),
+            "double registration is never healthy"
+        );
     }
 }

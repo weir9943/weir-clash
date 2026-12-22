@@ -179,6 +179,8 @@ pub struct CommandState {
     preserve_no_selection: bool,
     loading: bool,
     pending_scroll: Option<usize>,
+    last_scroll_offset_y: Option<Pixels>,
+    deferred_keyboard_scroll: bool,
     /// The placeholder last written to the query input, so that `render` only
     /// writes when it changed — `set_placeholder` notifies, and an
     /// unconditional notify from `render` would redraw every frame.
@@ -216,6 +218,8 @@ impl CommandState {
             preserve_no_selection: false,
             loading: false,
             pending_scroll: None,
+            last_scroll_offset_y: None,
+            deferred_keyboard_scroll: false,
             applied_placeholder: SharedString::default(),
             applied_query: SharedString::default(),
             options: CommandOptions::default(),
@@ -620,9 +624,19 @@ impl CommandState {
         self.model.on_select.clone().zip(index)
     }
 
+    /// Pointer hover selects without scrolling and cancels any pending
+    /// keyboard reveal so wheel/hover and arrow keys never fight over focus.
+    fn hover_select(&mut self, matched_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_index == Some(matched_ix) {
+            return;
+        }
+        self.pending_scroll = None;
+        self.scrolled_row_this_frame = None;
+        self.select(matched_ix, window, cx);
+    }
+
     /// Highlight an item without scrolling it into view. Hover goes through
-    /// here, and revealing a half-clipped edge row would slide the next row
-    /// under the resting cursor, hover-selecting and scrolling in a loop.
+    /// [`Self::hover_select`]; keyboard navigation sets its own pending scroll.
     fn select(&mut self, matched_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_index == Some(matched_ix) {
             return;
@@ -662,8 +676,8 @@ impl CommandState {
         if let Some(next) = enabled
             && self.selected_index != Some(next)
         {
-            self.pending_scroll = self.matched.get(next).map(|matched| matched.row_ix);
             self.select(next, window, cx);
+            self.pending_scroll = self.matched.get(next).map(|matched| matched.row_ix);
         }
     }
 
@@ -1218,7 +1232,7 @@ impl CommandState {
                 this.cursor_default()
                     .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                         if *hovered {
-                            this.select(matched_ix, window, cx);
+                            this.hover_select(matched_ix, window, cx);
                         }
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1279,8 +1293,23 @@ impl Render for CommandState {
             self.measure_rows(window, cx);
         }
 
+        let offset_y = self.scroll_handle.offset().y;
+        let expected_keyboard_move = self.deferred_keyboard_scroll;
+        self.deferred_keyboard_scroll = false;
+        let external_scroll = self
+            .last_scroll_offset_y
+            .is_some_and(|last| last != offset_y)
+            && !expected_keyboard_move;
+        self.last_scroll_offset_y = Some(offset_y);
+        if external_scroll {
+            // The wheel, scrollbar or trackpad moved the viewport: drop any
+            // stale keyboard target so the next frame does not snap back.
+            self.pending_scroll = None;
+            self.scrolled_row_this_frame = None;
+        }
         self.scrolled_row_this_frame = self.pending_scroll;
         if let Some(row_ix) = self.pending_scroll.take() {
+            self.deferred_keyboard_scroll = true;
             self.scroll_handle
                 .scroll_to_item(row_ix, ScrollStrategy::Nearest);
         }
@@ -1292,6 +1321,7 @@ impl Render for CommandState {
         v_flex()
             .id("command")
             .test_support()
+            .min_h_0()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_action_select_up))
@@ -1339,6 +1369,7 @@ impl Render for CommandState {
                     .role(Role::ListBox)
                     .relative()
                     .flex_1()
+                    .min_h_0()
                     // The rows carry their inset on the virtual list itself so
                     // that a mid-scroll clip edge sits flush against the
                     // surrounding dividers; only the empty slot needs the
@@ -1388,8 +1419,11 @@ impl Render for CommandState {
                             // Padding on the virtual list acts like CSS
                             // scroll-padding: the scroll ends keep their inset
                             // while scrolled-under rows paint and clip at the
-                            // list edge.
-                            .p_1()
+                            // list edge. The deeper bottom inset leaves the
+                            // final row clear of the rounded frame.
+                            .pt_1()
+                            .px_1()
+                            .pb_2()
                             .with_sizing_behavior(ListSizingBehavior::Infer)
                             .track_scroll(&self.scroll_handle)
                             .map(|list| {
@@ -3060,6 +3094,115 @@ mod tests {
         assert!(
             state.read_with(cx, |state, _| state.scroll_handle.base_handle().offset().y) < px(0.),
             "selecting the last row should have scrolled the list",
+        );
+    }
+
+    #[gpui::test]
+    fn keyboard_navigation_lands_flush_at_scroll_bottom(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+
+        let (harness, cx) = cx.add_window_view(|window, cx| Harness {
+            state: cx.new(|cx| CommandState::new(window, cx)),
+            command: Rc::new(|state| {
+                Command::new(state).max_h(px(200.)).items((0..40).map(|ix| {
+                    CommandItem::new()
+                        .label(format!("Item {ix}"))
+                        .child(move |_, _| div().h(px(36.)).child(format!("Row {ix}")))
+                }))
+            }),
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| _ = window.draw(cx));
+        let state = cx.update(|_, cx| harness.read(cx).state.clone());
+
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                for _ in 0..39 {
+                    state.select_by(1, window, cx);
+                }
+            });
+            _ = window.draw(cx);
+        });
+        // Let lazily measured rows settle, matching real consecutive frames.
+        for _ in 0..4 {
+            cx.update(|window, cx| _ = window.draw(cx));
+        }
+
+        let (selected, offset_y, max_y) = state.read_with(cx, |state, _| {
+            (
+                state.selected_index(),
+                state.scroll_handle.offset().y.as_f32(),
+                state.scroll_handle.base_handle().max_offset().y.as_f32(),
+            )
+        });
+        assert_eq!(selected, Some(IndexPath::new(39).section(0)));
+        assert!(max_y > 0.);
+        assert!(
+            (offset_y + max_y).abs() <= 1.,
+            "last row should align with the scroll boundary plus bottom inset: offset={offset_y}, max={max_y}"
+        );
+    }
+
+    #[gpui::test]
+    fn hover_selection_cancels_pending_keyboard_scroll(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+
+        let (harness, cx) = cx.add_window_view(|window, cx| Harness {
+            state: cx.new(|cx| CommandState::new(window, cx)),
+            command: Rc::new(|state| {
+                Command::new(state)
+                    .max_h(px(200.))
+                    .items((0..50).map(|ix| CommandItem::new().label(format!("Item {ix}"))))
+            }),
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| _ = window.draw(cx));
+        let state = cx.update(|_, cx| harness.read(cx).state.clone());
+
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| state.select_by(1, window, cx));
+            // A real pointer hover before the next frame takes over selection
+            // and must cancel the keyboard reveal target.
+            state.update(cx, |state, cx| state.hover_select(25, window, cx));
+            _ = window.draw(cx);
+        });
+
+        let (selected, offset_y) = state.read_with(cx, |state, _| {
+            (state.selected_index(), state.scroll_handle.offset().y)
+        });
+        assert_eq!(selected, Some(IndexPath::new(25).section(0)));
+        assert_eq!(offset_y, px(0.), "hover must never scroll the list");
+    }
+
+    #[gpui::test]
+    fn external_wheel_scroll_drops_stale_keyboard_target(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+
+        let (harness, cx) = cx.add_window_view(|window, cx| Harness {
+            state: cx.new(|cx| CommandState::new(window, cx)),
+            command: Rc::new(|state| {
+                Command::new(state)
+                    .max_h(px(200.))
+                    .items((0..50).map(|ix| CommandItem::new().label(format!("Item {ix}"))))
+            }),
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| _ = window.draw(cx));
+        let state = cx.update(|_, cx| harness.read(cx).state.clone());
+
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                state.pending_scroll = Some(49);
+                state.scroll_handle.set_offset(point(px(0.), px(-40.)));
+                cx.notify();
+            });
+            _ = window.draw(cx);
+        });
+
+        let offset_y = state.read_with(cx, |state, _| state.scroll_handle.offset().y);
+        assert!(
+            offset_y > px(-200.) && offset_y < px(0.),
+            "external scroll offset must be respected instead of snapping to row 49: {offset_y:?}"
         );
     }
 

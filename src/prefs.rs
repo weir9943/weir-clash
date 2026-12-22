@@ -103,10 +103,14 @@ pub struct StoredPrefs {
     pub update_channel: String,
     #[serde(default)]
     pub agent_control: AgentControl,
-    /// Dev builds only: controls the bottom-right `!` feedback entry. Stable
-    /// builds always hide the entry regardless of this persisted value.
+    /// Dev/non-stable builds only: controls the bottom-right `!` feedback entry.
+    /// Stable builds always hide the entry regardless of this persisted value.
     #[serde(default = "default_true")]
     pub show_dev_bug_button: bool,
+    /// Remembers that the first-launch import card was skipped so restarts
+    /// land directly on the empty overview with the Ctrl+V hint.
+    #[serde(default)]
+    pub onboarding_skipped: bool,
     /// Latency probe worker bound (1..=32); read live per test batch.
     #[serde(default = "default_speed_concurrency")]
     pub speed_test_concurrency: u32,
@@ -134,6 +138,7 @@ impl Default for StoredPrefs {
             update_channel: default_update_channel(),
             agent_control: AgentControl::ReadOnly,
             show_dev_bug_button: true,
+            onboarding_skipped: false,
             speed_test_concurrency: default_speed_concurrency(),
             speed_test_timeout_ms: default_speed_timeout_ms(),
             speed_test_url: default_speed_test_url(),
@@ -283,6 +288,20 @@ mod tests {
     use weir_contract::autostart::AutostartMode;
     use weir_contract::config_schema;
     use weir_updater::UpdateTrack;
+
+    #[test]
+    fn onboarding_skip_round_trips_and_legacy_settings_default_to_false() {
+        let legacy = br#"{"dark":false,"launch_at_login":false}"#;
+        let prefs = StoredPrefs::from_json_bytes(legacy).expect("legacy prefs");
+        assert!(!prefs.onboarding_skipped);
+        let skipped = StoredPrefs {
+            onboarding_skipped: true,
+            ..StoredPrefs::default()
+        };
+        let bytes = serde_json::to_vec(&skipped).expect("serialize skipped");
+        let restored = StoredPrefs::from_json_bytes(&bytes).expect("reload skipped");
+        assert!(restored.onboarding_skipped);
+    }
 
     #[test]
     fn stored_prefs_round_trips_theme_choice() {

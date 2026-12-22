@@ -80,7 +80,9 @@ impl AgentError {
             | "AI_BIND_FAILED"
             | "AUTOSTART_FAILED"
             | "AUTOSTART_ELEVATION_REQUIRED"
-            | "UAC_CANCELLED" => 5,
+            | "UAC_CANCELLED"
+            | "UWP_ELEVATION_REQUIRED"
+            | "UWP_FAILED" => 5,
             "NODE_NOT_FOUND" | "CONNECTION_NOT_FOUND" | "NOT_FOUND" => 6,
             "SUPERVISOR_OFFLINE" | "CORE_OFFLINE" | "CORE_UNHEALTHY" => 7,
             "INTERNAL" => 1,
@@ -943,7 +945,7 @@ fn apply_error(err: crate::override_store::ApplyError) -> AgentError {
 }
 
 /// Local reads (settings/rule/override list) also honor `Agent control = Off`.
-fn require_read_gate(home: &Path) -> Result<(), AgentError> {
+pub fn require_read_gate(home: &Path) -> Result<(), AgentError> {
     if !local_agent_control(home).allows_reads() {
         return Err(AgentError::new(
             "AGENT_CONTROL_OFF",
@@ -1895,7 +1897,7 @@ pub fn schema_json() -> Value {
                 "read_only_write": "AGENT_READ_ONLY"
             },
             "writes_require": "full",
-            "read_only_allows": ["status", "node list", "mode get", "sysproxy get", "tun get", "autostart status", "traffic summary", "connections", "config inspect", "config validate", "config patch --dry-run", "settings list", "settings get", "rule list", "override show", "override diff", "override validate", "diagnostics export", "audit run", "audit webrtc", "ai doctor", "ai route --dry-run", "ai bind --dry-run", "schema"],
+            "read_only_allows": ["status", "node list", "mode get", "sysproxy get", "tun get", "autostart status", "traffic summary", "connections", "config inspect", "config validate", "config patch --dry-run", "settings list", "settings get", "rule list", "override show", "override diff", "override validate", "diagnostics export", "audit run", "audit webrtc", "ai doctor", "ai route --dry-run", "ai bind --dry-run", "uwp list", "schema"],
             "optimistic_lock": {"flag": "--if-revision", "field": "if_revision", "error_code": "REVISION_CONFLICT"}
         },
         "exit_codes": {
@@ -1917,6 +1919,7 @@ pub fn schema_json() -> Value {
             "TUN_STOP_FAILED", "TUN_ACTIVE", "TUN_INSTALL_FAILED", "TUN_UNINSTALL_FAILED",
             "TAKEOVER_CONFLICT", "AI_BIND_FAILED",
             "AUTOSTART_FAILED", "AUTOSTART_ELEVATION_REQUIRED",
+            "UWP_ELEVATION_REQUIRED", "UWP_FAILED",
             "UAC_CANCELLED", "NODE_NOT_FOUND", "CONNECTION_NOT_FOUND",
             "SUPERVISOR_OFFLINE", "CORE_OFFLINE", "CORE_UNHEALTHY", "INTERNAL"
         ],
@@ -1967,6 +1970,9 @@ pub fn schema_json() -> Value {
             {"name": "override validate", "usage": "weir override validate [path] [--json]", "permission": "read-only preflight; path must stay inside the runtime directory"},
             {"name": "override rollback", "usage": "weir override rollback [--json]", "permission": "write (full); restores runtime/override.json.bak through preflight"},
             {"name": "override reset", "usage": "weir override reset [--json]", "permission": "write (full); resets override.json to {} through preflight"},
+            {"name": "uwp list", "usage": "weir uwp list [--json] [--mock]", "permission": "read"},
+            {"name": "uwp exempt", "usage": "weir uwp exempt <sid|name> [--remove] [--json] [--mock] | weir uwp exempt --all [--remove] [--json] [--mock]", "permission": "write (full); never triggers UAC; requires an elevated process for real changes"},
+            {"name": "uwp clear", "usage": "weir uwp clear [--json] [--mock]", "permission": "write (full); restores default loopback exemptions; never triggers UAC"},
             {"name": "diagnostics export", "usage": "weir diagnostics export [--json]", "permission": "diagnostics (read-only allowed)"},
             {"name": "audit run", "usage": "weir audit run [--checks connectivity,dns,stun,ip] [--json] [--progress] [--open-browser]", "permission": "read-only"},
             {"name": "audit webrtc", "usage": "weir audit webrtc [--json]", "permission": "read-only (opens system default browser; no WebView)"},

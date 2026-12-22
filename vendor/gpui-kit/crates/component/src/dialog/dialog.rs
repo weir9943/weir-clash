@@ -876,6 +876,7 @@ impl RenderOnce for Dialog {
                                             // outside its border, without moving anything.
                                             v_flex()
                                                 .flex_1()
+                                                .min_h_0()
                                                 .overflow_hidden()
                                                 .py(FOCUS_RING_WIDTH)
                                                 .my(-FOCUS_RING_WIDTH)
@@ -910,6 +911,7 @@ impl RenderOnce for Dialog {
                                                     this.child(
                                                         div()
                                                             .flex_1()
+                                                            .min_h_0()
                                                             .overflow_hidden()
                                                             .my(-FOCUS_RING_WIDTH)
                                                             .child(

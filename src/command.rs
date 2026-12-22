@@ -15,6 +15,12 @@ use crate::app::{Page, TakeoverMemory, WeirApp, master_command_row};
 use crate::mock::ProxyMode;
 use crate::theme::{MONO_FAMILY, palette};
 
+/// Leaves room for the dialog margin, query field and footer inside the
+/// compact window; the palette must never push its last rows off-screen.
+pub(crate) fn command_list_max_height(viewport_height: f32) -> f32 {
+    (viewport_height - 220.0).clamp(180.0, 560.0)
+}
+
 #[derive(Clone)]
 pub(crate) enum CommandTarget {
     Navigate(Page),
@@ -414,6 +420,7 @@ impl WeirApp {
 
         let weak = cx.weak_entity();
         let focus_on_mount = Rc::new(Cell::new(true));
+        let list_max_h = command_list_max_height(window.viewport_size().height.as_f32());
 
         window.open_dialog(cx, move |dialog, window, _| {
             let dialog_w = 620.0_f32
@@ -448,7 +455,7 @@ impl WeirApp {
                             .bordered(false)
                             .rounded(px(14.))
                             .placeholder(weir_text!("搜索命令或节点…", "Search commands or nodes…"))
-                            .max_h(px(560.))
+                            .max_h(px(list_max_h))
                             .empty(|_, _, cx| {
                                 let p = palette(cx.theme().is_dark());
                                 v_flex()
@@ -721,9 +728,25 @@ fn footer_hint(
 
 #[cfg(test)]
 mod tests {
-    use super::{system_proxy_command_state, tun_command_state};
+    use super::{command_list_max_height, system_proxy_command_state, tun_command_state};
     use crate::app::TakeoverMemory;
     use weir_contract::weir_text;
+
+    #[test]
+    fn command_palette_list_height_fits_compact_and_standard_windows() {
+        assert_eq!(command_list_max_height(740.0), 520.0);
+        assert_eq!(command_list_max_height(640.0), 420.0);
+        assert_eq!(command_list_max_height(360.0), 180.0);
+        assert_eq!(command_list_max_height(1200.0), 560.0);
+        for viewport in [640.0_f32, 720.0, 740.0, 900.0, 1400.0] {
+            let list = command_list_max_height(viewport);
+            // query field + footer + focus ring + dialog gaps stay inside the viewport
+            assert!(
+                list + 220.0 <= viewport.max(400.0),
+                "viewport {viewport}: list {list} leaves no room for chrome"
+            );
+        }
+    }
 
     #[test]
     fn command_palette_system_proxy_state_maps_to_windows_proxy() {

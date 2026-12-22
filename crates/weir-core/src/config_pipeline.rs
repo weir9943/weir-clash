@@ -85,6 +85,16 @@ pub struct PipelineResult {
     pub issue: Option<ConfigIssueSnapshot>,
     pub duration_ms: u32,
     pub hot_reloaded: bool,
+    /// `overrides.mixed-port` from the validated override document that was
+    /// applied with this pipeline run, when one was parsed.
+    pub mixed_port: Option<u16>,
+}
+
+/// A preflighted composition plus the validated override's effective port.
+#[derive(Clone, Debug)]
+pub struct PreparedConfig {
+    pub text: String,
+    pub mixed_port: Option<u16>,
 }
 
 pub fn minimal_base_config(cfg: &PipelineConfig) -> Vec<u8> {
@@ -163,6 +173,17 @@ pub fn prepare_active_text(
     override_path: &Path,
     cfg: &PipelineConfig,
 ) -> Result<String, ConfigIssueSnapshot> {
+    prepare_active_config(paths, slot_bin, override_path, cfg).map(|prepared| prepared.text)
+}
+
+/// Same as [`prepare_active_text`], retaining the validated override fields
+/// the supervisor caches after a successful reload.
+pub fn prepare_active_config(
+    paths: &RuntimePaths,
+    slot_bin: &Path,
+    override_path: &Path,
+    cfg: &PipelineConfig,
+) -> Result<PreparedConfig, ConfigIssueSnapshot> {
     let (file_name, is_yaml) = override_file_format(override_path);
     compose_and_preflight(
         paths,
@@ -182,7 +203,7 @@ pub fn prepare_profile_text_result(
     slot_bin: &Path,
     profile_raw: &str,
     cfg: &PipelineConfig,
-) -> Result<String, ConfigIssueSnapshot> {
+) -> Result<PreparedConfig, ConfigIssueSnapshot> {
     let override_path = paths.active_override();
     let (file_name, is_yaml) = override_file_format(&override_path);
     compose_and_preflight(
@@ -270,6 +291,7 @@ fn commit_composed_named(
         issue: None,
         duration_ms: 0,
         hot_reloaded,
+        mixed_port: None,
     }
 }
 
@@ -291,8 +313,14 @@ fn run_pipeline_inner(
     cfg: &PipelineConfig,
 ) -> PipelineResult {
     let (file_name, _) = override_file_format(override_path);
-    match prepare_active_text(paths, slot_bin, override_path, cfg) {
-        Ok(text) => commit_composed_named(paths, &text, cfg, &file_name),
+    match prepare_active_config(paths, slot_bin, override_path, cfg) {
+        Ok(prepared) => {
+            let mut result = commit_composed_named(paths, &prepared.text, cfg, &file_name);
+            if result.issue.is_none() {
+                result.mixed_port = prepared.mixed_port;
+            }
+            result
+        }
         Err(issue) => failed(issue),
     }
 }
@@ -328,7 +356,8 @@ pub fn preflight_override_text(
         file_name,
         is_yaml,
         cfg,
-    );
+    )
+    .map(|prepared| prepared.text);
     finish_preflight(result, started)
 }
 
@@ -374,7 +403,8 @@ pub fn preflight_active(
         &file_name,
         is_yaml,
         cfg,
-    );
+    )
+    .map(|prepared| prepared.text);
     finish_preflight(result, started)
 }
 
@@ -407,7 +437,8 @@ pub fn preflight_profile_text(
         &file_name,
         is_yaml,
         cfg,
-    );
+    )
+    .map(|prepared| prepared.text);
     finish_preflight(result, started)
 }
 
@@ -421,7 +452,7 @@ fn compose_and_preflight(
     file_name: &str,
     is_yaml: bool,
     cfg: &PipelineConfig,
-) -> Result<String, ConfigIssueSnapshot> {
+) -> Result<PreparedConfig, ConfigIssueSnapshot> {
     let owned_raw;
     let raw = match override_raw {
         Some(raw) => raw,
@@ -675,7 +706,10 @@ fn compose_and_preflight(
     }
     let _ = fs::remove_file(&temp_path);
     share_preflight_geodata(paths);
-    Ok(composed_text)
+    Ok(PreparedConfig {
+        text: composed_text,
+        mixed_port: doc.overrides.mixed_port,
+    })
 }
 
 /// Geodata defaults:
@@ -878,6 +912,7 @@ fn failed(issue: ConfigIssueSnapshot) -> PipelineResult {
         issue: Some(issue),
         duration_ms: 0,
         hot_reloaded: false,
+        mixed_port: None,
     }
 }
 

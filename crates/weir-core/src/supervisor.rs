@@ -21,9 +21,9 @@ use weir_contract::{
 use crate::agent::{sanitize_external, sanitize_name, sanitize_rule, sanitize_text};
 use crate::app_whitelist::{self, AppWhitelistConfig};
 use crate::config_pipeline::{
-    PipelineConfig, commit_composed_config, ensure_default_override, minimal_base_config,
-    preflight_active, preflight_override_text, prepare_active_text, prepare_profile_text_result,
-    run_pipeline,
+    PipelineConfig, PreparedConfig, commit_composed_config, ensure_default_override,
+    minimal_base_config, preflight_active, preflight_override_text, prepare_active_config,
+    prepare_profile_text_result, run_pipeline,
 };
 use crate::data_plane::DataPlaneCollector;
 use crate::delay_test::{DelayProbe, DelayTestRunner};
@@ -96,7 +96,8 @@ impl OpAccess {
 fn classify_op(op: &str, params: &Value) -> OpAccess {
     match op {
         "ping" | "snapshot" | "agent_status" | "tun_status" | "node_list" | "connections_list"
-        | "config_inspect" | "config_validate" | "test_delays_status" => OpAccess::Read,
+        | "config_inspect" | "config_validate" | "test_delays_status" | "node_detail"
+        | "uwp_list" => OpAccess::Read,
         "config_patch" => {
             if params
                 .get("dry_run")
@@ -151,7 +152,8 @@ impl Manifest {
     }
 }
 
-const CONTROL_MAX_LINE: usize = 64 * 1024;
+// Local YAML imports carry up to 8 MiB documents JSON-escaped on one line.
+const CONTROL_MAX_LINE: usize = 16 * 1024 * 1024;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const CORE_RESTART_MAX_ATTEMPTS: u32 = 3;
 
@@ -166,6 +168,11 @@ enum ProfileJob {
         name: String,
         raw_yaml: String,
         cleaned: CleanOutcome,
+    },
+    LocalNodes {
+        name: String,
+        cleaned: CleanOutcome,
+        nodes: Vec<Value>,
     },
     Select {
         id: String,
@@ -193,11 +200,11 @@ enum TunJobKind {
 enum WorkerEvent {
     ProfilePrepared {
         job: ProfileJob,
-        result: Result<String, ConfigIssueSnapshot>,
+        result: Result<PreparedConfig, ConfigIssueSnapshot>,
     },
     ConfigPrepared {
         kind: ConfigJobKind,
-        result: Result<String, ConfigIssueSnapshot>,
+        result: Result<PreparedConfig, ConfigIssueSnapshot>,
     },
     TunFinished {
         kind: TunJobKind,
@@ -244,6 +251,9 @@ struct ProbeFailure {
 pub struct Supervisor {
     paths: RuntimePaths,
     runtime: RuntimeConfig,
+    /// Cached `overrides.mixed-port` (or runtime fallback). Refreshed only at
+    /// bootstrap and after a validated config apply; hot paths read memory.
+    effective_mixed_port: u16,
     manifest: Manifest,
     child: Option<Child>,
     core_running: bool,
@@ -471,9 +481,12 @@ impl Supervisor {
         let scm = tun::scm_state();
         let tun_alignment = tun::probe_alignment(scm.installed, scm.running);
         let subscriptions = SubscriptionManager::new(&paths);
+        let initial_mixed_port =
+            crate::override_store::effective_mixed_port(&paths).unwrap_or(runtime.mixed_port);
         let mut sup = Self {
             paths,
             runtime,
+            effective_mixed_port: initial_mixed_port,
             manifest,
             child: None,
             core_running: false,
@@ -1011,6 +1024,16 @@ impl Supervisor {
             "snapshot" => RpcResponse::ok(id, self.snapshot_value()),
             "agent_status" => RpcResponse::ok(id, self.agent_status_value()),
             "node_list" => self.handle_node_list(id, &req.params),
+            "node_detail" => self.handle_node_detail(id, &req.params),
+            "uwp_list" => match crate::uwp::system_list() {
+                Ok(data) => RpcResponse::ok(id, data),
+                Err(failure) => RpcResponse::err(id, failure.code, failure.message),
+            },
+            "uwp_exempt" => self.handle_uwp_exempt(id, &req.params),
+            "uwp_clear" => match crate::uwp::system_clear() {
+                Ok(data) => RpcResponse::ok(id, data),
+                Err(failure) => RpcResponse::err(id, failure.code, failure.message),
+            },
             "connections_list" => self.handle_connections_list(id, &req.params),
             "config_inspect" => self.handle_config_inspect(id),
             "config_validate" => self.handle_config_validate(id),
@@ -1312,6 +1335,49 @@ impl Supervisor {
                     Err(err) => RpcResponse::err(id, "BAD_PARAM", err),
                 }
             }
+            "local_nodes_import" => {
+                let Some(text) = req.params.get("text").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "BAD_PARAM", "text is required");
+                };
+                if self.profile_apply_inflight {
+                    return RpcResponse::err(
+                        id,
+                        "SUBSCRIPTION_BUSY",
+                        "another profile apply is running",
+                    );
+                }
+                self.subscriptions.clear_notice();
+                let prepared = match crate::local_nodes::prepare_import(&self.paths, text) {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        self.subscriptions.note_error(err.clone());
+                        return RpcResponse::err(id, "CONFIG_REJECTED", sanitize_text(&err));
+                    }
+                };
+                let cleaned = match self.subscriptions.prepare_local_nodes(&prepared.yaml) {
+                    Ok(cleaned) => cleaned,
+                    Err(err) => {
+                        self.subscriptions.note_error(err.clone());
+                        return RpcResponse::err(id, "CONFIG_REJECTED", sanitize_text(&err));
+                    }
+                };
+                let node_count = prepared.nodes.len();
+                let worker_yaml = cleaned.yaml.clone();
+                let name = weir_text!("我的自建", "Local Nodes").to_string();
+                self.spawn_profile_worker(
+                    ProfileJob::LocalNodes {
+                        name,
+                        cleaned,
+                        nodes: prepared.nodes,
+                    },
+                    worker_yaml,
+                );
+                self.log(format!("local nodes preflight started nodes={node_count}"));
+                RpcResponse::ok(
+                    id,
+                    json!({ "accepted": true, "pending": true, "revision": self.revision }),
+                )
+            }
             "subscription_import_yaml" => {
                 let Some(yaml) = req.params.get("yaml").and_then(Value::as_str) else {
                     return RpcResponse::err(id, "BAD_PARAM", "yaml is required");
@@ -1326,6 +1392,7 @@ impl Supervisor {
                         "another profile apply is running",
                     );
                 }
+                self.subscriptions.clear_notice();
                 let raw_yaml = yaml.to_string();
                 let name = req
                     .params
@@ -1760,6 +1827,66 @@ impl Supervisor {
                 "last_error": sanitize_text(&self.tun_last_error),
             },
         })
+    }
+
+    fn handle_node_detail(&self, id: u64, params: &Value) -> RpcResponse {
+        let name = match param_str(params, "name") {
+            Ok(Some(value)) if !value.trim().is_empty() && value.chars().count() <= 256 => value,
+            Ok(_) => return RpcResponse::err(id, "BAD_PARAM", "name is required"),
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        let group = match param_str(params, "group") {
+            Ok(value) => value.unwrap_or_default(),
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        let Some(profile) = self.paths.active_profile() else {
+            return RpcResponse::err(id, "NOT_FOUND", "no active profile is available");
+        };
+        let Ok(raw) = fs::read_to_string(&profile) else {
+            return RpcResponse::err(id, "NOT_FOUND", "active profile cannot be read");
+        };
+        let source_file = if self.subscriptions.active_id() == "local-nodes" {
+            "local-nodes.json"
+        } else {
+            "profile.yaml"
+        };
+        match crate::node_detail::lookup_detail(&raw, name.trim(), group.trim(), source_file) {
+            Ok(detail) => match serde_json::to_value(detail) {
+                Ok(value) => RpcResponse::ok(id, value),
+                Err(_) => RpcResponse::err(id, "INTERNAL", "cannot serialize node detail"),
+            },
+            Err(_) => RpcResponse::err(
+                id,
+                "NODE_NOT_FOUND",
+                "node is not defined in the active profile",
+            ),
+        }
+    }
+
+    fn handle_uwp_exempt(&self, id: u64, params: &Value) -> RpcResponse {
+        let target = match param_str(params, "target") {
+            Ok(value) => value.filter(|text| !text.trim().is_empty()),
+            Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
+        };
+        let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let exempt = params
+            .get("exempt")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let parsed = match target.as_deref() {
+            Some(raw) => match crate::uwp::UwpTarget::parse(raw) {
+                Ok(target) => Some(target),
+                Err(failure) => return RpcResponse::err(id, failure.code, failure.message),
+            },
+            None => None,
+        };
+        if parsed.is_none() && !all {
+            return RpcResponse::err(id, "BAD_PARAM", "provide target or all");
+        }
+        match crate::uwp::system_apply(parsed.as_ref(), all, exempt) {
+            Ok(data) => RpcResponse::ok(id, data),
+            Err(failure) => RpcResponse::err(id, failure.code, failure.message),
+        }
     }
 
     fn handle_node_list(&self, id: u64, params: &Value) -> RpcResponse {
@@ -2243,7 +2370,7 @@ impl Supervisor {
     /// Proxy listener port: a controlled `overrides.mixed-port` wins over the
     /// randomly selected runtime port so system proxy and probes stay aligned.
     fn effective_mixed_port(&self) -> u16 {
-        crate::override_store::effective_mixed_port(&self.paths).unwrap_or(self.runtime.mixed_port)
+        self.effective_mixed_port
     }
 
     fn revalidate_config(&mut self, force: bool, _from_watcher: bool) {
@@ -2286,6 +2413,7 @@ impl Supervisor {
                 if result.hot_reloaded {
                     self.config.reload_count = self.config.reload_count.saturating_add(1);
                 }
+                self.effective_mixed_port = result.mixed_port.unwrap_or(self.runtime.mixed_port);
                 self.config.verified = true;
                 self.config.error = None;
                 self.config.last_good_at = now();
@@ -2437,6 +2565,7 @@ impl Supervisor {
                 ))
             }
             None => {
+                self.effective_mixed_port = result.mixed_port.unwrap_or(self.runtime.mixed_port);
                 self.config.verified = true;
                 self.config.error = None;
                 self.config.last_good_at = now();
@@ -3054,6 +3183,7 @@ impl Supervisor {
         }
         self.runtime.mixed_port = mixed_port;
         self.runtime.api_port = api_port;
+        self.effective_mixed_port = mixed_port;
         save_runtime_config(&self.paths, &self.runtime).map_err(fail)?;
         self.log(format!(
             "runtime ports were occupied; switched to mixed={} api={}",
@@ -3478,7 +3608,7 @@ impl Supervisor {
             .name("weir-config-preflight".into())
             .spawn(move || {
                 let override_path = paths.active_override();
-                let result = prepare_active_text(&paths, &slot_bin, &override_path, &cfg);
+                let result = prepare_active_config(&paths, &slot_bin, &override_path, &cfg);
                 let _ = tx.send(WorkerEvent::ConfigPrepared { kind, result });
             });
         match spawned {
@@ -3510,7 +3640,7 @@ impl Supervisor {
                     sanitize_text(&err)
                 ));
             }
-            ProfileJob::LocalImport { .. } => {
+            ProfileJob::LocalImport { .. } | ProfileJob::LocalNodes { .. } => {
                 self.subscriptions.note_error(err.clone());
                 self.log(format!(
                     "local subscription rejected: {}",
@@ -3534,7 +3664,11 @@ impl Supervisor {
         }
     }
 
-    fn finish_profile_job(&mut self, job: ProfileJob, result: Result<String, ConfigIssueSnapshot>) {
+    fn finish_profile_job(
+        &mut self,
+        job: ProfileJob,
+        result: Result<PreparedConfig, ConfigIssueSnapshot>,
+    ) {
         if let ProfileJob::Subscription {
             job: pending_job,
             fetched,
@@ -3575,9 +3709,13 @@ impl Supervisor {
                 return;
             }
         };
+        let composed_text = composed.text;
+        let composed_mixed_port = composed.mixed_port;
         let yaml = match &job {
             ProfileJob::Subscription { fetched, .. } => fetched.cleaned.yaml.clone(),
-            ProfileJob::LocalImport { cleaned, .. } => cleaned.yaml.clone(),
+            ProfileJob::LocalImport { cleaned, .. } | ProfileJob::LocalNodes { cleaned, .. } => {
+                cleaned.yaml.clone()
+            }
             ProfileJob::Select { yaml, .. } | ProfileJob::DeleteFallback { yaml, .. } => {
                 yaml.clone()
             }
@@ -3616,7 +3754,7 @@ impl Supervisor {
             .map(|bytes| hash_bytes(&bytes));
         self.last_profile_hash = fs::read(&profile_path).ok().map(|bytes| hash_bytes(&bytes));
         let cfg = self.pipeline_config(self.core_running && self.healthy);
-        let outcome = commit_composed_config(&self.paths, &composed, &cfg);
+        let outcome = commit_composed_config(&self.paths, &composed_text, &cfg);
         match outcome.issue {
             Some(issue) => {
                 let summary = sanitize_text(&issue.summary);
@@ -3650,6 +3788,7 @@ impl Supervisor {
                 self.fail_profile_job(job, err);
             }
             None => {
+                self.effective_mixed_port = composed_mixed_port.unwrap_or(self.runtime.mixed_port);
                 self.config.checked_at = now();
                 self.config.duration_ms = outcome.duration_ms.max(1);
                 self.config.seq = self.config.seq.saturating_add(1);
@@ -3710,6 +3849,30 @@ impl Supervisor {
                     ));
                 }
             }
+            ProfileJob::LocalNodes {
+                name,
+                cleaned,
+                nodes,
+            } => {
+                if let Err(err) = self
+                    .subscriptions
+                    .commit_local_nodes(&name, &cleaned, &nodes)
+                {
+                    self.subscriptions
+                        .note_error(format!("cannot persist local nodes profile: {err}"));
+                    self.log(format!(
+                        "local nodes persist failed: {}",
+                        sanitize_text(&err)
+                    ));
+                } else {
+                    self.bump_revision();
+                    self.log(format!(
+                        "local nodes applied nodes={} skipped={}",
+                        cleaned.total_proxies,
+                        cleaned.skipped_nodes.len()
+                    ));
+                }
+            }
             ProfileJob::Select { id, .. } => {
                 self.subscriptions.commit_select(&id);
                 self.bump_revision();
@@ -3725,7 +3888,7 @@ impl Supervisor {
     fn finish_config_job(
         &mut self,
         kind: ConfigJobKind,
-        result: Result<String, ConfigIssueSnapshot>,
+        result: Result<PreparedConfig, ConfigIssueSnapshot>,
     ) {
         match result {
             Err(issue) => {
@@ -3739,9 +3902,9 @@ impl Supervisor {
                 ));
                 self.config.error = Some(issue);
             }
-            Ok(composed) => {
+            Ok(prepared) => {
                 let cfg = self.pipeline_config(self.core_running && self.healthy);
-                let outcome = commit_composed_config(&self.paths, &composed, &cfg);
+                let outcome = commit_composed_config(&self.paths, &prepared.text, &cfg);
                 self.config.checked_at = now();
                 self.config.duration_ms = outcome.duration_ms.max(1);
                 self.config.seq = self.config.seq.saturating_add(1);
@@ -3758,6 +3921,8 @@ impl Supervisor {
                         if outcome.hot_reloaded {
                             self.config.reload_count = self.config.reload_count.saturating_add(1);
                         }
+                        self.effective_mixed_port =
+                            prepared.mixed_port.unwrap_or(self.runtime.mixed_port);
                         self.config.verified = true;
                         self.config.error = None;
                         self.config.last_good_at = now();
@@ -4281,6 +4446,13 @@ fn audit_subject(op: &str, params: &Value) -> String {
         }
         "diagnostics_export" => "diagnostics".to_string(),
         "subscription_add" => "[redacted-url]".to_string(),
+        "node_detail" => "node-detail".to_string(),
+        "uwp_exempt" => params
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or("uwp")
+            .to_string(),
+        "local_nodes_import" => "local-nodes".to_string(),
         "subscription_import_yaml" => params
             .get("name")
             .and_then(Value::as_str)
@@ -4664,9 +4836,11 @@ mod tests {
         };
         let subscriptions = SubscriptionManager::new(&paths);
         let (worker_tx, worker_rx) = channel();
+        let effective_mixed_port = runtime.mixed_port;
         Supervisor {
             paths,
             runtime,
+            effective_mixed_port,
             manifest,
             child: None,
             core_running: true,
@@ -5055,6 +5229,59 @@ mod tests {
         sup_thread.join().expect("join supervisor");
         stop_api.store(true, Ordering::Release);
         api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cached_mixed_port_ignores_disk_until_reload_and_refreshes_on_apply() {
+        let home = std::env::temp_dir().join(format!(
+            "weir-port-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        sup.core_running = false;
+        sup.healthy = false;
+        sup.runtime.mixed_port = 12001;
+        sup.effective_mixed_port = 12001;
+
+        // A different valid override on disk must not be read by snapshot().
+        fs::write(
+            &sup.paths.override_json,
+            r#"{"schema_version":1,"overrides":{"mixed-port":17999}}"#,
+        )
+        .unwrap();
+        assert_eq!(sup.snapshot().mixed_port, 12001);
+
+        // Even malformed bytes cannot affect snapshot(): that would require I/O.
+        fs::write(&sup.paths.override_json, "{not valid json").unwrap();
+        assert_eq!(sup.snapshot().mixed_port, 12001);
+
+        // Completing a validated reload publishes the parsed override value.
+        sup.finish_config_job(
+            ConfigJobKind::Watch,
+            Ok(PreparedConfig {
+                text: "{\"mixed-port\":17999}".to_string(),
+                mixed_port: Some(17999),
+            }),
+        );
+        assert_eq!(sup.snapshot().mixed_port, 17999);
+
+        // A rejected candidate keeps the last healthy cached port.
+        sup.finish_config_job(
+            ConfigJobKind::Watch,
+            Err(ConfigIssueSnapshot {
+                file: "override.json".to_string(),
+                line: 1,
+                column: 1,
+                summary: "rejected".to_string(),
+                detail: "invalid".to_string(),
+            }),
+        );
+        assert_eq!(sup.snapshot().mixed_port, 17999);
         let _ = fs::remove_dir_all(&home);
     }
 

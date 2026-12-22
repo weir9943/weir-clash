@@ -18,6 +18,9 @@ struct Cli {
     /// Emit deterministic single-line JSON output (may also follow the subcommand).
     #[arg(long)]
     json: bool,
+    /// Use the in-memory UWP fixture for `weir uwp` (never touches the host).
+    #[arg(long, global = true)]
+    mock: bool,
     /// Stream NDJSON progress events on stderr (audit / ai subcommands).
     #[arg(long, global = true)]
     progress: bool,
@@ -110,6 +113,11 @@ enum Cmd {
     Ai {
         #[command(subcommand)]
         cmd: AiCmd,
+    },
+    /// Inspect or change UWP AppContainer loopback exemptions (CheckNetIsolation).
+    Uwp {
+        #[command(subcommand)]
+        cmd: UwpCmd,
     },
     /// Print the CLI + MCP self-description JSON.
     Schema,
@@ -369,6 +377,27 @@ enum OverrideCmd {
     Rollback(JsonOut),
     /// Reset runtime/override.json to {} through preflight (previous file kept as .bak).
     Reset(JsonOut),
+}
+
+#[derive(Subcommand, Debug)]
+enum UwpCmd {
+    /// List installed UWP AppContainers with loopback exemption status.
+    List(JsonOut),
+    /// Add or remove one exemption by SID/package family name, or all with --all.
+    Exempt {
+        /// AppContainer SID or package family name.
+        target: Option<String>,
+        /// Apply to every installed UWP package.
+        #[arg(long, conflicts_with = "target")]
+        all: bool,
+        /// Remove the exemption instead of adding it.
+        #[arg(long)]
+        remove: bool,
+        #[command(flatten)]
+        out: JsonOut,
+    },
+    /// Restore defaults by clearing the loopback exemption list.
+    Clear(JsonOut),
 }
 
 #[derive(Subcommand, Debug)]
@@ -805,7 +834,9 @@ fn plan(top_json: bool, cmd: Cmd) -> Result<Plan, Box<(bool, AgentError)>> {
             },
         },
         Cmd::Schema | Cmd::Mcp => unreachable!("handled before planning"),
-        Cmd::Audit { .. } | Cmd::Ai { .. } => unreachable!("handled before planning"),
+        Cmd::Audit { .. } | Cmd::Ai { .. } | Cmd::Uwp { .. } => {
+            unreachable!("handled before planning")
+        }
     };
     Ok(plan)
 }
@@ -840,6 +871,7 @@ pub fn run() -> i32 {
     let home = weir_contract::resolve_home();
     let top_json = cli.json;
     let progress = cli.progress;
+    let mock = cli.mock;
     match cli.cmd {
         Cmd::Schema => {
             let schema = agent::schema_json();
@@ -849,6 +881,19 @@ pub fn run() -> i32 {
             );
             0
         }
+        Cmd::Uwp { cmd } => match cmd {
+            UwpCmd::List(out) => emit(top_json || out.json, crate::uwp::cli_list(&home, mock)),
+            UwpCmd::Exempt {
+                target,
+                all,
+                remove,
+                out,
+            } => emit(
+                top_json || out.json,
+                crate::uwp::cli_exempt(&home, target.as_deref(), all, !remove, mock),
+            ),
+            UwpCmd::Clear(out) => emit(top_json || out.json, crate::uwp::cli_clear(&home, mock)),
+        },
         Cmd::Mcp => crate::mcp::run(home),
         Cmd::Audit { cmd } => match cmd {
             AuditCmd::Run {

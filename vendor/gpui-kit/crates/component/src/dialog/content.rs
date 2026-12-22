@@ -37,6 +37,7 @@ impl RenderOnce for DialogContent {
         v_flex()
             .w_full()
             .flex_1()
+            .min_h_0()
             .rounded(cx.theme().radius_lg)
             .refine_style(&self.style)
             .children(self.children)

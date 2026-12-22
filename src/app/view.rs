@@ -105,8 +105,8 @@ impl WeirApp {
     fn render_nav(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(self.dark);
         let weak = cx.weak_entity();
-        let show_dev_feedback = crate::feedback::dev_bug_button_visible(
-            weir_contract::build_info::IS_DEV_BUILD,
+        let show_dev_feedback = crate::feedback::feedback_button_visible(
+            weir_contract::build_info::FEEDBACK_ENABLED,
             self.settings.show_dev_bug_button,
         );
         let weak_feedback = cx.weak_entity();
@@ -323,7 +323,8 @@ impl Render for WeirApp {
         };
 
         let capsule = self
-            .render_config_capsule(compact, cx)
+            .render_import_capsule(compact, cx)
+            .or_else(|| self.render_config_capsule(compact, cx))
             .or_else(|| self.render_tun_capsule(compact, cx))
             .or_else(|| self.render_update_capsule(compact, cx));
 
@@ -334,6 +335,7 @@ impl Render for WeirApp {
             .text_color(p.fg)
             .font_family(SANS_FAMILY)
             .text_size(px(13.))
+            .on_key_down(cx.listener(Self::on_global_key_down))
             .on_action(cx.listener(Self::on_open_command_action))
             .on_action(cx.listener(Self::on_go_overview))
             .on_action(cx.listener(Self::on_go_proxies))

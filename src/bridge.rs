@@ -226,6 +226,9 @@ pub enum BridgeCommand {
         name: String,
         yaml: String,
     },
+    LocalNodesImport {
+        text: String,
+    },
     SubscriptionSelect(String),
     SubscriptionRefresh(String),
     SubscriptionDelete(String),
@@ -238,6 +241,17 @@ pub enum BridgeCommand {
         target_group: String,
         apps: Vec<(String, String)>,
     },
+    NodeDetail {
+        name: String,
+        group: String,
+    },
+    UwpList,
+    UwpExempt {
+        target: Option<String>,
+        all: bool,
+        exempt: bool,
+    },
+    UwpClear,
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +261,12 @@ pub enum BridgeEvent {
     ActionResult {
         op: &'static str,
         ok: bool,
+        message: String,
+    },
+    Data {
+        op: &'static str,
+        ok: bool,
+        data: serde_json::Value,
         message: String,
     },
 }
@@ -358,6 +378,27 @@ pub fn spawn_bridge() -> BridgeHandle {
                     };
                     seq = seq.wrapping_add(1);
                     let (op, params, timeout_ms, report): (&str, _, u64, bool) = match command {
+                        BridgeCommand::NodeDetail { name, group } => (
+                            "node_detail",
+                            json!({ "name": name, "group": group }),
+                            5_000,
+                            false,
+                        ),
+                        BridgeCommand::UwpList => {
+                            ("uwp_list", json!({}), 25_000, false)
+                        }
+                        BridgeCommand::UwpExempt {
+                            target,
+                            all,
+                            exempt,
+                        } => (
+                            "uwp_exempt",
+                            json!({ "target": target, "all": all, "exempt": exempt }),
+                            180_000,
+                            false,
+                        ),
+                        BridgeCommand::UwpClear => ("uwp_clear", json!({}), 90_000, false),
+                        _ => match command {
                         BridgeCommand::RevalidateConfig => {
                             ("revalidate_config", json!({}), 6_000u64, false)
                         }
@@ -424,6 +465,12 @@ pub fn spawn_bridge() -> BridgeHandle {
                             30_000,
                             true,
                         ),
+                        BridgeCommand::LocalNodesImport { text } => (
+                            "local_nodes_import",
+                            json!({ "text": text }),
+                            30_000,
+                            true,
+                        ),
                         BridgeCommand::SubscriptionSelect(id) => (
                             "subscription_select",
                             json!({ "id": id }),
@@ -468,7 +515,13 @@ pub fn spawn_bridge() -> BridgeHandle {
                                 true,
                             )
                         }
+                        _ => unreachable!("bridge command handled above"),
+                    }
                     };
+                    let is_data_op = matches!(
+                        op,
+                        "node_detail" | "uwp_list" | "uwp_exempt" | "uwp_clear"
+                    );
                     let outcome = call_ui(
                         info,
                         &mut ui_token,
@@ -481,7 +534,14 @@ pub fn spawn_bridge() -> BridgeHandle {
                     match outcome {
                         Ok(response) if response.ok => {
                             tracing::info!(target: "weir::bridge", op, "command accepted");
-                            if report {
+                            if is_data_op {
+                                let _ = event_tx.try_send(BridgeEvent::Data {
+                                    op,
+                                    ok: true,
+                                    data: response.data,
+                                    message: String::new(),
+                                });
+                            } else if report {
                                 let message = response
                                     .data
                                     .get("resume_warning")
@@ -506,7 +566,14 @@ pub fn spawn_bridge() -> BridgeHandle {
                                 .map(|e| e.message)
                                 .unwrap_or_else(|| "rejected".to_string());
                             tracing::warn!(target: "weir::bridge", op, %message, "command rejected");
-                            if report {
+                            if is_data_op {
+                                let _ = event_tx.try_send(BridgeEvent::Data {
+                                    op,
+                                    ok: false,
+                                    data: serde_json::Value::Null,
+                                    message,
+                                });
+                            } else if report {
                                 let _ = event_tx.try_send(BridgeEvent::ActionResult {
                                     op,
                                     ok: false,
@@ -516,7 +583,18 @@ pub fn spawn_bridge() -> BridgeHandle {
                         }
                         Err(err) => {
                             tracing::warn!(target: "weir::bridge", op, %err, "command transport failed");
-                            if report {
+                            if is_data_op {
+                                let _ = event_tx.try_send(BridgeEvent::Data {
+                                    op,
+                                    ok: false,
+                                    data: serde_json::Value::Null,
+                                    message: weir_contract::weir_text!(
+                                        "与后台核心通信失败，请重试",
+                                        "Could not reach the background core. Please retry."
+                                    )
+                                    .to_string(),
+                                });
+                            } else if report {
                                 let _ = event_tx.try_send(BridgeEvent::ActionResult {
                                     op,
                                     ok: false,
@@ -745,6 +823,35 @@ mod tests {
         assert_eq!(
             loss_recovery_action(false, false, SNAPSHOT_FAILURE_LIMIT, false),
             LossRecovery::WaitBackoff
+        );
+    }
+
+    #[test]
+    fn visibility_gate_parks_the_bridge_until_the_window_is_visible() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let visible = Arc::new((Mutex::new(false), Condvar::new()));
+        let resumed = Arc::new(AtomicBool::new(false));
+        let thread_visible = visible.clone();
+        let thread_resumed = resumed.clone();
+        let handle = std::thread::spawn(move || {
+            wait_until_visible(&thread_visible);
+            thread_resumed.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !resumed.load(Ordering::SeqCst),
+            "bridge thread must stay parked while hidden"
+        );
+        {
+            let (lock, cv) = &*visible;
+            let mut guard = lock.lock().unwrap();
+            *guard = true;
+            cv.notify_all();
+        }
+        handle.join().expect("bridge visibility thread");
+        assert!(
+            resumed.load(Ordering::SeqCst),
+            "bridge thread must resume immediately when visible"
         );
     }
 
