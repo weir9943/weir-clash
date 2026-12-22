@@ -35,7 +35,7 @@ pub(crate) enum CommandTarget {
 
 /// System proxy row state honors the strict takeover mutual exclusion and the
 /// master-switch pause memory so Ctrl+K mirrors the overview cards.
-fn system_proxy_command_state(
+pub(crate) fn system_proxy_command_state(
     system_proxy_on: bool,
     tun_enabled: bool,
     remembered: Option<TakeoverMemory>,
@@ -78,7 +78,7 @@ fn system_proxy_command_state(
 }
 
 /// TUN row state mirrors the same mutual-exclusion and pause-memory rule.
-fn tun_command_state(
+pub(crate) fn tun_command_state(
     system_proxy_on: bool,
     tun_enabled: bool,
     remembered: Option<TakeoverMemory>,

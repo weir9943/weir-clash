@@ -30,6 +30,8 @@ mod sub_ui;
 mod theme;
 mod traffic;
 mod ui_diff;
+#[cfg(test)]
+mod ui_smoke_tests;
 mod update;
 mod uwp_ui;
 mod whitelist_ui;
@@ -83,7 +85,10 @@ impl gpui_kit::AssetSource for WeirAssets {
     }
 }
 
-fn parse_args_from(args: impl IntoIterator<Item = String>, saved_dark: bool) -> LaunchOptions {
+pub(crate) fn parse_args_from(
+    args: impl IntoIterator<Item = String>,
+    saved_dark: bool,
+) -> LaunchOptions {
     let mut options = LaunchOptions::default();
     let mut theme_override: Option<bool> = None;
     let mut args = args.into_iter();

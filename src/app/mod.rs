@@ -33,7 +33,7 @@ use crate::update::{UpdaterEvent, spawn_update_loop};
 use crate::widgets::{RadialPulseKind, radial_base_state, tip};
 use weir_contract::{
     AppWhitelistSnapshot, DataPlaneSnapshot, ProxyNodeSnapshot, SupervisorSnapshot, infer_region,
-    normalize_region, weir_text,
+    is_informational_node, normalize_region, weir_text,
 };
 
 gpui_kit::actions!(
@@ -51,6 +51,8 @@ mod settings;
 mod view;
 
 pub use settings::{LaunchOptions, SettingsState};
+#[cfg(test)]
+pub(crate) use settings::{mark_update_channel_selected, sync_prefs_from_settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisibilityEffect {
@@ -2241,7 +2243,12 @@ impl WeirApp {
             return;
         }
         if !self.mock_mode {
-            let Some(node) = self.nodes.get(self.active_node_id).cloned() else {
+            let Some(node) = self
+                .nodes
+                .get(self.active_node_id)
+                .filter(|node| !is_informational_node(&node.name))
+                .cloned()
+            else {
                 return;
             };
             self.testing_active = true;

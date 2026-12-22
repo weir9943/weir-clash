@@ -525,6 +525,7 @@ fn parse_proxies(value: &Value) -> (String, Vec<ProxyNodeSnapshot>, Vec<ProxyGro
             }
             group_nodes.push(node);
         }
+        group_nodes.sort_by_key(|node| weir_contract::is_informational_node(&node.name));
         groups.push(ProxyGroupSnapshot {
             name: group_name.clone(),
             kind: "Selector".to_string(),
@@ -532,6 +533,7 @@ fn parse_proxies(value: &Value) -> (String, Vec<ProxyNodeSnapshot>, Vec<ProxyGro
             nodes: group_nodes,
         });
     }
+    union.sort_by_key(|node| weir_contract::is_informational_node(&node.name));
     let primary = groups
         .first()
         .map(|group| group.name.clone())
@@ -601,5 +603,38 @@ mod tests {
             }
         });
         assert_eq!(global_selector_target(&no_selector_groups), None);
+    }
+
+    #[test]
+    fn info_rows_sink_to_bottom_and_regions_are_classified() {
+        let value = json!({
+            "proxies": {
+                "节点选择": {
+                    "type": "Selector",
+                    "now": "马来西亚·AWS",
+                    "all": ["官网：任意.快车.com", "马来西亚·AWS", "永久流量:20.0G", "印度·电信", "土耳其·直连", "意大利·直连", "新加坡 01"]
+                },
+                "官网：任意.快车.com": {"type": "Vless", "history": []},
+                "永久流量:20.0G": {"type": "Vless", "history": []},
+                "马来西亚·AWS": {"type": "Vless", "history": [{"delay": 60}]},
+                "印度·电信": {"type": "Vless", "history": []},
+                "土耳其·直连": {"type": "Vless", "history": []},
+                "意大利·直连": {"type": "Vless", "history": []},
+                "新加坡 01": {"type": "Trojan", "history": []}
+            }
+        });
+        let (primary, union, groups) = parse_proxies(&value);
+        assert_eq!(primary, "节点选择");
+        let nodes = &groups[0].nodes;
+        assert_eq!(nodes[0].name, "马来西亚·AWS");
+        assert_eq!(nodes[0].region, "MY");
+        assert!(nodes[0].active);
+        assert_eq!(nodes[1].region, "IN");
+        assert_eq!(nodes[2].region, "TR");
+        assert_eq!(nodes[3].region, "IT");
+        assert_eq!(nodes[4].region, "SG");
+        assert_eq!(nodes[5].name, "官网：任意.快车.com");
+        assert_eq!(nodes[6].name, "永久流量:20.0G");
+        assert_eq!(union.last().unwrap().name, "永久流量:20.0G");
     }
 }

@@ -44,6 +44,16 @@ pub(crate) fn read_local_yaml_file(path: &std::path::Path) -> Result<String, Loc
     String::from_utf8(bytes).map_err(|_| LocalYamlReadError::InvalidUtf8)
 }
 
+/// Single-flight guard for native file pickers: returns false while a dialog
+/// is already open so rapid clicks never spawn a second picker.
+pub(crate) fn begin_file_dialog(busy: &mut bool) -> bool {
+    if *busy {
+        return false;
+    }
+    *busy = true;
+    true
+}
+
 pub(crate) fn subscription_onboarding_needed(
     mock_mode: bool,
     has_supervisor: bool,
@@ -142,10 +152,9 @@ impl WeirApp {
     }
 
     pub(crate) fn import_subscription_file(&mut self, cx: &mut Context<Self>) {
-        if self.file_dialog_busy {
+        if !begin_file_dialog(&mut self.file_dialog_busy) {
             return;
         }
-        self.file_dialog_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let path = smol::unblock(crate::os_integration::pick_yaml_file).await;

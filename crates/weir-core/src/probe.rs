@@ -33,6 +33,7 @@ pub struct HttpResult {
 pub enum ProbeErrorKind {
     Timeout,
     Dns,
+    FakeIp,
     Tls,
     Connection,
     Proxy,
@@ -45,6 +46,7 @@ impl ProbeErrorKind {
         match self {
             Self::Timeout => "timeout",
             Self::Dns => "dns",
+            Self::FakeIp => "fake-ip",
             Self::Tls => "tls",
             Self::Connection => "connection",
             Self::Proxy => "proxy",
@@ -218,6 +220,18 @@ fn ip_is_forbidden(ip: IpAddr) -> bool {
     }
 }
 
+fn ip_is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+        }
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|mapped| ip_is_fake_ip(IpAddr::V4(mapped))),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HostClass {
     Ip(IpAddr),
@@ -355,6 +369,92 @@ pub(crate) fn static_host_forbidden(host: &str) -> bool {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_dns {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn overrides() -> &'static Mutex<HashMap<String, Vec<IpAddr>>> {
+        static OVERRIDES: OnceLock<Mutex<HashMap<String, Vec<IpAddr>>>> = OnceLock::new();
+        OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct OverrideGuard {
+        host: String,
+    }
+
+    impl Drop for OverrideGuard {
+        fn drop(&mut self) {
+            if let Ok(mut map) = overrides().lock() {
+                map.remove(&self.host);
+            }
+        }
+    }
+
+    pub(crate) fn override_host(host: &str, ips: &[IpAddr]) -> OverrideGuard {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        overrides()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.clone(), ips.to_vec());
+        OverrideGuard { host: key }
+    }
+
+    pub(super) fn lookup(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        overrides()
+            .lock()
+            .ok()?
+            .get(&key)
+            .map(|ips| ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+    }
+}
+
+fn resolve_host_addresses(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some(addrs) = test_dns::lookup(host, port) {
+        return Ok(addrs);
+    }
+    (host, port)
+        .to_socket_addrs()
+        .map(|addrs| addrs.collect::<Vec<_>>())
+}
+
+/// Validates a host before handing it to the trusted local proxy without
+/// consulting the system resolver, which may return TUN Fake-IP addresses.
+fn validate_proxy_target_host(host: &str, started: Instant) -> Result<(), ProbeError> {
+    match classify_host(host) {
+        HostClass::Invalid => Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "blocked invalid target host",
+            started.elapsed().as_millis() as u64,
+        )),
+        HostClass::Ip(ip) => {
+            if ip_is_forbidden(ip) {
+                Err(ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    "blocked non-public target address",
+                    started.elapsed().as_millis() as u64,
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        HostClass::Domain(domain) => {
+            if host_is_local_name(&domain) {
+                Err(ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    "blocked local target host",
+                    started.elapsed().as_millis() as u64,
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 fn resolve_public_first(
     host: &str,
     port: u16,
@@ -402,10 +502,7 @@ fn resolve_public_first(
     let spawned = std::thread::Builder::new()
         .name("weir-probe-dns".into())
         .spawn(move || {
-            let result = (spawn_host.as_str(), port)
-                .to_socket_addrs()
-                .map(|addrs| addrs.collect::<Vec<_>>())
-                .map_err(|err| err.to_string());
+            let result = resolve_host_addresses(&spawn_host, port).map_err(|err| err.to_string());
             let _ = tx.send(result);
         });
     if spawned.is_err() {
@@ -440,9 +537,19 @@ fn resolve_public_first(
         ));
     }
     if !allow_restricted && resolved.iter().any(|addr| ip_is_forbidden(addr.ip())) {
+        let kind = if resolved.iter().any(|addr| ip_is_fake_ip(addr.ip())) {
+            ProbeErrorKind::FakeIp
+        } else {
+            ProbeErrorKind::Protocol
+        };
+        let message = if kind == ProbeErrorKind::FakeIp {
+            "resolved address is in the fake-ip range"
+        } else {
+            "resolved address is not public"
+        };
         return Err(ProbeError::new(
-            ProbeErrorKind::Protocol,
-            "resolved address is not public",
+            kind,
+            message,
             started.elapsed().as_millis() as u64,
         ));
     }
@@ -779,14 +886,8 @@ fn http_hop_with(
             .rsplit_once(':')
             .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
             .unwrap_or_else(|| (proxy_stripped.to_string(), 80));
-        if strict_public {
-            resolve_public_first(
-                &parsed.host,
-                parsed.port,
-                deadline,
-                allow_restricted_target,
-                started,
-            )?;
+        if strict_public && !allow_restricted_target {
+            validate_proxy_target_host(&parsed.host, started)?;
         }
         let proxy_addr = resolve_public_first(&proxy_host, proxy_port, deadline, true, started)
             .map_err(|err| ProbeError::new(ProbeErrorKind::Proxy, err.message, err.elapsed_ms))?;
@@ -962,13 +1063,19 @@ fn http_get_custom_policy(
                 let parsed = parse_url(&next).ok_or_else(|| {
                     ProbeError::new(ProbeErrorKind::Protocol, "invalid redirect url", 0)
                 })?;
-                resolve_public_first(
-                    &parsed.host,
-                    parsed.port,
-                    Instant::now() + Duration::from_millis(remaining.max(100)),
-                    allow_loopback_test,
-                    started,
-                )?;
+                if proxy.is_some() {
+                    if !allow_loopback_test {
+                        validate_proxy_target_host(&parsed.host, started)?;
+                    }
+                } else {
+                    resolve_public_first(
+                        &parsed.host,
+                        parsed.port,
+                        Instant::now() + Duration::from_millis(remaining.max(100)),
+                        allow_loopback_test,
+                        started,
+                    )?;
+                }
                 current = next;
                 continue;
             }
@@ -2537,5 +2644,22 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn fake_ip_dns_results_are_classified_but_literal_fake_ip_stays_protocol_blocked() {
+        let _guard = test_dns::override_host(
+            "fakeip-probe.example.test",
+            &["198.18.0.10".parse().unwrap()],
+        );
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        let err = resolve_public_first("fakeip-probe.example.test", 80, deadline, false, started)
+            .expect_err("fake-ip DNS resolution must stay blocked for direct access");
+        assert_eq!(err.kind, ProbeErrorKind::FakeIp);
+        let literal = resolve_public_first("198.18.0.1", 80, deadline, false, started)
+            .expect_err("literal fake-ip address must stay blocked");
+        assert_eq!(literal.kind, ProbeErrorKind::Protocol);
+        assert!(static_host_forbidden("198.18.0.1"));
     }
 }

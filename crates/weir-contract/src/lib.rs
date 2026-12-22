@@ -18,6 +18,8 @@ pub mod config_schema;
 pub mod instance;
 pub mod local_nodes;
 pub mod node_detail;
+pub mod node_filter;
+pub mod region;
 
 pub const CONTRACT_VERSION: u32 = 1;
 pub const DEFAULT_CONTROL_PORT: u16 = 47811;
@@ -50,8 +52,9 @@ macro_rules! weir_text {
     };
 }
 
-pub const REGION_ORDER: [&str; 8] = ["HK", "JP", "SG", "US", "TW", "UK", "KR", "DE"];
-pub const OTHER_REGION: &str = "OTHER";
+pub use node_filter::is_informational_node;
+pub use region::{OTHER_REGION, REGION_ORDER, infer_region, normalize_region};
+
 /// Written by the L1 tray before an intentional full quit so the UI never
 /// auto-respawns the supervisor; cleared when a fresh shell starts.
 pub const SHELL_QUIT_MARKER: &str = "shell-quit-intent";
@@ -89,75 +92,6 @@ impl AgentControl {
     pub fn allows_writes(self) -> bool {
         self == Self::Full
     }
-}
-
-/// Maps free-form node names to a stable region code. Anything not confidently
-/// recognized is grouped under `OTHER` instead of being guessed.
-pub fn infer_region(name: &str) -> &'static str {
-    let lower = name.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-    let has_token = |wanted: &[&str]| tokens.iter().any(|t| wanted.contains(t));
-    let has_text = |wanted: &[&str]| wanted.iter().any(|w| lower.contains(w));
-
-    if has_token(&["hk", "hkg"]) || has_text(&["hong kong", "hongkong", "香港"]) {
-        "HK"
-    } else if has_token(&["jp", "jpn"])
-        || has_text(&["tokyo", "osaka", "japan", "东京", "大阪", "日本"])
-    {
-        "JP"
-    } else if has_token(&["sg", "sgp"]) || has_text(&["singapore", "新加坡"]) {
-        "SG"
-    } else if has_token(&["tw", "twn"]) || has_text(&["taiwan", "taipei", "台湾", "台北"]) {
-        "TW"
-    } else if has_token(&["uk", "gbr"])
-        || has_text(&[
-            "london",
-            "britain",
-            "england",
-            "united kingdom",
-            "英国",
-            "伦敦",
-        ])
-    {
-        "UK"
-    } else if has_token(&["us", "usa"])
-        || has_text(&[
-            "united states",
-            "america",
-            "los angeles",
-            "new york",
-            "seattle",
-            "chicago",
-            "dallas",
-            "ashburn",
-            "silicon valley",
-            "san jose",
-            "美国",
-            "洛杉矶",
-        ])
-    {
-        "US"
-    } else if has_token(&["kr", "kor"]) || has_text(&["seoul", "korea", "韩国", "首尔"]) {
-        "KR"
-    } else if has_token(&["de", "deu"]) || has_text(&["germany", "frankfurt", "德国", "法兰克福"])
-    {
-        "DE"
-    } else {
-        OTHER_REGION
-    }
-}
-
-pub fn normalize_region(raw: &str) -> &'static str {
-    let upper = raw.trim().to_ascii_uppercase();
-    for region in REGION_ORDER {
-        if upper == region {
-            return region;
-        }
-    }
-    OTHER_REGION
 }
 
 pub const PROTECTED_FIELDS: &[&str] = &[
@@ -1375,7 +1309,7 @@ mod tests {
         assert_eq!(super::infer_region("Tokyo-15"), "JP");
         assert_eq!(super::infer_region("Osaka-65"), "JP");
         assert_eq!(super::infer_region("London-180"), "UK");
-        assert_eq!(super::infer_region("Australia Plus"), "OTHER");
+        assert_eq!(super::infer_region("Australia Plus"), "AU");
         assert_eq!(super::infer_region("mystery node"), "OTHER");
         assert_eq!(super::normalize_region("jp"), "JP");
         assert_eq!(super::normalize_region("LO"), "OTHER");

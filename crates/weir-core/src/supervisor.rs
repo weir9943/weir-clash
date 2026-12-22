@@ -1382,6 +1382,7 @@ impl Supervisor {
                             .collect()
                     })
                     .unwrap_or_default();
+                names.retain(|name| !weir_contract::is_informational_node(name));
                 let proxies = self
                     .collector
                     .as_ref()
@@ -1389,7 +1390,10 @@ impl Supervisor {
                     .unwrap_or_default();
                 if names.is_empty() {
                     if req.params.get("active").and_then(Value::as_bool) == Some(true) {
-                        match proxies.iter().find(|p| p.active) {
+                        match proxies
+                            .iter()
+                            .find(|p| p.active && !weir_contract::is_informational_node(&p.name))
+                        {
                             Some(active) => names.push(active.name.clone()),
                             None => {
                                 return RpcResponse::err(
@@ -1400,7 +1404,11 @@ impl Supervisor {
                             }
                         }
                     } else {
-                        names = proxies.into_iter().map(|p| p.name).collect();
+                        names = proxies
+                            .into_iter()
+                            .map(|p| p.name)
+                            .filter(|name| !weir_contract::is_informational_node(name))
+                            .collect();
                     }
                 }
                 if names.is_empty() {
@@ -1467,7 +1475,8 @@ impl Supervisor {
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                match self.subscriptions.start_add(url, name, None) {
+                let proxy = self.subscription_proxy();
+                match self.subscriptions.start_add(url, name, proxy) {
                     Ok(()) => {
                         self.bump_revision();
                         self.log("subscription download started");
@@ -1480,7 +1489,8 @@ impl Supervisor {
                 let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
                     return RpcResponse::err(id, "BAD_PARAM", "id is required");
                 };
-                match self.subscriptions.start_refresh(entry_id, None) {
+                let proxy = self.subscription_proxy();
+                match self.subscriptions.start_refresh(entry_id, proxy) {
                     Ok(()) => {
                         self.bump_revision();
                         self.log(format!("subscription refresh started id={entry_id}"));
@@ -2537,6 +2547,14 @@ impl Supervisor {
     /// randomly selected runtime port so system proxy and probes stay aligned.
     fn effective_mixed_port(&self) -> u16 {
         self.effective_mixed_port
+    }
+
+    fn subscription_proxy(&self) -> Option<String> {
+        if self.core_running && self.healthy {
+            Some(format!("http://127.0.0.1:{}", self.effective_mixed_port()))
+        } else {
+            None
+        }
     }
 
     fn revalidate_config(&mut self, force: bool, _from_watcher: bool) {
@@ -3716,7 +3734,8 @@ impl Supervisor {
         if self.subscriptions.is_busy() {
             return;
         }
-        if let Some(entry_id) = self.subscriptions.start_auto_refresh(None) {
+        let proxy = self.subscription_proxy();
+        if let Some(entry_id) = self.subscriptions.start_auto_refresh(proxy) {
             self.log(format!("subscription auto refresh started id={entry_id}"));
         }
     }
@@ -5457,6 +5476,30 @@ mod tests {
             }),
         );
         assert_eq!(sup.snapshot().mixed_port, 17999);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn subscription_proxy_tracks_healthy_core_and_effective_mixed_port() {
+        let home = std::env::temp_dir().join(format!(
+            "weir-sub-proxy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        sup.effective_mixed_port = 18765;
+        assert_eq!(
+            sup.subscription_proxy().as_deref(),
+            Some("http://127.0.0.1:18765")
+        );
+        sup.healthy = false;
+        assert!(sup.subscription_proxy().is_none());
+        sup.healthy = true;
+        sup.core_running = false;
+        assert!(sup.subscription_proxy().is_none());
         let _ = fs::remove_dir_all(&home);
     }
 

@@ -119,6 +119,28 @@ pub(crate) fn is_import_shortcut(key: &str, modifiers: &Modifiers) -> bool {
         && !modifiers.function
 }
 
+/// Focus and overlay guard for the global Ctrl+V import shortcut. Focused
+/// text inputs keep their native paste behavior.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_shortcut_allowed(
+    is_held: bool,
+    key: &str,
+    modifiers: &Modifiers,
+    window_active: bool,
+    has_dialog: bool,
+    has_sheet: bool,
+    focused_input: bool,
+    console_open: bool,
+) -> bool {
+    !is_held
+        && is_import_shortcut(key, modifiers)
+        && window_active
+        && !has_dialog
+        && !has_sheet
+        && !focused_input
+        && !console_open
+}
+
 impl WeirApp {
     pub(crate) fn begin_import_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
@@ -257,15 +279,16 @@ impl WeirApp {
             }
             return;
         }
-        if event.is_held || !is_import_shortcut(&event.keystroke.key, &event.keystroke.modifiers) {
-            return;
-        }
-        if !window.is_window_active()
-            || window.has_active_dialog(cx)
-            || window.has_active_sheet(cx)
-            || window.has_focused_input(cx)
-            || self.console.is_some()
-        {
+        if !import_shortcut_allowed(
+            event.is_held,
+            &event.keystroke.key,
+            &event.keystroke.modifiers,
+            window.is_window_active(),
+            window.has_active_dialog(cx),
+            window.has_active_sheet(cx),
+            window.has_focused_input(cx),
+            self.console.is_some(),
+        ) {
             return;
         }
         cx.stop_propagation();

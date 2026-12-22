@@ -102,7 +102,7 @@ pub(crate) fn filter_apps<'a>(apps: &'a [UwpAppView], query: &str) -> Vec<(usize
         .collect()
 }
 
-fn parse_payload(data: &Value, state: &mut UwpUiState) -> Result<(), String> {
+pub(crate) fn parse_payload(data: &Value, state: &mut UwpUiState) -> Result<(), String> {
     let apps = data
         .get("apps")
         .and_then(Value::as_array)

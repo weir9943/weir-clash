@@ -276,24 +276,11 @@ impl WeirApp {
     }
 
     pub(crate) fn tun_service_brief(&self) -> String {
-        if self.mock_mode {
-            return weir_text!("演示预览", "Demo preview").to_string();
-        }
-        let Some(snapshot) = self.supervisor.as_ref() else {
-            return weir_text!("后台离线", "Core offline").to_string();
-        };
-        let tun = &snapshot.tun;
-        if !tun.installed {
-            weir_text!("未安装服务", "Not installed").to_string()
-        } else if tun.service_upgrade_required {
-            weir_text!("需更新服务", "Update needed").to_string()
-        } else if !tun.service_running {
-            weir_text!("服务未运行", "Service stopped").to_string()
-        } else if tun.enabled {
-            weir_text!("网卡已开启", "Adapter on").to_string()
-        } else {
-            weir_text!("已安装服务", "Installed").to_string()
-        }
+        tun_state_copy(
+            self.mock_mode,
+            self.supervisor.is_some(),
+            self.supervisor.as_ref().map(|snapshot| &snapshot.tun),
+        )
     }
 
     fn settings_theme_row(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -696,6 +683,52 @@ fn update_mode_caption(channel: UpdateChannel) -> &'static str {
     }
 }
 
+/// Single source of truth for the TUN service status line shared by the main
+/// settings row and the Advanced & maintenance drawer.
+pub(crate) fn tun_state_copy(
+    mock_mode: bool,
+    online: bool,
+    tun: Option<&weir_contract::TunSnapshot>,
+) -> String {
+    if mock_mode {
+        return weir_text!("演示预览", "Demo preview").to_string();
+    }
+    if !online {
+        return weir_text!("后台核心离线", "Core offline").to_string();
+    }
+    let Some(info) = tun else {
+        return weir_text!("后台核心离线", "Core offline").to_string();
+    };
+    if !info.installed {
+        return weir_text!("未安装服务", "Not installed").to_string();
+    }
+    if info.service_upgrade_required {
+        return weir_text!("需更新服务", "Update needed").to_string();
+    }
+    if !info.service_running {
+        return weir_text!("已安装 · 服务未运行", "Installed · stopped").to_string();
+    }
+    if info.enabled {
+        return weir_text!("运行中 · 虚拟网卡已开启", "Running · virtual adapter on").to_string();
+    }
+    weir_text!("已安装 · 运行中", "Installed · Running").to_string()
+}
+
+/// Keeps the update-channel subtitle short once a result exists so it never
+/// crowds the segmented control on the right.
+pub(crate) fn update_channel_subtitle(status: &str) -> String {
+    let status = status.trim();
+    if status.is_empty() {
+        return weir_text!("正式版 / 预览版 · 强制验签", "Stable / preview · signed").to_string();
+    }
+    let up_to_date_prefix = weir_text!("已是最新 · ", "Up to date · ");
+    if status.starts_with(up_to_date_prefix) {
+        let compact = status.replace(" · ", " ");
+        return format!("{} · {}", weir_text!("强制验签", "Signed"), compact);
+    }
+    status.to_string()
+}
+
 fn detail_row(label: &'static str, control: AnyElement, p: Palette) -> AnyElement {
     h_flex()
         .w_full()
@@ -806,12 +839,7 @@ fn advanced_update_row(
     weak_check: WeakEntity<WeirApp>,
     weak_track: WeakEntity<WeirApp>,
 ) -> AnyElement {
-    let update_status = app.update_status.trim();
-    let update_status_note = if update_status.is_empty() {
-        String::new()
-    } else {
-        format!(" · {update_status}")
-    };
+    let update_subtitle = update_channel_subtitle(&app.update_status);
     let update_checking = app.update_checking;
     let update_check_label = if update_checking {
         weir_text!("检查中…", "Checking…")
@@ -840,11 +868,7 @@ fn advanced_update_row(
                         .text_size(px(10.5))
                         .line_height(px(14.))
                         .text_color(p.muted)
-                        .child(format!(
-                            "{}{}",
-                            weir_text!("正式版 / 预览版 · 强制验签", "Stable / preview · signed"),
-                            update_status_note
-                        )),
+                        .child(update_subtitle),
                 ),
         )
         .child(
@@ -1087,21 +1111,11 @@ fn advanced_core_rows(app: &WeirApp, p: Palette) -> AnyElement {
         p.amber
     };
     let tun = app.supervisor.as_ref().map(|snapshot| snapshot.tun.clone());
-    let tun_state_text = if app.mock_mode {
-        weir_text!("演示预览", "Demo preview").to_string()
-    } else {
-        match tun.as_ref() {
-            None => weir_text!("后台核心离线", "Core offline").to_string(),
-            Some(info) if !info.installed => weir_text!("未安装", "Not installed").to_string(),
-            Some(info) if !info.service_running => {
-                weir_text!("已安装 · 服务未运行", "Installed · stopped").to_string()
-            }
-            Some(info) if info.enabled => {
-                weir_text!("运行中 · 虚拟网卡已开启", "Running · virtual adapter on").to_string()
-            }
-            Some(_) => weir_text!("已安装 · 运行中", "Installed · running").to_string(),
-        }
-    };
+    let tun_state_text = tun_state_copy(
+        app.mock_mode,
+        app.supervisor.is_some(),
+        app.supervisor.as_ref().map(|snapshot| &snapshot.tun),
+    );
     let wintun_detail = tun
         .as_ref()
         .map(|info| info.wintun_detail.clone())
@@ -1203,9 +1217,9 @@ impl WeirApp {
 
 #[cfg(test)]
 mod tests {
-    use super::update_mode_caption;
+    use super::{tun_state_copy, update_channel_subtitle, update_mode_caption};
     use crate::prefs::UpdateChannel;
-    use weir_contract::weir_text;
+    use weir_contract::{TunSnapshot, weir_text};
 
     #[test]
     fn auto_update_caption_follows_the_selected_channel() {
@@ -1217,5 +1231,88 @@ mod tests {
             update_mode_caption(UpdateChannel::Preview),
             weir_text!("预览版本通道", "Preview channel")
         );
+    }
+
+    #[test]
+    fn tun_status_copy_is_shared_and_uses_installed_running_wording() {
+        let mut tun = TunSnapshot {
+            installed: true,
+            service_running: true,
+            ..TunSnapshot::default()
+        };
+        assert_eq!(
+            tun_state_copy(false, true, Some(&tun)),
+            weir_text!("已安装 · 运行中", "Installed · Running")
+        );
+        tun.enabled = true;
+        assert_eq!(
+            tun_state_copy(false, true, Some(&tun)),
+            weir_text!("运行中 · 虚拟网卡已开启", "Running · virtual adapter on")
+        );
+        tun.enabled = false;
+        tun.service_running = false;
+        assert_eq!(
+            tun_state_copy(false, true, Some(&tun)),
+            weir_text!("已安装 · 服务未运行", "Installed · stopped")
+        );
+        let mut upgrade = TunSnapshot {
+            installed: true,
+            service_running: true,
+            service_upgrade_required: true,
+            ..TunSnapshot::default()
+        };
+        assert_eq!(
+            tun_state_copy(false, true, Some(&upgrade)),
+            weir_text!("需更新服务", "Update needed")
+        );
+        upgrade.installed = false;
+        assert_eq!(
+            tun_state_copy(false, true, Some(&upgrade)),
+            weir_text!("未安装服务", "Not installed")
+        );
+        assert_eq!(
+            tun_state_copy(false, false, None),
+            weir_text!("后台核心离线", "Core offline")
+        );
+        assert_eq!(
+            tun_state_copy(true, false, None),
+            weir_text!("演示预览", "Demo preview")
+        );
+    }
+
+    #[test]
+    fn update_channel_subtitle_stays_compact_once_a_result_exists() {
+        assert_eq!(
+            update_channel_subtitle(""),
+            weir_text!("正式版 / 预览版 · 强制验签", "Stable / preview · signed")
+        );
+        let up_to_date = update_outcome_status(format!(
+            weir_text!("已是最新 · v{}", "Up to date · v{}"),
+            "0.3.0-preview.3"
+        ));
+        let compact = update_channel_subtitle(&up_to_date);
+        assert_eq!(
+            compact,
+            format!(
+                "{} · {}",
+                weir_text!("强制验签", "Signed"),
+                format!(
+                    weir_text!("已是最新 v{}", "Up to date v{}"),
+                    "0.3.0-preview.3"
+                )
+            )
+        );
+        assert!(!compact.contains(" / "));
+        let failure =
+            crate::update::update_failure_status(weir_updater::CheckErrorKind::ProxyUnavailable);
+        assert_eq!(update_channel_subtitle(failure), failure);
+        assert_eq!(
+            update_channel_subtitle(weir_text!("检查中…", "Checking…")),
+            weir_text!("检查中…", "Checking…")
+        );
+    }
+
+    fn update_outcome_status(status: String) -> String {
+        status
     }
 }

@@ -7,7 +7,7 @@ pub use boot_guard::{
     BootGuardState, RollbackNotice, StartupOutcome, mark_clean_exit, prev_path_for, startup_check,
     take_rollback_notice,
 };
-pub use engine::{CheckOutcome, UpdateEngine};
+pub use engine::{CheckError, CheckErrorKind, CheckOutcome, UpdateEngine};
 pub use model::{
     TrackRelease, UpdateAsset, UpdateChannels, UpdateManifest, UpdateMode, UpdateTrack,
     version_is_newer,

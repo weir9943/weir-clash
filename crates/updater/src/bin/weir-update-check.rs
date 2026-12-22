@@ -21,6 +21,7 @@ fn main() {
     let checks: usize = arg(&args, "--checks")
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
+    let proxy_port: Option<u16> = arg(&args, "--proxy-port").and_then(|v| v.parse().ok());
     let public_key = std::fs::read_to_string(&pubkey_path).expect("read public key");
     let engine = UpdateEngine {
         home,
@@ -32,7 +33,7 @@ fn main() {
         exe,
     };
     for ix in 0..checks {
-        let outcome = engine.check(track, mode, None);
+        let outcome = engine.check(track, mode, proxy_port);
         match outcome {
             CheckOutcome::Disabled => println!("check {}: DISABLED", ix + 1),
             CheckOutcome::NotModified => println!("check {}: NOT_MODIFIED_304", ix + 1),

@@ -134,10 +134,9 @@ impl WeirApp {
     }
 
     pub(crate) fn pick_whitelist_exe(&mut self, path_prefix: bool, cx: &mut Context<Self>) {
-        if self.file_dialog_busy {
+        if !crate::sub_ui::begin_file_dialog(&mut self.file_dialog_busy) {
             return;
         }
-        self.file_dialog_busy = true;
         cx.spawn(async move |this, cx| {
             let path = smol::unblock(crate::os_integration::pick_executable).await;
             let _ = this.update(cx, |app, cx| {

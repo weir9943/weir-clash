@@ -238,12 +238,29 @@ pub fn local_profile_group_name() -> &'static str {
 /// existing cleaning pipeline.
 pub fn render_local_profile(nodes: &[Value]) -> String {
     let group = local_profile_group_name();
-    let mut members: Vec<Value> = nodes
+    let (regular, informational): (Vec<&Value>, Vec<&Value>) = nodes.iter().partition(|node| {
+        !node
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::is_informational_node)
+    });
+    let ordered: Vec<Value> = regular
+        .iter()
+        .chain(informational.iter())
+        .map(|node| (*node).clone())
+        .collect();
+    let mut members: Vec<Value> = regular
         .iter()
         .filter_map(|node| node.get("name").and_then(Value::as_str))
         .map(|name| json!(name))
         .collect();
     members.push(json!("DIRECT"));
+    members.extend(
+        informational
+            .iter()
+            .filter_map(|node| node.get("name").and_then(Value::as_str))
+            .map(|name| json!(name)),
+    );
     let mut rules = vec![
         json!("DOMAIN-SUFFIX,local,DIRECT"),
         json!("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
@@ -259,7 +276,7 @@ pub fn render_local_profile(nodes: &[Value]) -> String {
     ];
     rules.push(json!(format!("MATCH,{group}")));
     let document = json!({
-        "proxies": nodes,
+        "proxies": ordered,
         "proxy-groups": [{
             "name": group,
             "type": "select",
@@ -1118,6 +1135,8 @@ fn parse_anytls(rest: &str) -> Result<Value, NodeError> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::{
         ImportError, ImportInput, detect_import, merge_local_nodes, parse_node_uri,
         protocol_counts, redacted_nodes_summary, redacted_remote_host, render_local_profile,
@@ -1381,5 +1400,26 @@ mod tests {
                 .unwrap_or("")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn local_profile_sinks_informational_rows_after_real_nodes() {
+        let nodes = vec![
+            json!({"name": "官网：任意.快车.com", "type": "trojan", "server": "a.test", "port": 443, "password": "p"}),
+            json!({"name": "香港 01", "type": "trojan", "server": "b.test", "port": 443, "password": "p"}),
+            json!({"name": "剩余流量：120GB", "type": "trojan", "server": "a.test", "port": 443, "password": "p"}),
+            json!({"name": "马来西亚·AWS", "type": "trojan", "server": "c.test", "port": 443, "password": "p"}),
+        ];
+        let rendered = super::render_local_profile(&nodes);
+        let doc: Value = serde_json::from_str(&rendered).expect("profile json");
+        let proxies = doc["proxies"].as_array().unwrap();
+        assert_eq!(proxies[0]["name"], "香港 01");
+        assert_eq!(proxies[1]["name"], "马来西亚·AWS");
+        let members = doc["proxy-groups"][0]["proxies"].as_array().unwrap();
+        assert_eq!(members[0], "香港 01");
+        assert_eq!(members[1], "马来西亚·AWS");
+        assert_eq!(members[2], "DIRECT");
+        assert_eq!(members[3], "官网：任意.快车.com");
+        assert_eq!(members[4], "剩余流量：120GB");
     }
 }

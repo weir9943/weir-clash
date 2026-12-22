@@ -21,7 +21,7 @@ use crate::widgets::{
     status_dot,
 };
 
-fn mock_detail(node: &NodeInfo) -> NodeDetail {
+pub(crate) fn mock_detail(node: &NodeInfo) -> NodeDetail {
     let upper = node.protocol.to_ascii_uppercase();
     let region = node.region.to_ascii_lowercase();
     let domain = format!("{}-{:02}.edge.example.test", region, node.id + 1);

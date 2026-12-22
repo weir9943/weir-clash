@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -16,6 +17,49 @@ const MAX_MANIFEST_SIG_BYTES: usize = 64 * 1024;
 const MAX_UPDATE_ASSET_BYTES: usize = 64 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckErrorKind {
+    NetworkTimeout,
+    ProxyUnavailable,
+    SourceRejected,
+    SignatureRejected,
+    Other,
+}
+
+impl CheckErrorKind {
+    /// Stable, desensitized code used for UI logs and diagnostics.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NetworkTimeout => "network_timeout",
+            Self::ProxyUnavailable => "proxy_unavailable",
+            Self::SourceRejected => "source_rejected",
+            Self::SignatureRejected => "signature_rejected",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckError {
+    pub kind: CheckErrorKind,
+    pub detail: String,
+}
+
+impl CheckError {
+    pub fn new(kind: CheckErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
     Disabled,
@@ -23,7 +67,7 @@ pub enum CheckOutcome {
     UpToDate { latest: String },
     Available { version: String },
     Ready { version: String },
-    Error(String),
+    Error(CheckError),
 }
 
 pub struct UpdateEngine {
@@ -116,9 +160,9 @@ impl UpdateEngine {
             return CheckOutcome::Disabled;
         }
         let Some(feed_url) = self.feed_for(track) else {
-            return CheckOutcome::Error(format!(
-                "no update feed configured for {} channel",
-                track.as_str()
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::Other,
+                format!("no update feed configured for {} channel", track.as_str()),
             ));
         };
         let etag = fs::read_to_string(self.etag_path(track))
@@ -127,64 +171,93 @@ impl UpdateEngine {
             .filter(|s| !s.is_empty());
         let response = match http_get(feed_url, etag.as_deref(), proxy_port, MAX_MANIFEST_BYTES) {
             Ok(response) => response,
-            Err(err) => return CheckOutcome::Error(format!("feed fetch failed: {err}")),
+            Err(err) => {
+                let mut error = err.into_check_error();
+                error.detail = format!("feed fetch failed: {}", error.detail);
+                return CheckOutcome::Error(error);
+            }
         };
         if response.status == 304 {
             self.record_status(track, "not_modified", &self.current_version);
             return CheckOutcome::NotModified;
         }
         if response.status != 200 {
-            return CheckOutcome::Error(format!("feed returned HTTP {}", response.status));
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!("feed returned HTTP {}", response.status),
+            ));
         }
         let signature_url = sibling_signature_url(feed_url);
         let signature_response =
             match http_get(&signature_url, None, proxy_port, MAX_MANIFEST_SIG_BYTES) {
                 Ok(response) => response,
                 Err(err) => {
-                    return CheckOutcome::Error(format!("manifest signature fetch failed: {err}"));
+                    let mut error = err.into_check_error();
+                    error.detail = format!("manifest signature fetch failed: {}", error.detail);
+                    return CheckOutcome::Error(error);
                 }
             };
         if signature_response.status != 200 {
-            return CheckOutcome::Error(format!(
-                "manifest signature returned HTTP {}",
-                signature_response.status
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!(
+                    "manifest signature returned HTTP {}",
+                    signature_response.status
+                ),
             ));
         }
         let signature_text = match String::from_utf8(signature_response.body) {
             Ok(text) => text,
-            Err(_) => return CheckOutcome::Error("manifest signature is not UTF-8".to_string()),
+            Err(_) => {
+                return CheckOutcome::Error(CheckError::new(
+                    CheckErrorKind::SignatureRejected,
+                    "manifest signature is not UTF-8",
+                ));
+            }
         };
         if let Err(err) = verify_manifest_bytes(&response.body, &signature_text, &self.public_key) {
             self.clear_etag(track);
             self.record_status(track, "signature_rejected", &err);
-            return CheckOutcome::Error(err);
+            return CheckOutcome::Error(CheckError::new(CheckErrorKind::SignatureRejected, err));
         }
         let manifest: UpdateManifest = match serde_json::from_slice(&response.body) {
             Ok(manifest) => manifest,
             Err(err) => {
                 self.clear_etag(track);
-                return CheckOutcome::Error(format!("invalid update manifest: {err}"));
+                return CheckOutcome::Error(CheckError::new(
+                    CheckErrorKind::SourceRejected,
+                    format!("invalid update manifest: {err}"),
+                ));
             }
         };
         if manifest.schema != 1 {
             self.clear_etag(track);
-            return CheckOutcome::Error(format!("unsupported manifest schema {}", manifest.schema));
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!("unsupported manifest schema {}", manifest.schema),
+            ));
         }
         if manifest.min_contract > CONTRACT_VERSION {
             self.clear_etag(track);
-            return CheckOutcome::Error(format!(
-                "release requires contract v{} (current v{})",
-                manifest.min_contract, CONTRACT_VERSION
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!(
+                    "release requires contract v{} (current v{})",
+                    manifest.min_contract, CONTRACT_VERSION
+                ),
             ));
         }
         let Some(release) = manifest.release_for(track) else {
             self.clear_etag(track);
-            return CheckOutcome::Error(format!("no {} release in manifest", track.as_str()));
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!("no {} release in manifest", track.as_str()),
+            ));
         };
         if let Err(err) = language_gate(release) {
             self.clear_etag(track);
             self.record_status(track, "language_mismatch", &err);
-            return CheckOutcome::Error(err);
+            return CheckOutcome::Error(CheckError::new(CheckErrorKind::SourceRejected, err));
         }
         // Persist the feed validator only after the signed manifest has passed
         // every structural, contract, track and language check, so a rejected
@@ -224,7 +297,7 @@ impl UpdateEngine {
                 }
                 Err(err) => {
                     self.record_status(track, "error", &err);
-                    CheckOutcome::Error(err)
+                    CheckOutcome::Error(CheckError::new(classify_error_detail(&err), err))
                 }
             },
         }
@@ -423,7 +496,7 @@ fn download_verified(
         ));
     }
     let response = http_get(&asset.url, None, proxy_port, MAX_UPDATE_ASSET_BYTES)
-        .map_err(|err| format!("download failed: {err}"))?;
+        .map_err(|err| format!("download failed: {}", err.detail()))?;
     if response.status != 200 {
         return Err(format!("download returned HTTP {}", response.status));
     }
@@ -579,25 +652,145 @@ fn resolve_trusted_redirect(current: &str, location: &str) -> Result<String, Str
     }
 }
 
+fn is_timeout_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("time out")
+        || lower.contains("deadline exceeded")
+}
+
+fn classify_error_detail(detail: &str) -> CheckErrorKind {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("minisign")
+        || lower.contains("signature")
+        || lower.contains("sha256 mismatch")
+    {
+        CheckErrorKind::SignatureRejected
+    } else if is_timeout_detail(detail) {
+        CheckErrorKind::NetworkTimeout
+    } else if lower.contains("proxy")
+        || lower.contains("connection refused")
+        || lower.contains("actively refused")
+    {
+        CheckErrorKind::ProxyUnavailable
+    } else if lower.contains("http ")
+        || lower.contains("redirect")
+        || lower.contains("manifest")
+        || lower.contains("language mismatch")
+        || lower.contains("schema")
+    {
+        CheckErrorKind::SourceRejected
+    } else {
+        CheckErrorKind::Other
+    }
+}
+
+#[derive(Debug)]
+enum HttpError {
+    Transport { detail: String, via_proxy: bool },
+    Source(String),
+}
+
+impl HttpError {
+    fn transport(detail: impl Into<String>, via_proxy: bool) -> Self {
+        Self::Transport {
+            detail: detail.into(),
+            via_proxy,
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Self::Transport { detail, .. } | Self::Source(detail) => detail,
+        }
+    }
+
+    fn into_check_error(self) -> CheckError {
+        match self {
+            Self::Source(detail) => CheckError::new(CheckErrorKind::SourceRejected, detail),
+            Self::Transport { detail, via_proxy } => {
+                let kind = if is_timeout_detail(&detail) {
+                    CheckErrorKind::NetworkTimeout
+                } else if via_proxy {
+                    CheckErrorKind::ProxyUnavailable
+                } else {
+                    CheckErrorKind::Other
+                };
+                CheckError::new(kind, detail)
+            }
+        }
+    }
+
+    fn merge(proxy: Self, direct: Self) -> Self {
+        match (proxy, direct) {
+            (_, Self::Source(detail)) => Self::Source(detail),
+            (
+                Self::Transport {
+                    detail: proxy_detail,
+                    ..
+                },
+                Self::Transport {
+                    detail: direct_detail,
+                    ..
+                },
+            ) => {
+                let timeout = is_timeout_detail(&proxy_detail) || is_timeout_detail(&direct_detail);
+                Self::Transport {
+                    detail: format!(
+                        "proxy request failed: {proxy_detail}; direct request failed: {direct_detail}"
+                    ),
+                    via_proxy: !timeout,
+                }
+            }
+            (Self::Source(detail), _) => Self::Source(detail),
+        }
+    }
+}
+
 fn http_get(
     url: &str,
     etag: Option<&str>,
     proxy_port: Option<u16>,
     max_body: usize,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, HttpError> {
     let mut current = url.to_string();
     for _ in 0..5 {
         let response = request_with_proxy(&current, etag, proxy_port, max_body)?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response.location.as_deref() else {
-                return Err("redirect response is missing Location".to_string());
+                return Err(HttpError::Source(
+                    "redirect response is missing Location".to_string(),
+                ));
             };
-            current = resolve_trusted_redirect(&current, location)?;
+            current = resolve_trusted_redirect(&current, location).map_err(HttpError::Source)?;
             continue;
         }
         return Ok(response);
     }
-    Err("too many redirects".to_string())
+    Err(HttpError::Source("too many redirects".to_string()))
+}
+
+fn tls_connector() -> Result<Arc<ureq::native_tls::TlsConnector>, HttpError> {
+    ureq::native_tls::TlsConnector::new()
+        .map(Arc::new)
+        .map_err(|err| HttpError::transport(format!("TLS backend unavailable: {err}"), false))
+}
+
+fn build_agent(
+    https_only: bool,
+    proxy: Option<ureq::Proxy>,
+    connector: Arc<ureq::native_tls::TlsConnector>,
+) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout(HTTP_TIMEOUT)
+        .https_only(https_only)
+        .redirects(0)
+        .tls_connector(connector);
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
 }
 
 fn request_with_proxy(
@@ -605,27 +798,26 @@ fn request_with_proxy(
     etag: Option<&str>,
     proxy_port: Option<u16>,
     max_body: usize,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, HttpError> {
     let https_only = !allow_local_http(url);
+    let connector = tls_connector()?;
     if let Some(port) = proxy_port
         && let Ok(proxy) = ureq::Proxy::new(format!("http://127.0.0.1:{port}"))
     {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(HTTP_TIMEOUT)
-            .https_only(https_only)
-            .redirects(0)
-            .proxy(proxy)
-            .build();
-        if let Ok(response) = request(&agent, url, etag, max_body) {
-            return Ok(response);
+        let agent = build_agent(https_only, Some(proxy), connector.clone());
+        match request(&agent, url, etag, max_body, true) {
+            Ok(response) => return Ok(response),
+            Err(proxy_err) => {
+                let agent = build_agent(https_only, None, connector);
+                return match request(&agent, url, etag, max_body, false) {
+                    Ok(response) => Ok(response),
+                    Err(direct_err) => Err(HttpError::merge(proxy_err, direct_err)),
+                };
+            }
         }
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
-        .https_only(https_only)
-        .redirects(0)
-        .build();
-    request(&agent, url, etag, max_body)
+    let agent = build_agent(https_only, None, connector);
+    request(&agent, url, etag, max_body, false)
 }
 
 fn request(
@@ -633,7 +825,8 @@ fn request(
     url: &str,
     etag: Option<&str>,
     max_body: usize,
-) -> Result<HttpResponse, String> {
+    via_proxy: bool,
+) -> Result<HttpResponse, HttpError> {
     let mut req = agent.get(url);
     if let Some(etag) = etag {
         req = req.set("If-None-Match", etag);
@@ -648,9 +841,11 @@ fn request(
             reader
                 .take((max_body as u64).saturating_add(1))
                 .read_to_end(&mut body)
-                .map_err(|e| e.to_string())?;
+                .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
             if body.len() > max_body {
-                return Err(format!("response exceeded {max_body} byte limit"));
+                return Err(HttpError::Source(format!(
+                    "response exceeded {max_body} byte limit"
+                )));
             }
             Ok(HttpResponse {
                 status,
@@ -665,8 +860,8 @@ fn request(
             etag: resp.header("etag").map(str::to_string),
             location: None,
         }),
-        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
-        Err(err) => Err(err.to_string()),
+        Err(ureq::Error::Status(code, _)) => Err(HttpError::Source(format!("HTTP {code}"))),
+        Err(err) => Err(HttpError::transport(err.to_string(), via_proxy)),
     }
 }
 
@@ -1469,5 +1664,103 @@ mod tests {
         assert!(version_is_newer("0.3.0-preview.2", "0.3.0-preview.1"));
         assert!(!version_is_newer("0.3.0-preview.2", "0.3.0-preview.2"));
         assert!(version_is_newer("0.3.0", "0.3.0-preview.2"));
+    }
+
+    #[test]
+    fn native_tls_connector_initializes_for_https_updates() {
+        let connector = tls_connector().expect("native TLS backend must initialize");
+        let agent = build_agent(true, None, connector);
+        let _ = agent;
+    }
+
+    #[test]
+    fn redirect_policy_accepts_real_github_release_asset_location_format() {
+        let github = "https://github.com/weir9943/weir-clash/releases/download/nightly/update-manifest-zh.json";
+        let release_asset = concat!(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/",
+            "1504070468/2c4471a2-5e82-4f16-bc52-0a27cc962d41?",
+            "sp=r&sv=2024-11-04&sr=b&spr=https&se=2026-12-22T21%3A30%3A00Z&",
+            "rscd=attachment%3B+filename%3Dupdate-manifest-zh.json&",
+            "rsct=application%2Foctet-stream&skoid=00000000-0000-0000-0000-000000000001&",
+            "sktid=00000000-0000-0000-0000-000000000002&skt=2026-12-22T20%3A30%3A00Z&",
+            "ske=2026-12-22T21%3A30%3A00Z&sks=b&skv=2024-11-04&",
+            "sig=AbCdEf0123456789%2Bxyz%2Fabc%3D&",
+            "jwt=eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3OTc5ODQ2MDB9.signature-part&",
+            "response-content-disposition=attachment%3B+filename%3Dupdate-manifest-zh.json&",
+            "response-content-type=application%2Foctet-stream"
+        );
+        assert_eq!(
+            resolve_trusted_redirect(github, release_asset).unwrap(),
+            release_asset
+        );
+        let objects = "https://objects.githubusercontent.com/github-production-release-asset/1504070468/2c4471a2-5e82-4f16-bc52-0a27cc962d41?sp=r&sig=signed-token";
+        assert_eq!(resolve_trusted_redirect(github, objects).unwrap(), objects);
+        let first = resolve_trusted_redirect(github, release_asset).unwrap();
+        let second = concat!(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/",
+            "1504070468/2c4471a2-5e82-4f16-bc52-0a27cc962d41?sp=r&sig=second-hop"
+        );
+        assert_eq!(
+            resolve_trusted_redirect(&first, second).unwrap(),
+            second,
+            "same-origin second hop after the GitHub asset redirect must stay allowed"
+        );
+        for rejected in [
+            "https://release-assets.githubusercontent.com.evil.test/x?token=a",
+            "https://objects.githubusercontent.com@evil.test/x",
+            "http://release-assets.githubusercontent.com/x",
+            "//release-assets.githubusercontent.com/x",
+        ] {
+            assert!(
+                resolve_trusted_redirect(github, rejected).is_err(),
+                "must reject untrusted redirect: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_and_validation_errors_map_to_stable_categories() {
+        let timeout = HttpError::transport("Network Error: timed out reading response", true);
+        assert_eq!(
+            timeout.into_check_error().kind,
+            CheckErrorKind::NetworkTimeout
+        );
+        let proxy_refused = HttpError::transport(
+            "proxy request failed: Connection Failed: actively refused; direct request failed: dns failure",
+            true,
+        );
+        assert_eq!(
+            proxy_refused.into_check_error().kind,
+            CheckErrorKind::ProxyUnavailable
+        );
+        let source = HttpError::Source("HTTP 404".to_string());
+        assert_eq!(
+            source.into_check_error().kind,
+            CheckErrorKind::SourceRejected
+        );
+        assert_eq!(
+            classify_error_detail("minisign manifest signature rejected: bad key"),
+            CheckErrorKind::SignatureRejected
+        );
+        assert_eq!(
+            classify_error_detail("release language mismatch: package is `zh`"),
+            CheckErrorKind::SourceRejected
+        );
+        assert_eq!(
+            classify_error_detail("feed returned HTTP 502"),
+            CheckErrorKind::SourceRejected
+        );
+        assert_eq!(
+            classify_error_detail("unexpected local failure"),
+            CheckErrorKind::Other
+        );
+        assert_eq!(CheckErrorKind::NetworkTimeout.code(), "network_timeout");
+        assert_eq!(CheckErrorKind::ProxyUnavailable.code(), "proxy_unavailable");
+        assert_eq!(CheckErrorKind::SourceRejected.code(), "source_rejected");
+        assert_eq!(
+            CheckErrorKind::SignatureRejected.code(),
+            "signature_rejected"
+        );
+        assert_eq!(CheckErrorKind::Other.code(), "other");
     }
 }

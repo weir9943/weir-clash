@@ -1022,6 +1022,48 @@ fn parse_override_named(
     }
 }
 
+fn sink_informational_entries(composed: &mut Map<String, Value>) {
+    if let Some(proxies) = composed.get_mut("proxies").and_then(Value::as_array_mut) {
+        proxies.sort_by_key(|proxy| {
+            proxy
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(weir_contract::is_informational_node)
+        });
+    }
+    if let Some(groups) = composed
+        .get_mut("proxy-groups")
+        .and_then(Value::as_array_mut)
+    {
+        for group in groups {
+            let Some(map) = group.as_object_mut() else {
+                continue;
+            };
+            let Some(members) = map.get_mut("proxies").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            members.sort_by_key(|member| {
+                member
+                    .as_str()
+                    .is_some_and(weir_contract::is_informational_node)
+            });
+            let first_regular = members.iter().find_map(|member| {
+                member
+                    .as_str()
+                    .filter(|name| !weir_contract::is_informational_node(name))
+                    .map(str::to_string)
+            });
+            let now_is_info = map
+                .get("now")
+                .and_then(Value::as_str)
+                .is_some_and(weir_contract::is_informational_node);
+            if now_is_info && let Some(first_regular) = first_regular {
+                map.insert("now".into(), Value::String(first_regular));
+            }
+        }
+    }
+}
+
 /// Pure composition step shared by live pipeline runs and unit tests:
 /// base defaults, subscription profile (protected fields stripped), override
 /// legacy keys, three-slot rules, controlled DNS/TUN overrides, whitelist
@@ -1091,6 +1133,8 @@ pub(crate) fn compose_config(
     let _ = app_whitelist::apply_to_composed(&mut composed, whitelist);
     apply_geodata_defaults(&mut composed, &override_root, profile_root);
     apply_tun_linkage(&mut composed, &override_root, profile_root, cfg.tun_enabled);
+    // Metadata rows from an airport never become the default selector target.
+    sink_informational_entries(&mut composed);
     // Locked fields are written as a structural guarantee: no override can
     // ever win over the controller, secret, mode or log level.
     apply_locked_fields(&mut composed, cfg);

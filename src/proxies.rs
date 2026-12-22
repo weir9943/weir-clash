@@ -17,21 +17,26 @@ use crate::theme::{MONO_FAMILY, palette, tnum};
 use crate::widgets::{
     latency_color, latency_text, region_badge, region_display, sans_title, search_input, status_dot,
 };
-use weir_contract::{OTHER_REGION, REGION_ORDER, normalize_region, weir_text};
+use weir_contract::{
+    OTHER_REGION, REGION_ORDER, is_informational_node, normalize_region, weir_text,
+};
 
 pub(crate) fn region_breakdown(nodes: &[NodeInfo]) -> Vec<(&'static str, usize)> {
     let mut groups = Vec::new();
-    for region in REGION_ORDER {
-        let count = nodes
+    let regular = || {
+        nodes
             .iter()
+            .filter(|node| !is_informational_node(&node.name))
+    };
+    for region in REGION_ORDER {
+        let count = regular()
             .filter(|node| normalize_region(&node.region) == region)
             .count();
         if count > 0 {
             groups.push((region, count));
         }
     }
-    let other = nodes
-        .iter()
+    let other = regular()
         .filter(|node| normalize_region(&node.region) == OTHER_REGION)
         .count();
     if other > 0 {
@@ -41,11 +46,49 @@ pub(crate) fn region_breakdown(nodes: &[NodeInfo]) -> Vec<(&'static str, usize)>
 }
 
 fn node_subtext(node: &NodeInfo) -> String {
+    if is_informational_node(&node.name) {
+        return weir_text!("信息项", "Info").to_string();
+    }
     if node.multiplier == "live" || node.multiplier.is_empty() {
         format!("{} · {}", node.protocol, node.group)
     } else {
         format!("{} · {} · {}", node.protocol, node.multiplier, node.group)
     }
+}
+
+/// Visible node ids for the current region/query filter. Informational rows
+/// always sink below real nodes while keeping their relative order.
+pub(crate) fn filtered_node_ids(
+    nodes: &[NodeInfo],
+    region: Option<&'static str>,
+    query: &str,
+) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let mut ids: Vec<usize> = nodes
+        .iter()
+        .filter(|node| {
+            let in_region = region.is_none_or(|wanted| normalize_region(&node.region) == wanted);
+            if !in_region {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            node.name.to_lowercase().contains(&query)
+                || node.code.to_lowercase().contains(&query)
+                || node.region.to_lowercase().contains(&query)
+                || node.group.to_lowercase().contains(&query)
+                || node.protocol.to_lowercase().contains(&query)
+        })
+        .map(|node| node.id)
+        .collect();
+    let info_ids: Vec<usize> = nodes
+        .iter()
+        .filter(|node| is_informational_node(&node.name))
+        .map(|node| node.id)
+        .collect();
+    ids.sort_by_key(|id| info_ids.contains(id));
+    ids
 }
 
 pub struct ProxiesDelegate {
@@ -82,28 +125,7 @@ impl ProxiesDelegate {
     }
 
     pub(crate) fn apply_filter(&mut self) {
-        let query = self.query.trim().to_lowercase();
-        self.filtered = self
-            .nodes
-            .iter()
-            .filter(|node| {
-                let in_region = self
-                    .region
-                    .is_none_or(|region| normalize_region(&node.region) == region);
-                if !in_region {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                node.name.to_lowercase().contains(&query)
-                    || node.code.to_lowercase().contains(&query)
-                    || node.region.to_lowercase().contains(&query)
-                    || node.group.to_lowercase().contains(&query)
-                    || node.protocol.to_lowercase().contains(&query)
-            })
-            .map(|node| node.id)
-            .collect();
+        self.filtered = filtered_node_ids(&self.nodes, self.region, &self.query);
     }
 
     pub(crate) fn node_id_at(&self, ix: IndexPath) -> Option<usize> {
@@ -361,7 +383,14 @@ impl WeirApp {
             let names: Vec<String> = self
                 .groups
                 .get(self.selected_group)
-                .map(|group| group.nodes.iter().map(|node| node.name.clone()).collect())
+                .map(|group| {
+                    group
+                        .nodes
+                        .iter()
+                        .filter(|node| !is_informational_node(&node.name))
+                        .map(|node| node.name.clone())
+                        .collect()
+                })
                 .unwrap_or_default();
             if names.is_empty() {
                 self.testing_all = false;
@@ -693,5 +722,65 @@ impl WeirApp {
             .child(toolbar)
             .child(list_card)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{filtered_node_ids, node_subtext, region_breakdown};
+    use crate::mock::NodeInfo;
+    use weir_contract::{OTHER_REGION, weir_text};
+
+    fn node(id: usize, name: &str, region: &str) -> NodeInfo {
+        NodeInfo {
+            id,
+            region: region.into(),
+            group: "PROXY".into(),
+            code: format!("{:02}", id + 1),
+            name: name.into(),
+            protocol: "VLESS".into(),
+            multiplier: "live".into(),
+            base_latency: 0,
+            timeout: false,
+            real: true,
+            tested: false,
+            latency: None,
+        }
+    }
+
+    #[test]
+    fn info_rows_sink_and_keep_minimal_gray_label() {
+        let nodes = vec![
+            node(0, "官网：任意.快车.com", OTHER_REGION),
+            node(1, "香港 01", "HK"),
+            node(2, "永久流量:20.0G", OTHER_REGION),
+            node(3, "马来西亚·AWS", "MY"),
+            node(4, "剩余流量：120GB", OTHER_REGION),
+            node(5, "印度·电信", "IN"),
+            node(6, "土耳其·直连", "TR"),
+            node(7, "意大利·直连", "IT"),
+            node(8, "法国·直连", "FR"),
+        ];
+        let ids = filtered_node_ids(&nodes, None, "");
+        assert_eq!(ids, vec![1, 3, 5, 6, 7, 8, 0, 2, 4]);
+        let regions = region_breakdown(&nodes);
+        assert_eq!(
+            regions,
+            vec![
+                ("HK", 1),
+                ("MY", 1),
+                ("IN", 1),
+                ("FR", 1),
+                ("IT", 1),
+                ("TR", 1)
+            ]
+        );
+        assert!(regions.iter().all(|(region, _)| *region != OTHER_REGION));
+        assert_eq!(node_subtext(&nodes[0]), weir_text!("信息项", "Info"));
+        assert!(node_subtext(&nodes[1]).contains("VLESS"));
+        let filtered = filtered_node_ids(&nodes, None, "香港");
+        assert_eq!(filtered, vec![1]);
+        let info_only = filtered_node_ids(&nodes, None, "流量");
+        assert_eq!(info_only, vec![2, 4]);
     }
 }

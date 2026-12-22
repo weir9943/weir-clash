@@ -69,6 +69,13 @@ fn error_text(err: &ProbeError) -> String {
             weir_text!("DNS 解析失败（{}）", "DNS resolution failed ({})"),
             err.message
         ),
+        ProbeErrorKind::FakeIp => format!(
+            weir_text!(
+                "DNS 被 Fake-IP 虚拟网卡拦截（{}）",
+                "DNS intercepted by a Fake-IP virtual adapter ({})"
+            ),
+            err.message
+        ),
         ProbeErrorKind::Tls => format!(
             weir_text!("TLS 握手失败（{}）", "TLS handshake failed ({})"),
             err.message

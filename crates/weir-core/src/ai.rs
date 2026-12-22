@@ -171,6 +171,16 @@ fn transport_status(err: &ProbeError) -> (&'static str, String) {
                 err.message
             ),
         ),
+        ProbeErrorKind::FakeIp => (
+            "BLOCKED",
+            format!(
+                weir_text!(
+                    "DNS 被 Fake-IP 虚拟网卡拦截（{}）",
+                    "DNS intercepted by a Fake-IP virtual adapter ({})"
+                ),
+                err.message
+            ),
+        ),
         ProbeErrorKind::Tls => (
             "BLOCKED",
             format!(

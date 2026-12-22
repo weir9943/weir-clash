@@ -10,7 +10,9 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use serde_json::Value;
 use weir_contract::weir_text;
-use weir_updater::{CheckOutcome, UpdateEngine, UpdateMode, UpdateTrack};
+use weir_updater::{
+    CheckError, CheckErrorKind, CheckOutcome, UpdateEngine, UpdateMode, UpdateTrack,
+};
 
 use crate::app::WeirApp;
 use crate::theme::{MONO_FAMILY, palette};
@@ -62,13 +64,41 @@ pub(crate) fn update_outcome_view(outcome: &CheckOutcome) -> UpdateOutcomeView {
             ready: Some(version.clone()),
             available: None,
         },
-        CheckOutcome::Error(_) => UpdateOutcomeView {
-            status: weir_text!("检查失败 · 请稍后重试", "Check failed · try again later")
-                .to_string(),
+        CheckOutcome::Error(err) => UpdateOutcomeView {
+            status: update_failure_status(err.kind).to_string(),
             ready: None,
             available: None,
         },
     }
+}
+
+/// Short localized failure copy derived only from the stable error category.
+pub(crate) fn update_failure_status(kind: CheckErrorKind) -> &'static str {
+    match kind {
+        CheckErrorKind::NetworkTimeout => {
+            weir_text!("检查失败（网络超时）", "Check failed (network timeout)")
+        }
+        CheckErrorKind::ProxyUnavailable => {
+            weir_text!("检查失败（代理未就绪）", "Check failed (proxy not ready)")
+        }
+        CheckErrorKind::SourceRejected => weir_text!(
+            "检查失败（源校验失败）",
+            "Check failed (source verification failed)"
+        ),
+        CheckErrorKind::SignatureRejected => weir_text!(
+            "检查失败（验签失败）",
+            "Check failed (signature verification failed)"
+        ),
+        CheckErrorKind::Other => {
+            weir_text!("检查失败 · 请稍后重试", "Check failed · try again later")
+        }
+    }
+}
+
+/// Logs only the desensitized category code; raw transport details, proxy
+/// addresses and response bodies never reach ui.log.
+fn log_update_failure(kind: CheckErrorKind) {
+    tracing::warn!(target: "weir::updater", code = kind.code(), "update check failed");
 }
 
 /// `--mock` never touches the network; manual check returns a local preview.
@@ -264,13 +294,9 @@ pub fn spawn_update_loop(
                         });
                     }
                     CheckOutcome::Error(err) => {
-                        tracing::warn!(target: "weir::updater", %err, "update check failed");
+                        log_update_failure(err.kind);
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: weir_text!(
-                                "检查失败 · 请稍后重试",
-                                "Check failed · try again later"
-                            )
-                            .to_string(),
+                            line: update_failure_status(err.kind).to_string(),
                             last_check: now,
                         });
                     }
@@ -377,13 +403,67 @@ fn resolve_update_track_for_build(
     crate::prefs::UpdateChannel::parse(effective).as_track()
 }
 
-fn read_proxy_port(home: &std::path::Path) -> Option<u16> {
+fn valid_port(value: u64) -> Option<u16> {
+    if value == 0 {
+        return None;
+    }
+    u16::try_from(value).ok()
+}
+
+fn runtime_json_port(home: &std::path::Path) -> Option<u16> {
     let bytes = std::fs::read(home.join("run").join("runtime.json")).ok()?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     value
         .get("mixed_port")
         .and_then(Value::as_u64)
-        .and_then(|port| u16::try_from(port).ok())
+        .and_then(valid_port)
+}
+
+/// Mirrors the supervisor's structured `overrides.mixed-port` lookup with a
+/// conservative shape check so a rejected hand-edited document is ignored.
+fn structured_override_port(home: &std::path::Path) -> Option<u16> {
+    let bytes = std::fs::read(home.join("override.json")).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let root = value.as_object()?;
+    if root.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let top_ok = root.keys().all(|key| {
+        matches!(key.as_str(), "schema_version" | "rules" | "overrides")
+            || weir_contract::ALLOWED_OVERRIDE_FIELDS.contains(&key.as_str())
+    });
+    if !top_ok {
+        return None;
+    }
+    let overrides = root.get("overrides").and_then(Value::as_object)?;
+    let overrides_ok = overrides.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "mixed-port" | "port" | "socks-port" | "allow-lan" | "dns" | "tun"
+        )
+    });
+    if !overrides_ok {
+        return None;
+    }
+    let port = overrides.get("mixed-port").and_then(Value::as_u64)?;
+    if !(1024..=65535).contains(&port) {
+        return None;
+    }
+    u16::try_from(port).ok()
+}
+
+/// Resolves the local mixed proxy port: a valid structured override wins over
+/// the persisted runtime port, matching the supervisor's effective listener.
+fn read_proxy_port(home: &std::path::Path) -> Option<u16> {
+    structured_override_port(home).or_else(|| runtime_json_port(home))
+}
+
+/// Manual checks prefer the supervisor snapshot's effective listener port and
+/// fall back to runtime files when the snapshot is not available yet.
+fn preferred_proxy_port(live_port: Option<u16>, home: &std::path::Path) -> Option<u16> {
+    live_port
+        .filter(|port| *port > 0)
+        .or_else(|| read_proxy_port(home))
 }
 
 pub fn boot_guard_summary() -> String {
@@ -519,14 +599,22 @@ impl WeirApp {
             saved_mode
         };
         let track = resolve_effective_track(update_track_override(), &prefs);
-        let proxy_port = read_proxy_port(&home);
+        let live_port = self.supervisor.as_ref().map(|snapshot| snapshot.mixed_port);
+        let proxy_port = preferred_proxy_port(live_port, &home);
 
         cx.spawn_in(window, async move |this, cx| {
             let outcome = smol::unblock(move || {
                 let Some(engine) = UpdateEngine::from_env(home, exe, version) else {
-                    return CheckOutcome::Error("no update feed configured".to_string());
+                    return CheckOutcome::Error(CheckError::new(
+                        CheckErrorKind::Other,
+                        "no update feed configured",
+                    ));
                 };
-                engine.check(track, mode, proxy_port)
+                let outcome = engine.check(track, mode, proxy_port);
+                if let CheckOutcome::Error(err) = &outcome {
+                    log_update_failure(err.kind);
+                }
+                outcome
             })
             .await;
             let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -756,7 +844,7 @@ mod tests {
         secs_from_override, update_outcome_view,
     };
     use weir_contract::weir_text;
-    use weir_updater::{CheckOutcome, UpdateMode, UpdateTrack};
+    use weir_updater::{CheckError, CheckErrorKind, CheckOutcome, UpdateMode, UpdateTrack};
 
     #[test]
     fn manual_update_outcomes_map_to_localized_status_and_capsules() {
@@ -790,13 +878,62 @@ mod tests {
         assert_eq!(ready.ready.as_deref(), Some("0.3.0"));
         assert!(ready.available.is_none());
 
-        let failed = update_outcome_view(&CheckOutcome::Error("http://secret.example/x".into()));
+        let failed = update_outcome_view(&CheckOutcome::Error(CheckError::new(
+            CheckErrorKind::SignatureRejected,
+            "http://secret.example/x",
+        )));
         assert_eq!(
             failed.status,
-            weir_text!("检查失败 · 请稍后重试", "Check failed · try again later")
+            weir_text!(
+                "检查失败（验签失败）",
+                "Check failed (signature verification failed)"
+            )
         );
         assert!(!failed.status.contains("secret.example"));
         assert!(failed.ready.is_none() && failed.available.is_none());
+
+        for (kind, expected) in [
+            (
+                CheckErrorKind::NetworkTimeout,
+                weir_text!("检查失败（网络超时）", "Check failed (network timeout)"),
+            ),
+            (
+                CheckErrorKind::ProxyUnavailable,
+                weir_text!("检查失败（代理未就绪）", "Check failed (proxy not ready)"),
+            ),
+            (
+                CheckErrorKind::SourceRejected,
+                weir_text!(
+                    "检查失败（源校验失败）",
+                    "Check failed (source verification failed)"
+                ),
+            ),
+            (
+                CheckErrorKind::SignatureRejected,
+                weir_text!(
+                    "检查失败（验签失败）",
+                    "Check failed (signature verification failed)"
+                ),
+            ),
+            (
+                CheckErrorKind::Other,
+                weir_text!("检查失败 · 请稍后重试", "Check failed · try again later"),
+            ),
+        ] {
+            let view = update_outcome_view(&CheckOutcome::Error(CheckError::new(
+                kind,
+                "http://127.0.0.1:54212/secret-path?token=hidden",
+            )));
+            assert_eq!(view.status, expected);
+            assert!(!view.status.contains("127.0.0.1"));
+            assert!(!view.status.contains("token"));
+            assert!(!kind.code().is_empty());
+            assert!(
+                kind.code()
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch == '_')
+            );
+        }
     }
 
     #[test]
@@ -975,5 +1112,116 @@ mod tests {
             start.elapsed() < Duration::from_secs(1),
             "channel switch must wake the update loop promptly"
         );
+    }
+
+    #[test]
+    fn proxy_port_prefers_live_supervisor_then_structured_override_then_runtime() {
+        use super::{preferred_proxy_port, read_proxy_port};
+        let home = std::env::temp_dir().join(format!(
+            "weir-update-proxy-port-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(home.join("run")).unwrap();
+        assert_eq!(read_proxy_port(&home), None);
+        assert_eq!(preferred_proxy_port(Some(0), &home), None);
+
+        std::fs::write(
+            home.join("run").join("runtime.json"),
+            br#"{"mixed_port":54212,"api_port":54213,"secret":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_proxy_port(&home), Some(54212));
+        assert_eq!(preferred_proxy_port(Some(55111), &home), Some(55111));
+
+        std::fs::write(
+            home.join("override.json"),
+            br#"{"schema_version":1,"overrides":{"mixed-port":55333}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_proxy_port(&home),
+            Some(55333),
+            "structured override must win over the base runtime port"
+        );
+
+        std::fs::write(
+            home.join("override.json"),
+            br#"{"schema_version":1,"overrides":{"mixed-port":80}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_proxy_port(&home), Some(54212));
+        std::fs::write(
+            home.join("override.json"),
+            br#"{"schema_version":1,"overrides":{"mixed-port":55333,"unknown":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_proxy_port(&home),
+            Some(54212),
+            "malformed override must not redirect the proxy lookup"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedLogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+        type Writer = SharedLogBuffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn failure_logs_contain_only_desensitized_category_codes() {
+        use super::log_update_failure;
+        let buffer = SharedLogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_target(true)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_update_failure(CheckErrorKind::ProxyUnavailable);
+            log_update_failure(CheckErrorKind::SignatureRejected);
+        });
+        let text = String::from_utf8(
+            buffer
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        )
+        .expect("utf8 log buffer");
+        assert!(text.contains("weir::updater"), "{text}");
+        assert!(text.contains("proxy_unavailable"), "{text}");
+        assert!(text.contains("signature_rejected"), "{text}");
+        assert!(text.contains("update check failed"), "{text}");
+        for forbidden in ["http://", "127.0.0.1", "secret", "token"] {
+            assert!(
+                !text.contains(forbidden),
+                "desensitized log leaked `{forbidden}`: {text}"
+            );
+        }
     }
 }

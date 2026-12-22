@@ -15,7 +15,7 @@ use serde_yaml::Value as YamlValue;
 use sha2::{Digest, Sha256};
 use weir_contract::{
     RuntimePaths, SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage,
-    register_redacted_url, weir_text,
+    is_informational_node, register_redacted_url, weir_text,
 };
 
 use crate::probe;
@@ -877,7 +877,9 @@ pub fn parse_userinfo(header: &str) -> SubscriptionUsage {
 }
 
 /// Fetches, parses and cleans a subscription. Returns a readable error with no
-/// URL content so callers can store/display it without extra redaction.
+/// URL content so callers can store/display it without extra redaction. Direct
+/// fetch runs first; a public hostname resolving into the Fake-IP range is
+/// retried through `proxy` when supplied.
 pub fn fetch_subscription(url: &str, proxy: Option<&str>) -> Result<FetchedSubscription, String> {
     fetch_subscription_policy(url, proxy, false)
 }
@@ -890,56 +892,82 @@ pub(crate) fn fetch_subscription_for_test(
     fetch_subscription_policy(url, proxy, true)
 }
 
+fn subscription_http_get(
+    url: &str,
+    proxy: Option<&str>,
+    allow_loopback_test: bool,
+) -> Result<probe::FetchedHttp, probe::ProbeError> {
+    #[cfg(test)]
+    if allow_loopback_test {
+        return probe::http_get_custom_for_test(
+            url,
+            proxy,
+            SUBSCRIPTION_FETCH_TIMEOUT_MS,
+            SUBSCRIPTION_MAX_BYTES,
+            SUBSCRIPTION_UA,
+        );
+    }
+    #[cfg(not(test))]
+    let _ = allow_loopback_test;
+    probe::http_get_custom(
+        url,
+        proxy,
+        SUBSCRIPTION_FETCH_TIMEOUT_MS,
+        SUBSCRIPTION_MAX_BYTES,
+        SUBSCRIPTION_UA,
+    )
+}
+
 fn fetch_subscription_policy(
     url: &str,
     proxy: Option<&str>,
     allow_loopback_test: bool,
 ) -> Result<FetchedSubscription, String> {
-    #[cfg(test)]
-    let fetched = if allow_loopback_test {
-        probe::http_get_custom_for_test(
-            url,
-            proxy,
-            SUBSCRIPTION_FETCH_TIMEOUT_MS,
-            SUBSCRIPTION_MAX_BYTES,
-            SUBSCRIPTION_UA,
-        )
+    let target = if allow_loopback_test {
+        url.to_string()
     } else {
-        probe::http_get_custom(
-            url,
-            proxy,
-            SUBSCRIPTION_FETCH_TIMEOUT_MS,
-            SUBSCRIPTION_MAX_BYTES,
-            SUBSCRIPTION_UA,
-        )
+        validate_subscription_url(url)?
     };
-    #[cfg(not(test))]
-    let fetched = {
-        let _ = allow_loopback_test;
-        probe::http_get_custom(
-            url,
-            proxy,
-            SUBSCRIPTION_FETCH_TIMEOUT_MS,
-            SUBSCRIPTION_MAX_BYTES,
-            SUBSCRIPTION_UA,
-        )
+    let direct = subscription_http_get(&target, None, allow_loopback_test);
+    let fetched = match direct {
+        Ok(response) => Ok(response),
+        Err(err) if err.kind == probe::ProbeErrorKind::FakeIp => match proxy {
+            Some(proxy_url) => {
+                match subscription_http_get(&target, Some(proxy_url), allow_loopback_test) {
+                    Ok(response) => Ok(response),
+                    Err(proxy_err)
+                        if matches!(
+                            proxy_err.kind,
+                            probe::ProbeErrorKind::Proxy | probe::ProbeErrorKind::FakeIp
+                        ) =>
+                    {
+                        Err(err)
+                    }
+                    Err(proxy_err) => Err(proxy_err),
+                }
+            }
+            None => Err(err),
+        },
+        Err(err) => Err(err),
     };
-    let response = fetched.map_err(|err| {
-        if err.kind == probe::ProbeErrorKind::Timeout {
+    let response = fetched.map_err(|err| match err.kind {
+        probe::ProbeErrorKind::Timeout => weir_text!(
+            "订阅拉取超时，已保留上一份可用配置",
+            "Subscription fetch timed out; the last-good profile was kept"
+        )
+        .to_string(),
+        probe::ProbeErrorKind::FakeIp => weir_text!(
+            "检测到系统 Fake-IP 虚拟网卡拦截了 DNS 解析，已拒绝直连；请暂停其他工具的 TUN 模式后重试，或启动 Weir 核心后刷新订阅；已保留上一份可用配置",
+            "DNS resolution was intercepted by a system Fake-IP virtual adapter, so direct fetch was blocked; pause other tools' TUN mode and try again, or start the Weir core and refresh; the last-good profile was kept"
+        )
+        .to_string(),
+        _ => format!(
             weir_text!(
-                "订阅拉取超时，已保留上一份可用配置",
-                "Subscription fetch timed out; the last-good profile was kept"
-            )
-            .to_string()
-        } else {
-            format!(
-                weir_text!(
-                    "订阅拉取失败：{}；已保留上一份可用配置",
-                    "Subscription fetch failed: {}; the last-good profile was kept"
-                ),
-                err.kind.label()
-            )
-        }
+                "订阅拉取失败：{}；已保留上一份可用配置",
+                "Subscription fetch failed: {}; the last-good profile was kept"
+            ),
+            err.kind.label()
+        ),
     })?;
     if response.status != 200 {
         return Err(format!(
@@ -1441,6 +1469,12 @@ fn clean_subscription_with(raw: &str, allow_dns: bool) -> Result<CleanOutcome, S
         )
         .to_string());
     }
+    kept.sort_by_key(|proxy| {
+        proxy
+            .as_mapping()
+            .and_then(|map| map_str(map, "name"))
+            .is_some_and(is_informational_node)
+    });
     let total_proxies = kept.len();
     *proxies = kept;
     let mut group_names: BTreeSet<String> = BTreeSet::new();
@@ -1574,6 +1608,20 @@ fn clean_subscription_with(raw: &str, allow_dns: bool) -> Result<CleanOutcome, S
                         || (group_names.contains(member) && !dropped_groups.contains(member))
                 })
             });
+            list.sort_by_key(|member| member.as_str().is_some_and(is_informational_node));
+            let first_regular = list.iter().find_map(|member| {
+                member
+                    .as_str()
+                    .filter(|name| !is_informational_node(name))
+                    .map(str::to_string)
+            });
+            let now_is_info = map
+                .get(yaml_key("now"))
+                .and_then(YamlValue::as_str)
+                .is_some_and(is_informational_node);
+            if now_is_info && let Some(first_regular) = first_regular {
+                map.insert(yaml_key("now"), YamlValue::String(first_regular));
+            }
         }
     }
     if let Some(rules) = root
@@ -1747,6 +1795,99 @@ rules:
         assert!(err.contains("503"), "{err}");
         assert!(!err.contains("must-not-leak"), "{err}");
         assert!(!err.contains("127.0.0.1"), "{err}");
+    }
+
+    #[test]
+    fn literal_fake_ip_subscription_is_rejected_before_proxy_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let proxy = format!("http://127.0.0.1:{port}");
+        let err = fetch_subscription("http://198.18.0.1/sub", Some(&proxy)).unwrap_err();
+        assert_eq!(
+            err,
+            validate_subscription_url("http://198.18.0.1/sub").unwrap_err()
+        );
+        assert!(!err.contains("Fake-IP"), "{err}");
+        let rejected = listener.accept();
+        assert!(
+            rejected
+                .as_ref()
+                .err()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::WouldBlock),
+            "literal fake-ip URL must not reach the local proxy"
+        );
+        assert!(!provider_url_is_safe("http://198.18.0.1/rules.yaml"));
+    }
+
+    #[test]
+    fn fake_ip_domain_retries_subscription_fetch_through_local_proxy() {
+        let _dns = crate::probe::test_dns::override_host(
+            "fakeip-proxy.example.test",
+            &["198.18.0.10".parse().unwrap()],
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "proxy connection closed before CONNECT headers");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let connect = String::from_utf8_lossy(&buf);
+            assert!(
+                connect.starts_with("CONNECT fakeip-proxy.example.test:80 "),
+                "{connect}"
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            buf.clear();
+            while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "proxy connection closed before GET headers");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let request = String::from_utf8_lossy(&buf);
+            assert!(
+                request.starts_with("GET http://fakeip-proxy.example.test/sub "),
+                "{request}"
+            );
+            let body = "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        let fetched = fetch_subscription("http://fakeip-proxy.example.test/sub", Some(&proxy))
+            .expect("local proxy fallback should succeed");
+        handle.join().unwrap();
+        assert_eq!(fetched.cleaned.total_proxies, 1);
+    }
+
+    #[test]
+    fn fake_ip_direct_fetch_without_local_proxy_returns_actionable_guidance() {
+        let _dns = crate::probe::test_dns::override_host(
+            "fakeip-direct.example.test",
+            &["198.18.0.10".parse().unwrap()],
+        );
+        let err = fetch_subscription("http://fakeip-direct.example.test/sub", None).unwrap_err();
+        assert!(err.contains("Fake-IP"), "{err}");
+        assert!(err.contains("TUN"), "{err}");
+        assert!(
+            err.contains(weir_contract::weir_text!("上一份可用配置", "last-good")),
+            "{err}"
+        );
+        assert!(!err.contains("fakeip-direct.example.test"), "{err}");
     }
 
     #[test]
@@ -2100,5 +2241,67 @@ proxies:
         assert!(store.is_file());
         assert!(!store.with_extension("json.tmp").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn info_rows_sink_below_real_nodes_and_never_become_default() {
+        let raw = r#"
+proxies:
+  - { name: "官网：任意.快车.com", type: ss, server: info.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+  - { name: "香港 01", type: ss, server: hk.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+  - { name: "永久流量:20.0G", type: ss, server: info.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+  - { name: "马来西亚·AWS", type: ss, server: my.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+  - { name: "剩余流量：120GB", type: ss, server: info.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+  - { name: "印度·电信", type: ss, server: in.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+  - { name: "距离下次重置还有 12 天", type: ss, server: info.example.test, port: 443, cipher: aes-128-gcm, password: pass }
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    now: "官网：任意.快车.com"
+    proxies: ["官网：任意.快车.com", "香港 01", "永久流量:20.0G", "马来西亚·AWS", "剩余流量：120GB", "印度·电信", "距离下次重置还有 12 天", "DIRECT"]
+rules:
+  - "MATCH,PROXY"
+"#;
+        let cleaned = clean_subscription(raw).unwrap();
+        assert_eq!(cleaned.total_proxies, 7);
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let proxy_names: Vec<&str> = root
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(|proxy| proxy.as_mapping().and_then(|map| map_str(map, "name")))
+            .collect();
+        assert_eq!(&proxy_names[..3], &["香港 01", "马来西亚·AWS", "印度·电信"]);
+        let group = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()[0]
+            .as_mapping()
+            .unwrap();
+        let members: Vec<&str> = group
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(members[0], "香港 01");
+        assert!(members[..4].contains(&"DIRECT"));
+        assert_eq!(
+            &members[4..],
+            &[
+                "官网：任意.快车.com",
+                "永久流量:20.0G",
+                "剩余流量：120GB",
+                "距离下次重置还有 12 天",
+            ]
+        );
+        assert_eq!(
+            group.get(yaml_key("now")).and_then(YamlValue::as_str),
+            Some("香港 01"),
+            "a persisted info-row selection falls back to the first real node"
+        );
     }
 }
