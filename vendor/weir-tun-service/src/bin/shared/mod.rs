@@ -13,15 +13,29 @@ pub(crate) fn repair_active_owner_state() -> Result<(), Error> {
 
 /// Restricts DLL lookup to System32 before any other privileged work.
 #[cfg(windows)]
-pub(crate) fn harden_dll_search_path() {
+pub(crate) fn harden_dll_search_path() -> Result<(), Error> {
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
     }
-    unsafe {
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    let hardened = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    check_dll_search_hardening(hardened)
+}
+
+/// Converts the `SetDefaultDllDirectories` result into a hard failure: the
+/// privileged installer/uninstaller must not continue after DLL search
+/// hardening was rejected by the operating system.
+#[cfg(windows)]
+fn check_dll_search_hardening(hardened: i32) -> Result<(), Error> {
+    if hardened == 0 {
+        let error = std::io::Error::last_os_error();
+        eprintln!("Failed to restrict DLL search path with SetDefaultDllDirectories: {error}");
+        return Err(anyhow::anyhow!(
+            "SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) failed: {error}"
+        ));
     }
+    Ok(())
 }
 
 pub(crate) fn enter_repair_gate() -> Result<weir_tun_service_ipc::ServiceRepairGate, Error> {
@@ -213,6 +227,17 @@ pub(crate) fn netsh_firewall(arguments: &[&str]) -> Result<(), Error> {
 
 #[cfg(all(windows, test))]
 mod tests {
+    #[test]
+    fn dll_search_hardening_failure_is_a_hard_error() {
+        assert!(super::check_dll_search_hardening(1).is_ok());
+        let error = super::check_dll_search_hardening(0).expect_err("failure must stop startup");
+        assert!(
+            error
+                .to_string()
+                .contains("SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) failed")
+        );
+    }
+
     #[test]
     fn netsh_ignores_caller_system_root() -> anyhow::Result<()> {
         const EXPECTED: &str = "CVR_TEST_EXPECTED_NETSH";

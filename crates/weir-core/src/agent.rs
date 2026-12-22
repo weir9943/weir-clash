@@ -246,14 +246,9 @@ fn rpc(
             "Weir supervisor is offline; start Weir or `weir supervise` first.",
         ));
     };
-    let port = if control.port == 0 {
-        weir_contract::DEFAULT_CONTROL_PORT
-    } else {
-        control.port
-    };
     let id = RPC_ID.fetch_add(1, Ordering::Relaxed);
     rpc_call_from(
-        port,
+        control.port,
         &control.token,
         id,
         op,

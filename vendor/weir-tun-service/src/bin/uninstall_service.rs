@@ -217,7 +217,7 @@ fn main() -> Result<(), Error> {
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    shared::harden_dll_search_path();
+    shared::harden_dll_search_path()?;
     use platform_lib::{
         Error as WindowsServiceError,
         service::{ServiceAccess, ServiceState},

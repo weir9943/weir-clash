@@ -14,9 +14,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 use serde_json::{Value, json};
-use weir_contract::{
-    DEFAULT_CONTROL_PORT, RuntimePaths, SupervisorSnapshot, read_control_info, rpc_call_from,
-};
+use weir_contract::{RuntimePaths, SupervisorSnapshot, read_control_info, rpc_call_from};
 
 use crate::agent::sanitize_external;
 
@@ -96,34 +94,61 @@ struct ParsedUrl {
 }
 
 fn parse_url(url: &str) -> Option<ParsedUrl> {
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return None;
+    }
     let (scheme, rest) = url.split_once("://")?;
     let https = match scheme.to_ascii_lowercase().as_str() {
         "https" => true,
         "http" => false,
         _ => return None,
     };
-    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..split];
     let path = if split >= rest.len() {
         "/".to_string()
-    } else if rest[split..].starts_with('?') {
-        format!("/{}", &rest[split..])
     } else {
-        rest[split..].to_string()
+        let tail = &rest[split..];
+        let without_fragment = tail.split('#').next().unwrap_or("");
+        if without_fragment.starts_with('?') {
+            format!("/{without_fragment}")
+        } else if without_fragment.is_empty() {
+            "/".to_string()
+        } else {
+            without_fragment.to_string()
+        }
     };
+    // Strip optional userinfo before parsing host and port.
+    let authority = authority.rsplit('@').next().unwrap_or("");
     if authority.is_empty() {
         return None;
     }
     let default_port = if https { 443 } else { 80 };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port_text))
-            if !port_text.is_empty()
-                && port_text.chars().all(|c| c.is_ascii_digit())
-                && !host.ends_with(']') =>
-        {
-            (host.to_string(), port_text.parse::<u16>().ok()?)
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let host = &authority[..=close];
+        let remainder = &authority[close + 1..];
+        let port = if remainder.is_empty() {
+            default_port
+        } else {
+            let port_text = remainder.strip_prefix(':')?;
+            if port_text.is_empty() || !port_text.chars().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+            port_text.parse::<u16>().ok()?
+        };
+        (host.to_string(), port)
+    } else if authority.contains(':') {
+        let (host, port_text) = authority.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
         }
-        _ => (authority.to_string(), default_port),
+        if port_text.is_empty() || !port_text.chars().all(|ch| ch.is_ascii_digit()) {
+            return None;
+        }
+        (host.to_string(), port_text.parse::<u16>().ok()?)
+    } else {
+        (authority.to_string(), default_port)
     };
     if host.is_empty() {
         return None;
@@ -166,36 +191,168 @@ fn ip_is_forbidden(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || octets[0] == 0
                 || octets == [255, 255, 255, 255]
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || octets[0] >= 240
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return ip_is_forbidden(IpAddr::V4(mapped));
             }
-            let first = v6.segments()[0];
+            let segments = v6.segments();
+            // Deprecated IPv4-compatible block `::/96` embeds an IPv4 address.
+            if segments[..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            let first = segments[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
+                || (first & 0xffc0) == 0xfec0
         }
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostClass {
+    Ip(IpAddr),
+    Domain(String),
+    Invalid,
+}
+
+/// Normalizes a host for policy and display checks: lowercases ASCII, strips
+/// every trailing dot, removes IPv6 brackets and canonicalizes literals.
+/// Returns `None` for empty hosts, empty labels, non-ASCII characters or
+/// control characters.
+pub(crate) fn normalize_host(host: &str) -> Option<String> {
+    if host.is_empty() || host.len() > 300 {
+        return None;
+    }
+    if host
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || !ch.is_ascii())
+    {
+        return None;
+    }
+    let (inner, bracketed) = if let Some(rest) = host.strip_prefix('[') {
+        (rest.strip_suffix(']')?, true)
+    } else if host.ends_with(']') {
+        return None;
+    } else {
+        (host, false)
+    };
+    if inner.is_empty() {
+        return None;
+    }
+    if bracketed || inner.contains(':') {
+        let v6 = inner.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(v6.to_string());
+    }
+    let lowered = inner.to_ascii_lowercase();
+    let stripped = lowered.trim_end_matches('.');
+    if stripped.is_empty() || stripped.len() > 253 {
+        return None;
+    }
+    for label in stripped.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return None;
+        }
+    }
+    Some(stripped.to_string())
+}
+
+fn canonical_ipv4_literal(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut count = 0usize;
+    for part in host.split('.') {
+        if count >= 4 || part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        octets[count] = part.parse::<u8>().ok()?;
+        count += 1;
+    }
+    (count == 4).then(|| std::net::Ipv4Addr::from(octets))
+}
+
+fn is_ipv4_number_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    label.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn classify_host(host: &str) -> HostClass {
+    let Some(normalized) = normalize_host(host) else {
+        return HostClass::Invalid;
+    };
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                if canonical_ipv4_literal(&normalized).is_some() {
+                    HostClass::Ip(IpAddr::V4(v4))
+                } else {
+                    HostClass::Invalid
+                }
+            }
+            IpAddr::V6(v6) => HostClass::Ip(IpAddr::V6(v6)),
+        };
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    let last = labels.last().copied().unwrap_or("");
+    if is_ipv4_number_label(last) {
+        // Reject octal, hex, shorthand (`127.1`), integer (`2130706433`)
+        // and overflowing numeric hosts before any DNS lookup happens.
+        return HostClass::Invalid;
+    }
+    HostClass::Domain(normalized)
+}
+
 fn host_is_local_name(host: &str) -> bool {
-    let lower = host
-        .trim_matches(|ch| ch == '[' || ch == ']')
-        .to_ascii_lowercase();
-    lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local")
+    let Some(normalized) = normalize_host(host) else {
+        return true;
+    };
+    let lower = normalized.trim_matches(|ch| ch == '[' || ch == ']');
+    if lower.is_empty() {
+        return true;
+    }
+    matches!(
+        lower,
+        "localhost"
+            | "localhost.localdomain"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "localhost4"
+            | "localhost6"
+    ) || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
 }
 
 pub(crate) fn static_host_forbidden(host: &str) -> bool {
-    let trimmed = host.trim_matches(|ch| ch == '[' || ch == ']');
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return ip_is_forbidden(ip);
+    match classify_host(host) {
+        HostClass::Invalid => true,
+        HostClass::Ip(ip) => ip_is_forbidden(ip),
+        HostClass::Domain(domain) => host_is_local_name(&domain),
     }
-    host_is_local_name(host)
 }
 
 fn resolve_public_first(
@@ -205,25 +362,35 @@ fn resolve_public_first(
     allow_restricted: bool,
     started: Instant,
 ) -> Result<SocketAddr, ProbeError> {
-    let trimmed = host.trim_matches(|ch| ch == '[' || ch == ']');
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if !allow_restricted && ip_is_forbidden(ip) {
+    let spawn_host = match classify_host(host) {
+        HostClass::Invalid => {
             return Err(ProbeError::new(
                 ProbeErrorKind::Protocol,
-                "blocked non-public target address",
+                "blocked invalid target host",
                 started.elapsed().as_millis() as u64,
             ));
         }
-        let addr = SocketAddr::new(ip, port);
-        return Ok(addr);
-    }
-    if !allow_restricted && host_is_local_name(host) {
-        return Err(ProbeError::new(
-            ProbeErrorKind::Protocol,
-            "blocked local target host",
-            started.elapsed().as_millis() as u64,
-        ));
-    }
+        HostClass::Ip(ip) => {
+            if !allow_restricted && ip_is_forbidden(ip) {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    "blocked non-public target address",
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
+            return Ok(SocketAddr::new(ip, port));
+        }
+        HostClass::Domain(domain) => {
+            if !allow_restricted && host_is_local_name(&domain) {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    "blocked local target host",
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
+            domain
+        }
+    };
     let remaining = deadline_remaining(deadline).ok_or_else(|| {
         ProbeError::new(
             ProbeErrorKind::Timeout,
@@ -232,11 +399,10 @@ fn resolve_public_first(
         )
     })?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<SocketAddr>, String>>(1);
-    let lookup_host = host.to_string();
     let spawned = std::thread::Builder::new()
         .name("weir-probe-dns".into())
         .spawn(move || {
-            let result = (lookup_host.as_str(), port)
+            let result = (spawn_host.as_str(), port)
                 .to_socket_addrs()
                 .map(|addrs| addrs.collect::<Vec<_>>())
                 .map_err(|err| err.to_string());
@@ -1281,13 +1447,8 @@ impl RuntimeContext {
 pub fn snapshot_if_online(home: &Path) -> Option<SupervisorSnapshot> {
     let paths = RuntimePaths::new(home);
     let control = read_control_info(&paths.control_file)?;
-    let port = if control.port == 0 {
-        DEFAULT_CONTROL_PORT
-    } else {
-        control.port
-    };
     let response = rpc_call_from(
-        port,
+        control.port,
         &control.token,
         1,
         "snapshot",
@@ -1559,6 +1720,13 @@ pub fn mask_ip(ip: &str) -> String {
         let o = v4.octets();
         return format!("{}.{}.*.*", o[0], o[1]);
     }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(v6) = unbracketed.parse::<std::net::Ipv6Addr>() {
+        return mask_ipv6(v6);
+    }
     if trimmed.contains(':') {
         let groups: Vec<&str> = trimmed.split(':').filter(|g| !g.is_empty()).collect();
         if groups.len() >= 2 {
@@ -1567,6 +1735,40 @@ pub fn mask_ip(ip: &str) -> String {
         return "IPv6:*".to_string();
     }
     "hidden".to_string()
+}
+
+fn ipv6_is_local_keep(v6: std::net::Ipv6Addr) -> bool {
+    if v6.is_loopback() || v6.is_unspecified() {
+        return true;
+    }
+    match v6.to_ipv4_mapped() {
+        Some(v4) => v4.is_loopback() || v4.is_unspecified(),
+        None => false,
+    }
+}
+
+fn mask_ipv6(v6: std::net::Ipv6Addr) -> String {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        let o = mapped.octets();
+        return format!("::ffff:{}.{}.*.*", o[0], o[1]);
+    }
+    let segments = v6.segments();
+    format!("{:x}:{:x}:*:*:*:*:*:*", segments[0], segments[1])
+}
+
+fn parse_ipv6_prefix(candidate: &str) -> Option<(std::net::Ipv6Addr, usize)> {
+    if let Ok(v6) = candidate.parse::<std::net::Ipv6Addr>() {
+        return Some((v6, candidate.len()));
+    }
+    let bytes = candidate.as_bytes();
+    let last = *bytes.last()?;
+    if bytes.len() > 1 && matches!(last, b'.' | b':') {
+        let head = &candidate[..candidate.len() - 1];
+        if let Ok(v6) = head.parse::<std::net::Ipv6Addr>() {
+            return Some((v6, head.len()));
+        }
+    }
+    None
 }
 
 pub fn host_of(url: &str) -> String {
@@ -1578,14 +1780,78 @@ pub fn host_of(url: &str) -> String {
         .to_string()
 }
 
-/// Masks every non-loopback IPv4 literal inside free-form text. Idempotent:
-/// already-masked forms (`a.b.*.*`) are left untouched.
+/// Masks every non-loopback IPv4 or IPv6 literal inside free-form text.
+/// Handles dotted quads with optional `:port`, compressed and full IPv6 forms,
+/// bracketed `[v6]:port` and IPv4-mapped IPv6. Idempotent: already-masked
+/// forms (`a.b.*.*`, `2001:db8:*:*:*:*:*:*`) are left untouched.
 pub fn mask_ips_in_text(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
     while i < len {
+        // Bracketed IPv6 literal, optionally followed by `:port`.
+        if bytes[i] == b'[' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok && let Some(offset) = bytes[i + 1..].iter().position(|byte| *byte == b']') {
+                let end = i + 1 + offset;
+                let inner = &input[i + 1..end];
+                if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+                    out.push('[');
+                    if ipv6_is_local_keep(v6) {
+                        out.push_str(inner);
+                    } else {
+                        out.push_str(&mask_ipv6(v6));
+                    }
+                    out.push(']');
+                    i = end + 1;
+                    if i < len && bytes[i] == b':' {
+                        let mut j = i + 1;
+                        while j < len && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j > i + 1 {
+                            out.push_str(&input[i..j]);
+                            i = j;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        // Bare IPv6 literal: hex digits, colons and dots (embedded IPv4).
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.');
+        if prev_ok && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let start = i;
+            let mut j = i;
+            let mut has_colon = false;
+            while j < len {
+                let byte = bytes[j];
+                if byte.is_ascii_hexdigit() || byte == b':' {
+                    if byte == b':' {
+                        has_colon = true;
+                    }
+                    j += 1;
+                } else if byte == b'.' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if has_colon && j > start {
+                let candidate = &input[start..j];
+                if let Some((v6, used)) = parse_ipv6_prefix(candidate) {
+                    if ipv6_is_local_keep(v6) {
+                        out.push_str(&candidate[..used]);
+                    } else {
+                        out.push_str(&mask_ipv6(v6));
+                    }
+                    out.push_str(&candidate[used..]);
+                    i = j;
+                    continue;
+                }
+            }
+        }
         if bytes[i].is_ascii_digit() {
             let start = i;
             let mut j = i;
@@ -1969,6 +2235,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_url_handles_bracketed_ipv6_userinfo_and_rejects_malformed_authority() {
+        let v6 = parse_url("http://[::1]:8080/x").unwrap();
+        assert_eq!(v6.host, "[::1]");
+        assert_eq!(v6.port, 8080);
+        assert_eq!(v6.path, "/x");
+        let v6_default = parse_url("https://[2606:4700:4700::1111]/").unwrap();
+        assert_eq!(v6_default.host, "[2606:4700:4700::1111]");
+        assert_eq!(v6_default.port, 443);
+        let userinfo = parse_url("https://user:pass@sub.example.test:8443/api?token=1").unwrap();
+        assert_eq!(userinfo.host, "sub.example.test");
+        assert_eq!(userinfo.port, 8443);
+        let fragment = parse_url("https://example.com/a?x=1#frag").unwrap();
+        assert_eq!(fragment.path, "/a?x=1");
+        let bare_fragment = parse_url("https://example.com#frag").unwrap();
+        assert_eq!(bare_fragment.host, "example.com");
+        assert_eq!(bare_fragment.path, "/");
+        for bad in [
+            "http://::1/x",
+            "http://[::1/x",
+            "http://example.com:99999/",
+            "http://example.com:http/",
+            "http://example.com:/x",
+            "http://exa mple.com/",
+            "http://user@/x",
+        ] {
+            assert!(parse_url(bad).is_none(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
     fn decode_chunked_reads_sizes_and_stops_at_terminal_chunk() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(raw, 100), b"hello world");
@@ -2040,6 +2336,137 @@ mod tests {
             mask_ips_in_text("ts 2026-12-19 20:00:00 v1.19.35"),
             "ts 2026-12-19 20:00:00 v1.19.35"
         );
+    }
+
+    #[test]
+    fn mask_ips_in_text_redacts_ipv6_forms_and_keeps_loopback() {
+        assert_eq!(
+            mask_ips_in_text("v6 2606:4700:4700::1111 done"),
+            "v6 2606:4700:*:*:*:*:*:* done"
+        );
+        assert_eq!(
+            mask_ips_in_text("full 2001:db8:1:2:3:4:5:6!"),
+            "full 2001:db8:*:*:*:*:*:*!"
+        );
+        assert_eq!(
+            mask_ips_in_text("http://[2001:db8::1]:8080/x"),
+            "http://[2001:db8:*:*:*:*:*:*]:8080/x"
+        );
+        assert_eq!(
+            mask_ips_in_text("mapped [::ffff:203.0.113.10]:443 and ::ffff:203.0.113.10"),
+            "mapped [::ffff:203.0.*.*]:443 and ::ffff:203.0.*.*"
+        );
+        assert_eq!(
+            mask_ips_in_text("local http://[::1]:7890 and ::1 and [::ffff:127.0.0.1]:1"),
+            "local http://[::1]:7890 and ::1 and [::ffff:127.0.0.1]:1"
+        );
+        assert_eq!(
+            mask_ips_in_text("addr 2001:db8::1."),
+            "addr 2001:db8:*:*:*:*:*:*."
+        );
+        for sample in [
+            "v6 2606:4700:4700::1111",
+            "http://[2001:db8::1]:8080/x",
+            "mapped ::ffff:203.0.113.10",
+            "local [::1]:7890",
+        ] {
+            let once = mask_ips_in_text(sample);
+            assert_eq!(mask_ips_in_text(&once), once, "idempotent for {sample}");
+        }
+        assert_eq!(
+            mask_ipv6("2001:db8::1".parse().unwrap()),
+            "2001:db8:*:*:*:*:*:*"
+        );
+    }
+
+    #[test]
+    fn ssrf_policy_blocks_noncanonical_ipv4_reserved_ranges_and_local_names() {
+        for host in [
+            "localhost",
+            "localhost.",
+            "localhost.:8080",
+            "foo.local.",
+            "printer.local",
+            "bar.localhost.",
+            "127.0.0.1",
+            "127.0.0.1.",
+            "127.1",
+            "0x7f000001",
+            "0X7F000001",
+            "2130706433",
+            "0177.0.0.1",
+            "0x7f.0.0.1",
+            "0.1.2.3",
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "192.0.0.1",
+            "192.0.0.8",
+            "240.0.0.1",
+            "255.255.255.255",
+            "999.999.999.999",
+            "256.0.0.1",
+            "1.2.3.4.5",
+            "foo.123",
+            "::1",
+            "::",
+            "[::1]",
+            "fe80::1",
+            "fc00::1",
+            "[::ffff:127.0.0.1]",
+            "::ffff:10.0.0.1",
+            "[fec0::1]",
+            "fec0::1",
+            "bad..example.com",
+            ".example.com",
+            "example..com",
+            "exa\u{0001}mple.com",
+            " example.com",
+            "exa mple.com",
+            "",
+            "[",
+            "[]",
+            "::ffff:127.0.0.1%1",
+        ] {
+            assert!(static_host_forbidden(host), "must reject {host:?}");
+        }
+        for host in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "example.com",
+            "example.com.",
+            "Example.COM.",
+            "sub.example.com",
+            "2606:4700:4700::1111",
+            "[2606:4700:4700::1111]",
+        ] {
+            assert!(!static_host_forbidden(host), "must accept {host:?}");
+        }
+    }
+
+    #[test]
+    fn noncanonical_ipv4_literals_are_rejected_before_resolution() {
+        let started = Instant::now();
+        for host in [
+            "127.1",
+            "0x7f000001",
+            "2130706433",
+            "0177.0.0.1",
+            "bad..example.com",
+        ] {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let err = resolve_public_first(host, 80, deadline, false, started)
+                .expect_err("non-canonical host must be blocked");
+            assert_eq!(err.kind, ProbeErrorKind::Protocol, "{host}");
+            assert!(err.message.contains("blocked"), "{}", err.message);
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(resolve_public_first("127.0.0.1", 80, deadline, false, started).is_err());
     }
 
     #[test]

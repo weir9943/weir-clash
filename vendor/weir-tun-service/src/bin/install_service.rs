@@ -17,33 +17,25 @@ use shared::run_command;
 use shared::uninstall_old_service;
 use shared::{enter_repair_gate, run_maintenance_if_requested};
 use std::fs::{File, OpenOptions};
-use std::io::Read as _;
-#[cfg(unix)]
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const EXPECTED_SERVICE_SHA256: Option<&str> = option_env!("WEIR_TUN_SERVICE_SHA256");
+/// Bounds for snapshots read into memory before staging.
+const MAX_SERVICE_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CORE_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
-fn verify_service_anchor(source: &Path) -> Result<(), Error> {
-    let expected = match EXPECTED_SERVICE_SHA256
+fn parse_service_anchor() -> Result<Option<[u8; 32]>, Error> {
+    match EXPECTED_SERVICE_SHA256
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(value) => value,
-        None if cfg!(any(debug_assertions, test)) => return Ok(()),
-        None => bail!(
-            "installer was built without WEIR_TUN_SERVICE_SHA256; refusing to stage a service binary"
-        ),
-    };
-    let actual: String = sha256(source)?
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if !actual.eq_ignore_ascii_case(expected) {
-        bail!("bundled service binary does not match the build-time sha256 anchor");
+        Some(value) => parse_sha256_hex(value)
+            .map(Some)
+            .context("WEIR_TUN_SERVICE_SHA256 is not a valid sha256 anchor"),
+        None => Ok(None),
     }
-    Ok(())
 }
 
 fn bundled_service_binary() -> Result<PathBuf, Error> {
@@ -76,6 +68,41 @@ fn sha256(path: &Path) -> Result<[u8; 32], Error> {
     Ok(hasher.finalize().into())
 }
 
+/// Reads `source` exactly once into a bounded memory buffer and hashes those
+/// bytes. Nothing is re-read from the path later, so swapping the source
+/// between verification and staging cannot change what is written.
+fn read_bounded_snapshot(source: &Path, limit: u64) -> Result<(Vec<u8>, [u8; 32]), Error> {
+    let mut file = File::open(source).with_context(|| format!("failed to open {source:?}"))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {source:?}"))?;
+    if !metadata.is_file() {
+        bail!("candidate is not an ordinary file: {source:?}");
+    }
+    if metadata.len() > limit {
+        bail!("candidate {source:?} exceeds the {limit}-byte staging limit");
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("failed to read {source:?}"))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > limit {
+            bail!("candidate {source:?} exceeds the {limit}-byte staging limit");
+        }
+        hasher.update(&buffer[..read]);
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    Ok((bytes, hasher.finalize().into()))
+}
+
 fn remove_ordinary_file_if_exists(path: &Path) -> Result<(), Error> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -100,25 +127,55 @@ fn ensure_executable_label(path: &Path) -> Result<(), Error> {
     }
 }
 
-fn stage_binary(source: &Path, target: &Path) -> Result<PathBuf, Error> {
-    let parent = target.parent().context("protected target has no parent")?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create protected directory {parent:?}"))?;
-    let staged = target.with_extension(if cfg!(windows) {
+fn staged_path_for(target: &Path) -> PathBuf {
+    target.with_extension(if cfg!(windows) {
         format!("exe.{}", weir_tun_service_ipc::CORE_STAGING_EXTENSION)
     } else {
         weir_tun_service_ipc::CORE_STAGING_EXTENSION.to_owned()
-    });
+    })
+}
+
+/// Re-hashes the staged file on disk and requires it to match both the
+/// in-memory snapshot and, when pinned, the build-time anchor.
+fn verify_staged_payload(
+    staged: &Path,
+    digest: &[u8; 32],
+    expected: Option<&[u8; 32]>,
+) -> Result<(), Error> {
+    let actual =
+        sha256(staged).with_context(|| format!("failed to re-verify staged binary {staged:?}"))?;
+    if &actual != digest || expected.is_some_and(|expected| &actual != expected) {
+        bail!("staged binary hash does not match the verified snapshot: {staged:?}");
+    }
+    Ok(())
+}
+
+/// Writes already-verified memory bytes into the protected staging path and
+/// re-verifies the on-disk bytes before returning it for publication.
+fn write_staged_payload(
+    bytes: &[u8],
+    digest: &[u8; 32],
+    expected: Option<&[u8; 32]>,
+    target: &Path,
+) -> Result<PathBuf, Error> {
+    if let Some(expected) = expected
+        && digest != expected
+    {
+        bail!("candidate bytes do not match the attested sha256");
+    }
+    let parent = target.parent().context("protected target has no parent")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create protected directory {parent:?}"))?;
+    let staged = staged_path_for(target);
     remove_ordinary_file_if_exists(&staged)?;
 
-    let mut source_file =
-        File::open(source).with_context(|| format!("failed to open candidate {source:?}"))?;
     let mut staged_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&staged)
         .with_context(|| format!("failed to create staged binary {staged:?}"))?;
-    std::io::copy(&mut source_file, &mut staged_file)
+    staged_file
+        .write_all(bytes)
         .with_context(|| format!("failed to stage binary at {staged:?}"))?;
     staged_file
         .sync_all()
@@ -132,9 +189,9 @@ fn stage_binary(source: &Path, target: &Path) -> Result<PathBuf, Error> {
             .with_context(|| format!("failed to secure staged binary {staged:?}"))?;
     }
 
-    if sha256(source)? != sha256(&staged)? {
+    if let Err(error) = verify_staged_payload(&staged, digest, expected) {
         let _ = std::fs::remove_file(&staged);
-        bail!("staged binary hash does not match its source: {source:?}");
+        return Err(error);
     }
     // Label the new inode before rename; neither chmod nor copying bytes preserves SELinux context.
     if let Err(error) = ensure_executable_label(&staged) {
@@ -142,6 +199,47 @@ fn stage_binary(source: &Path, target: &Path) -> Result<PathBuf, Error> {
         return Err(error);
     }
     Ok(staged)
+}
+
+/// Stages a core binary from one bounded snapshot, re-verifying the staged copy.
+fn stage_binary(source: &Path, target: &Path) -> Result<PathBuf, Error> {
+    let (bytes, digest) = read_bounded_snapshot(source, MAX_CORE_BINARY_BYTES)?;
+    write_staged_payload(&bytes, &digest, None, target)
+}
+
+/// Stages the bundled service binary. The source is read once into bounded
+/// memory, verified against `EXPECTED_SERVICE_SHA256` BEFORE any byte is
+/// written, and the staged file is re-verified against the same anchor.
+fn stage_service_payload(
+    source: &Path,
+    target: &Path,
+    expected: Option<&[u8; 32]>,
+    allow_missing_anchor: bool,
+) -> Result<PathBuf, Error> {
+    let expected = match expected {
+        Some(expected) => Some(*expected),
+        None if allow_missing_anchor => None,
+        None => bail!(
+            "installer was built without WEIR_TUN_SERVICE_SHA256; refusing to stage a service binary"
+        ),
+    };
+    let (bytes, digest) = read_bounded_snapshot(source, MAX_SERVICE_BINARY_BYTES)?;
+    if let Some(expected) = expected.as_ref()
+        && &digest != expected
+    {
+        bail!("bundled service binary does not match the build-time sha256 anchor");
+    }
+    write_staged_payload(&bytes, &digest, expected.as_ref(), target)
+}
+
+fn stage_service_binary(
+    source: &Path,
+    target: &Path,
+    anchor_required: bool,
+) -> Result<PathBuf, Error> {
+    let expected = parse_service_anchor()?;
+    let allow_missing_anchor = !anchor_required || cfg!(any(debug_assertions, test));
+    stage_service_payload(source, target, expected.as_ref(), allow_missing_anchor)
 }
 
 /// Allowlist for auto-staging; excludes other executables shipped beside the installer.
@@ -841,7 +939,7 @@ fn main() -> Result<(), Error> {
         .map_err(|e| anyhow::anyhow!("Failed to create bundle directories: {}", e))?;
 
     let target_binary_path = macos_path.join("weir-tun-service");
-    let staged = stage_binary(&service_binary_path, &target_binary_path)?;
+    let staged = stage_service_binary(&service_binary_path, &target_binary_path, false)?;
 
     let info_plist_path = contents_path.join("Info.plist");
 
@@ -919,10 +1017,9 @@ fn main() -> Result<(), Error> {
     let group = resolve_service_group_name()?;
     let debug = options.debug;
     let source = bundled_service_binary()?;
-    verify_service_anchor(&source)?;
     let install_dir = weir_tun_service_ipc::prepare_service_install_directory()?;
     let target = install_dir.join("weir-tun-service");
-    let staged = stage_binary(&source, &target)?;
+    let staged = stage_service_binary(&source, &target, true)?;
     let unit_name = format!("{}.service", weir_tun_service_ipc::SERVICE_SLUG);
     let unit_path = PathBuf::from("/etc/systemd/system").join(&unit_name);
     let openrc = shared::openrc_booted();
@@ -1022,7 +1119,7 @@ fn main() -> anyhow::Result<()> {
     use std::ffi::{OsStr, OsString};
     use std::{thread, time::Duration};
 
-    shared::harden_dll_search_path();
+    shared::harden_dll_search_path()?;
     if weir_tun_service_ipc::management::prepare_install_if_requested()? {
         return Ok(());
     }
@@ -1042,10 +1139,9 @@ fn main() -> anyhow::Result<()> {
         );
     }
     let source = bundled_service_binary()?;
-    verify_service_anchor(&source)?;
     let install_dir = weir_tun_service_ipc::prepare_service_install_directory()?;
     let target = install_dir.join("weir-tun-service.exe");
-    let staged = stage_binary(&source, &target)?;
+    let staged = stage_service_binary(&source, &target, true)?;
 
     let manager_access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let service_manager = ServiceManager::local_computer(None::<&str>, manager_access)?;
@@ -1358,6 +1454,95 @@ mod install_core_tests {
         assert!(
             std::fs::read_dir(root.join("cores"))?.next().is_none(),
             "nothing may land in the core directory on a failed attestation"
+        );
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn service_staging_rejects_anchor_mismatch_before_writing() -> anyhow::Result<()> {
+        let root = scratch("service-anchor")?;
+        let source = root.join("weir-tun-service-source");
+        let target = root
+            .join("bin")
+            .join(super::core_file_name("weir-tun-service"));
+        std::fs::write(&source, b"service bytes")?;
+        let wrong = [0u8; 32];
+        let error = super::stage_service_payload(&source, &target, Some(&wrong), false)
+            .expect_err("mismatched anchor must refuse");
+        assert!(
+            error.to_string().contains("build-time sha256 anchor"),
+            "got {error:#}"
+        );
+        assert!(
+            !super::staged_path_for(&target).exists(),
+            "no staged file may be written before anchor verification"
+        );
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn service_staging_requires_anchor_in_release_mode() -> anyhow::Result<()> {
+        let root = scratch("service-missing-anchor")?;
+        let source = root.join("weir-tun-service-source");
+        let target = root
+            .join("bin")
+            .join(super::core_file_name("weir-tun-service"));
+        std::fs::write(&source, b"service bytes")?;
+        let error = super::stage_service_payload(&source, &target, None, false)
+            .expect_err("missing anchor must refuse");
+        assert!(
+            error.to_string().contains("WEIR_TUN_SERVICE_SHA256"),
+            "got {error:#}"
+        );
+        assert!(!super::staged_path_for(&target).exists());
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn service_staging_writes_verified_snapshot_and_reverifies_disk_bytes() -> anyhow::Result<()> {
+        let root = scratch("service-stage")?;
+        let source = root.join("weir-tun-service-source");
+        let target = root
+            .join("bin")
+            .join(super::core_file_name("weir-tun-service"));
+        std::fs::write(&source, b"service bytes")?;
+        let digest = super::sha256(&source)?;
+        let staged = super::stage_service_payload(&source, &target, Some(&digest), false)?;
+        assert_eq!(staged, super::staged_path_for(&target));
+        assert_eq!(std::fs::read(&staged)?, b"service bytes");
+        assert_eq!(super::sha256(&staged)?, digest);
+        std::fs::write(&staged, b"service bytez")?;
+        let error = super::verify_staged_payload(&staged, &digest, Some(&digest))
+            .expect_err("tampered staged bytes must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the verified snapshot"),
+            "got {error:#}"
+        );
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_is_bounded_and_ignores_later_source_changes() -> anyhow::Result<()> {
+        let root = scratch("service-snapshot")?;
+        let source = root.join("service");
+        std::fs::write(&source, b"original bytes")?;
+        let (bytes, digest) = super::read_bounded_snapshot(&source, 1024)?;
+        assert_eq!(bytes, b"original bytes");
+        std::fs::write(&source, b"replaced bytes")?;
+        let target = root.join("bin").join("weir-tun-service");
+        let staged = super::write_staged_payload(&bytes, &digest, Some(&digest), &target)?;
+        assert_eq!(std::fs::read(&staged)?, b"original bytes");
+        assert!(
+            super::read_bounded_snapshot(&source, 4).is_err(),
+            "oversize limit must fail"
         );
         std::fs::remove_dir_all(&root)?;
         Ok(())

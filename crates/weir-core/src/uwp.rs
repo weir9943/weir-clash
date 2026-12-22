@@ -64,7 +64,11 @@ impl UwpTarget {
                 "UWP target must not contain whitespace or control characters",
             ));
         }
-        if target.len() > 4 && target[..4].eq_ignore_ascii_case("S-1-") {
+        let is_sid_prefix = target
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"S-1-"));
+        if is_sid_prefix {
             let parts: Vec<&str> = target.split('-').collect();
             let valid = parts.len() >= 5
                 && parts[0].eq_ignore_ascii_case("S")
@@ -505,9 +509,36 @@ pub fn memory_fixture() -> MemoryBackend {
 
 pub struct SystemBackend;
 
+#[cfg(target_os = "windows")]
+fn system_directory() -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = [0u16; 1024];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
+    let is_system32 = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("System32"));
+    (path.is_absolute() && is_system32).then_some(path)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_directory() -> Option<PathBuf> {
+    None
+}
+
 fn system32_tool(name: &str) -> PathBuf {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    PathBuf::from(root).join("System32").join(name)
+    #[cfg(target_os = "windows")]
+    let base = system_directory().unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+    #[cfg(not(target_os = "windows"))]
+    let base = system_directory().unwrap_or_else(|| PathBuf::from("System32"));
+    base.join(name)
 }
 
 fn decode_output(bytes: &[u8]) -> String {
@@ -779,6 +810,71 @@ mod tests {
                 .checknet_flag(),
             "-p=S-1-15-2-1-2-3-4-5-6"
         );
+    }
+
+    #[test]
+    fn non_ascii_targets_are_rejected_without_panicking() {
+        for (raw, expected_code) in [
+            ("测试", "BAD_PARAM"),
+            ("测", "BAD_PARAM"),
+            ("测试应用", "BAD_PARAM"),
+            ("应用_8wekyb3d8bbwe", "BAD_PARAM"),
+            ("😀", "BAD_PARAM"),
+            ("😀😀😀", "BAD_PARAM"),
+            ("S-1-测", "BAD_PARAM"),
+            ("S-1-15-2-1-2-3-4-\u{4e2d}", "BAD_PARAM"),
+            ("微软.WindowsStore_8wekyb3d8bbwe", "BAD_PARAM"),
+            ("abc测试def", "BAD_PARAM"),
+            ("S-1-", "BAD_PARAM"),
+        ] {
+            let error = UwpTarget::parse(raw).expect_err("non-ASCII target must fail");
+            assert_eq!(error.code, expected_code, "{raw:?}");
+        }
+        assert_eq!(
+            UwpTarget::parse("S-1-15-2-1-2-3-4-5-6").unwrap(),
+            UwpTarget::Sid("S-1-15-2-1-2-3-4-5-6".into())
+        );
+        assert_eq!(
+            UwpTarget::parse("Microsoft.WindowsStore_8wekyb3d8bbwe").unwrap(),
+            UwpTarget::Name("Microsoft.WindowsStore_8wekyb3d8bbwe".into())
+        );
+        assert_eq!(
+            UwpTarget::parse("测试abc").expect_err("mixed").message,
+            "UWP package family name contains unsupported characters"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn system32_tool_resolves_from_windows_system_directory() {
+        let dir =
+            system_directory().expect("GetSystemDirectoryW must resolve the system directory");
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("System32")),
+            "{}",
+            dir.display()
+        );
+        let tool = system32_tool("CheckNetIsolation.exe");
+        assert!(tool.is_absolute());
+        assert_eq!(tool.parent(), Some(dir.as_path()));
+        assert_eq!(
+            tool.file_name().and_then(|name| name.to_str()),
+            Some("CheckNetIsolation.exe")
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn system32_tool_compiles_and_joins_tool_name_off_windows() {
+        let tool = system32_tool("CheckNetIsolation.exe");
+        assert_eq!(
+            tool.file_name().and_then(|name| name.to_str()),
+            Some("CheckNetIsolation.exe")
+        );
+        assert!(system_directory().is_none());
     }
 
     #[test]

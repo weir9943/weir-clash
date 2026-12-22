@@ -464,6 +464,20 @@ pub struct ControlInfo {
     pub contract: u32,
     pub port: u16,
     pub token: String,
+    /// Owning supervisor process id. Legacy control files omit this field.
+    #[serde(default)]
+    pub pid: u32,
+    /// Full path of the supervising executable. Legacy control files omit this field.
+    #[serde(default)]
+    pub exe_path: String,
+}
+
+impl ControlInfo {
+    /// True when the record carries enough identity metadata to verify the
+    /// listening process before sending the plaintext UI token.
+    pub fn has_owner_metadata(&self) -> bool {
+        self.pid != 0 && !self.exe_path.trim().is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -844,15 +858,24 @@ pub fn write_control_info(path: &Path, info: &ControlInfo) -> std::io::Result<()
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(info).unwrap_or_default())?;
-    fs::rename(&tmp, path)
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    if let Err(err) = fs::write(&tmp, serde_json::to_vec_pretty(info).unwrap_or_default()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn read_control_info(path: &Path) -> Option<ControlInfo> {
     let bytes = fs::read(path).ok()?;
     let info: ControlInfo = serde_json::from_slice(&bytes).ok()?;
-    (info.contract == CONTRACT_VERSION).then_some(info)
+    // A zero port can never identify a live supervisor endpoint; rejecting it
+    // prevents legacy readers from falling back to a fixed well-known port.
+    (info.contract == CONTRACT_VERSION && info.port != 0).then_some(info)
 }
 
 pub fn rpc_call(
@@ -1276,6 +1299,68 @@ mod tests {
         );
         assert_eq!(super::app_root_for(&bin_exe).unwrap(), root.to_path_buf());
         assert_eq!(super::app_root_for(&ui_exe).unwrap(), root.to_path_buf());
+    }
+
+    #[test]
+    fn control_info_round_trips_owner_metadata_and_keeps_legacy_records_readable() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-contract-control-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.json");
+
+        let current = super::ControlInfo {
+            contract: super::CONTRACT_VERSION,
+            port: 54321,
+            token: "a".repeat(64),
+            pid: 4242,
+            exe_path: r"C:\Apps\Weir\bin\weir.exe".to_string(),
+        };
+        assert!(current.has_owner_metadata());
+        super::write_control_info(&path, &current).unwrap();
+        let parsed = super::read_control_info(&path).expect("new record parses");
+        assert_eq!(parsed.port, 54321);
+        assert_eq!(parsed.pid, 4242);
+        assert_eq!(parsed.exe_path, current.exe_path);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["pid"], serde_json::json!(4242));
+        assert_eq!(raw["exe_path"], serde_json::json!(current.exe_path));
+
+        // Legacy records without identity metadata still parse for diagnostics;
+        // endpoint verification rejects them unless the listener image matches.
+        std::fs::write(
+            &path,
+            br#"{"contract":1,"port":47811,"token":"legacy-token"}"#,
+        )
+        .unwrap();
+        let legacy = super::read_control_info(&path).expect("legacy record parses");
+        assert_eq!(legacy.port, 47811);
+        assert_eq!(legacy.pid, 0);
+        assert!(legacy.exe_path.is_empty());
+        assert!(!legacy.has_owner_metadata());
+
+        // A zero port is rejected so no client can fall back to a fixed port.
+        std::fs::write(
+            &path,
+            br#"{"contract":1,"port":0,"token":"broken","pid":1,"exe_path":"C:\\Weir\\bin\\weir.exe"}"#,
+        )
+        .unwrap();
+        assert!(super::read_control_info(&path).is_none());
+
+        // Contract mismatches are ignored.
+        std::fs::write(
+            &path,
+            br#"{"contract":2,"port":54321,"token":"other","pid":1,"exe_path":"C:\\Weir\\bin\\weir.exe"}"#,
+        )
+        .unwrap();
+        assert!(super::read_control_info(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

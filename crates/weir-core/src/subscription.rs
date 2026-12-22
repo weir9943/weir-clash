@@ -456,7 +456,9 @@ impl SubscriptionManager {
         let _ = save_store(&self.paths.home, &self.store);
         let profile = self.paths.profile_yaml.clone();
         if profile.exists() {
-            let _ = fs::copy(&profile, self.paths.run.join("last-good-subscription.yaml"));
+            let last_good_sub = self.paths.run.join("last-good-subscription.yaml");
+            let _ = fs::copy(&profile, &last_good_sub);
+            let _ = crate::tun::protect_private_file(&last_good_sub);
             let _ = fs::remove_file(&profile);
         }
         let json_profile = self.paths.profile_json.clone();
@@ -673,7 +675,10 @@ fn write_saved(home: &Path, id: &str, yaml: &str) -> std::io::Result<()> {
     let path = dir.join(format!("{id}.yaml"));
     let tmp = dir.join(format!("{id}.yaml.tmp"));
     fs::write(&tmp, yaml.as_bytes())?;
-    fs::rename(&tmp, &path)
+    let _ = crate::tun::protect_private_file(&tmp);
+    fs::rename(&tmp, &path)?;
+    let _ = crate::tun::protect_private_file(&path);
+    Ok(())
 }
 
 fn load_store(home: &Path) -> SubscriptionStore {
@@ -708,7 +713,10 @@ fn save_store(home: &Path, store: &SubscriptionStore) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let _ = crate::tun::protect_private_file(&tmp);
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    let _ = crate::tun::protect_private_file(&path);
+    Ok(())
 }
 
 pub fn validate_subscription_url(raw: &str) -> Result<String, String> {
@@ -734,13 +742,30 @@ pub fn validate_subscription_url(raw: &str) -> Result<String, String> {
         )
         .to_string());
     }
-    if url_host(trimmed).is_empty() {
+    if trimmed.contains('\\') {
+        return Err(weir_text!(
+            "订阅链接包含不支持的反斜杠字符",
+            "Subscription URL contains unsupported backslash characters"
+        )
+        .to_string());
+    }
+    let host = url_host(trimmed);
+    if host.is_empty() {
         return Err(weir_text!("订阅链接缺少主机名", "Subscription URL has no host").to_string());
+    }
+    if probe::static_host_forbidden(&host) {
+        return Err(weir_text!(
+            "订阅链接必须指向公网地址，不能使用本机、内网或保留地址",
+            "Subscription URL must point to a public address, not a local, private or reserved host"
+        )
+        .to_string());
     }
     Ok(trimmed.to_string())
 }
 
 /// Host-only display form; never includes path, query, fragment or userinfo.
+/// The host is normalized (lowercase ASCII, trailing dots stripped) so policy
+/// checks and display always agree.
 pub fn url_host(url: &str) -> String {
     let Some((_, rest)) = url.split_once("://") else {
         return String::new();
@@ -755,20 +780,37 @@ pub fn url_host(url: &str) -> String {
     if authority.is_empty() {
         return String::new();
     }
-    let host = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .map(|h| format!("{h}]"))
-            .unwrap_or_else(|| authority.to_string())
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return String::new();
+        };
+        let port_ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()));
+        if !port_ok {
+            return String::new();
+        }
+        format!("[{inside}]")
     } else {
-        authority
+        let host = authority
             .rsplit_once(':')
             .filter(|(_, port)| !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()))
             .map(|(host, _)| host.to_string())
-            .unwrap_or_else(|| authority.to_string())
+            .unwrap_or_else(|| authority.to_string());
+        if host.contains(':') {
+            return String::new();
+        }
+        host
     };
-    host.to_ascii_lowercase()
+    let Some(normalized) = probe::normalize_host(&host) else {
+        return String::new();
+    };
+    if normalized.contains(':') {
+        format!("[{normalized}]")
+    } else {
+        normalized
+    }
 }
 
 fn default_name(url: &str) -> String {
@@ -1211,6 +1253,55 @@ fn provider_url_is_safe(raw: &str) -> bool {
     !host.is_empty() && !probe::static_host_forbidden(&host)
 }
 
+fn provider_type_is_http(kind: &str) -> bool {
+    kind.trim().eq_ignore_ascii_case("http")
+}
+
+/// Validates a `rule-providers` or `proxy-providers` object from a local
+/// profile/override document with the same host policy as subscription
+/// cleaning: only `type: http` entries with public URLs are allowed.
+pub(crate) fn validate_provider_section_json(
+    section: &str,
+    value: &JsonValue,
+) -> Result<(), String> {
+    let Some(providers) = value.as_object() else {
+        return Err(format!("`{section}` must be an object of providers"));
+    };
+    for (name, entry) in providers {
+        let Some(map) = entry.as_object() else {
+            return Err(format!("provider `{section}.{name}` must be an object"));
+        };
+        let kind_ok = map
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .is_some_and(provider_type_is_http);
+        let url_ok = map
+            .get("url")
+            .and_then(JsonValue::as_str)
+            .is_some_and(provider_url_is_safe);
+        if !kind_ok || !url_ok {
+            return Err(format!(
+                "provider `{section}.{name}` must be an http provider with a public URL"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates every provider section present in a local profile root.
+pub(crate) fn validate_provider_sections_json(
+    root: &serde_json::Map<String, JsonValue>,
+) -> Result<(), (&'static str, String)> {
+    for section in ["rule-providers", "proxy-providers"] {
+        if let Some(value) = root.get(section)
+            && let Err(detail) = validate_provider_section_json(section, value)
+        {
+            return Err((section, detail));
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_provider_section(
     root: &mut serde_yaml::Mapping,
     key: &str,
@@ -1233,7 +1324,7 @@ fn sanitize_provider_section(
                 let kind_ok = map
                     .get(yaml_key("type"))
                     .and_then(YamlValue::as_str)
-                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("http"));
+                    .is_some_and(provider_type_is_http);
                 let url_ok = map
                     .get(yaml_key("url"))
                     .and_then(YamlValue::as_str)
@@ -1846,5 +1937,168 @@ proxies:
         assert!(!provider_url_is_safe("http://169.254.169.254/latest"));
         assert!(!provider_url_is_safe("http://localhost/r.yaml"));
         assert!(provider_url_is_safe("https://rules.example.test/set.yaml"));
+    }
+
+    #[test]
+    fn url_host_normalizes_case_trailing_dots_and_ports() {
+        assert_eq!(
+            url_host("https://User:Pass@Sub.Example.Test.:8443/api?token=secret"),
+            "sub.example.test"
+        );
+        assert_eq!(url_host("http://localhost.:8080/"), "localhost");
+        assert_eq!(url_host("http://foo.local./"), "foo.local");
+        assert_eq!(url_host("http://[2001:DB8::1]:8080/x"), "[2001:db8::1]");
+        assert_eq!(url_host("http://[2606:4700::1]junk/x"), "");
+        assert_eq!(url_host("http://[2606:4700::1]:bad/x"), "");
+        assert_eq!(url_host("http://2606:4700::1/x"), "");
+        assert_eq!(url_host("http://bad..example.test/x"), "");
+        assert_eq!(url_host("http://example.test:bad/x"), "");
+    }
+
+    #[test]
+    fn validate_rejects_ssrf_hosts_and_accepts_public_hosts() {
+        for bad in [
+            "http://localhost.:8080/",
+            "http://foo.local./",
+            "http://127.1/",
+            "http://0x7f000001/",
+            "http://2130706433/",
+            "http://0177.0.0.1/",
+            "http://0.1.2.3/",
+            "http://198.18.0.1/",
+            "http://192.0.0.1/",
+            "http://240.0.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[fec0::1]/",
+            "http://bad..example.test/sub",
+            "http://.example.test/sub",
+            "http://exa\u{0001}mple.test/sub",
+            "http://example.test\\@127.0.0.1/sub",
+        ] {
+            assert!(
+                validate_subscription_url(bad).is_err(),
+                "must reject {bad:?}"
+            );
+            assert!(!provider_url_is_safe(bad), "provider must reject {bad:?}");
+        }
+        for good in [
+            "https://1.1.1.1/sub",
+            "https://example.com/sub",
+            "https://example.com./sub",
+            "https://[2606:4700:4700::1111]/sub",
+            "https://sub.example.test/api?token=secret",
+        ] {
+            assert!(
+                validate_subscription_url(good).is_ok(),
+                "must accept {good:?}"
+            );
+            assert!(provider_url_is_safe(good), "provider must accept {good:?}");
+        }
+    }
+
+    #[test]
+    fn provider_sections_reject_ssrf_urls_for_rule_and_proxy_providers() {
+        let bad_urls = [
+            "http://localhost.:8080/r.yaml",
+            "http://foo.local./r.yaml",
+            "http://127.1/r.yaml",
+            "http://0x7f000001/r.yaml",
+            "http://2130706433/r.yaml",
+            "http://0177.0.0.1/r.yaml",
+            "http://0.1.2.3/r.yaml",
+            "http://198.18.0.1/r.yaml",
+            "http://192.0.0.1/r.yaml",
+            "http://240.0.0.1/r.yaml",
+            "http://[::ffff:127.0.0.1]/r.yaml",
+            "http://[fec0::1]/r.yaml",
+            "http://bad..example.test/r.yaml",
+        ];
+        let mut raw = String::from(
+            "proxies:\n  - { name: \"ok\", type: trojan, server: a.example.test, port: 443, password: p }\n",
+        );
+        raw.push_str("rule-providers:\n");
+        for (ix, url) in bad_urls.iter().enumerate() {
+            raw.push_str(&format!(
+                "  bad-rule-{ix}:\n    type: http\n    behavior: domain\n    url: \"{url}\"\n"
+            ));
+        }
+        raw.push_str("  good-rule:\n    type: http\n    behavior: domain\n    url: \"https://rules.example.test/set.yaml\"\n");
+        raw.push_str("proxy-providers:\n");
+        for (ix, url) in bad_urls.iter().enumerate() {
+            raw.push_str(&format!(
+                "  bad-proxy-{ix}:\n    type: http\n    url: \"{url}\"\n"
+            ));
+        }
+        raw.push_str(
+            "  good-proxy:\n    type: http\n    url: \"https://providers.example.test/a.yaml\"\n",
+        );
+        let cleaned = clean_subscription(&raw).expect("sanitized subscription");
+        assert!(
+            cleaned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("rule-providers"))
+        );
+        assert!(
+            cleaned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("proxy-providers"))
+        );
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        for key in ["rule-providers", "proxy-providers"] {
+            let providers = root
+                .get(yaml_key(key))
+                .and_then(YamlValue::as_mapping)
+                .expect("provider section");
+            assert_eq!(
+                providers.len(),
+                1,
+                "{key} must keep only the public provider"
+            );
+        }
+    }
+
+    #[test]
+    fn store_and_saved_profile_writes_leave_no_temp_files() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-acl-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let job = PendingJob {
+            id: "acl123".into(),
+            url: "https://sub.example.test/api?token=secret".into(),
+            name_hint: "acl".into(),
+            auto_update: true,
+            kind: JobKind::Add,
+        };
+        let cleaned = clean_subscription(
+            "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
+        )
+        .unwrap();
+        manager.commit_success(
+            &job,
+            FetchedSubscription {
+                cleaned,
+                usage: SubscriptionUsage::default(),
+            },
+        );
+        let saved = saved_path(&paths.home, "acl123");
+        assert!(saved.is_file());
+        assert!(!saved.with_extension("yaml.tmp").exists());
+        let store = store_path(&paths.home);
+        assert!(store.is_file());
+        assert!(!store.with_extension("json.tmp").exists());
+        let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+        assert_eq!(parsed["version"], 1);
+        manager.record_failure(Some(&job), "retry".into());
+        assert!(store.is_file());
+        assert!(!store.with_extension("json.tmp").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

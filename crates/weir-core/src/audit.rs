@@ -28,7 +28,7 @@ fn item(key: &str, label: &str, status: &str, detail: impl AsRef<str>) -> Value 
 fn mask_json_ips(value: &mut Value) {
     match value {
         Value::String(text) => {
-            if text.contains('.') {
+            if text.contains('.') || text.contains(':') {
                 *text = probe::mask_ips_in_text(text);
             }
         }
@@ -1934,6 +1934,33 @@ mod tests {
         assert_eq!(value["nested"]["resolver"]["ip"], "198.51.*.*");
         assert_eq!(value["nested"]["list"][0], "198.18.*.*");
         assert_eq!(value["saved_report"], "runtime\\audit\\weir-audit-1.json");
+        let once = value.clone();
+        mask_json_ips(&mut value);
+        assert_eq!(value, once);
+    }
+
+    #[test]
+    fn mask_json_ips_redacts_ipv6_without_dots_and_keeps_loopback() {
+        let mut value = json!({
+            "v6": "2606:4700:4700::1111",
+            "full": "2001:db8:1:2:3:4:5:6",
+            "bracket": "http://[2001:db8::1]:8080/x",
+            "mapped": "[::ffff:203.0.113.10]:443",
+            "loopback": "http://[::1]:7890",
+            "nested": {"list": ["2001:db8::53", 5, true]},
+            "endpoint": "https://[2606:4700:4700::1111]/dns-query",
+        });
+        mask_json_ips(&mut value);
+        assert_eq!(value["v6"], "2606:4700:*:*:*:*:*:*");
+        assert_eq!(value["full"], "2001:db8:*:*:*:*:*:*");
+        assert_eq!(value["bracket"], "http://[2001:db8:*:*:*:*:*:*]:8080/x");
+        assert_eq!(value["mapped"], "[::ffff:203.0.*.*]:443");
+        assert_eq!(value["loopback"], "http://[::1]:7890");
+        assert_eq!(value["nested"]["list"][0], "2001:db8:*:*:*:*:*:*");
+        assert_eq!(
+            value["endpoint"],
+            "https://[2606:4700:*:*:*:*:*:*]/dns-query"
+        );
         let once = value.clone();
         mask_json_ips(&mut value);
         assert_eq!(value, once);

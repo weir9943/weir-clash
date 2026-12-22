@@ -1,13 +1,28 @@
-use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use weir_contract::{
-    DEFAULT_CONTROL_PORT, RuntimePaths, SHELL_QUIT_MARKER, instance, resolve_home,
+    CORE_EXE_NAME, DEFAULT_CONTROL_PORT, LEGACY_UI_EXE_NAME, RuntimePaths, SHELL_QUIT_MARKER,
+    UI_EXE_NAME, instance, resolve_home,
 };
 
 static SHELL_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Explicit argument vector for the shell-less relaunch helper. Arguments are
+/// passed separately through `CreateProcess`, so shell metacharacters and
+/// `%VAR%` sequences in an executable path are never expanded or interpreted.
+const RELAUNCH_HELPER_FLAG: &str = "--weir-relaunch-helper";
+const RELAUNCH_HELPER_WAIT_LIMIT: Duration = Duration::from_secs(15);
+const RELAUNCH_HELPER_SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RelaunchHelperPlan {
+    parent_pid: u32,
+    target_exe: PathBuf,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InstanceStartupDecision {
@@ -19,7 +34,7 @@ pub(crate) fn decide_instance_startup(
     same_home_owner: bool,
     other_home_owner: bool,
     legacy_shell_active: bool,
-    legacy_control_port_busy: bool,
+    legacy_control_port_weir_owner: bool,
 ) -> InstanceStartupDecision {
     if other_home_owner {
         return InstanceStartupDecision::BlockedCrossPath;
@@ -27,7 +42,7 @@ pub(crate) fn decide_instance_startup(
     if same_home_owner {
         return InstanceStartupDecision::Proceed;
     }
-    if legacy_shell_active || legacy_control_port_busy {
+    if legacy_shell_active || legacy_control_port_weir_owner {
         return InstanceStartupDecision::BlockedCrossPath;
     }
     InstanceStartupDecision::Proceed
@@ -91,26 +106,157 @@ pub fn init_logging() {
     weir_diagnostics::install_panic_hook(paths.logs);
 }
 
+fn is_safe_relaunch_target(target: &Path) -> bool {
+    if !target.is_absolute() {
+        return false;
+    }
+    let text = target.to_string_lossy();
+    if text.trim().is_empty() || text.chars().any(|ch| ch.is_control() || ch == '"') {
+        return false;
+    }
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    [UI_EXE_NAME, LEGACY_UI_EXE_NAME]
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
+fn relaunch_helper_args(parent_pid: u32, target_exe: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from(RELAUNCH_HELPER_FLAG),
+        OsString::from(parent_pid.to_string()),
+        target_exe.as_os_str().to_os_string(),
+    ]
+}
+
+fn parse_relaunch_helper_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> Option<RelaunchHelperPlan> {
+    let mut args = args.into_iter();
+    let flag = args.next()?;
+    if flag.to_string_lossy() != RELAUNCH_HELPER_FLAG {
+        return None;
+    }
+    let parent_pid = args
+        .next()?
+        .to_string_lossy()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)?;
+    let target_exe = PathBuf::from(args.next()?);
+    if args.next().is_some() {
+        return None;
+    }
+    if !is_safe_relaunch_target(&target_exe) {
+        return None;
+    }
+    Some(RelaunchHelperPlan {
+        parent_pid,
+        target_exe,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_process_exit(pid: u32, timeout: Duration) {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            // Parent already exited or is not waitable; continue immediately.
+            return;
+        }
+        let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let _ = WaitForSingleObject(handle, timeout_ms);
+        CloseHandle(handle);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_process_exit(_pid: u32, _timeout: Duration) {}
+
+/// Builds a direct executable launch with no shell involved. Arguments are
+/// never concatenated into a command string.
+fn relaunch_direct_command(target: &Path) -> Command {
+    let mut cmd = Command::new(target);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+    }
+    cmd
+}
+
+fn relaunch_target_matches_current(target: &Path) -> bool {
+    let Ok(current) = std::env::current_exe() else {
+        return false;
+    };
+    let current_text = current.to_string_lossy();
+    let target_text = target.to_string_lossy();
+    if weir_contract::autostart::same_exe_path(&current_text, &target_text) {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(&current),
+        std::fs::canonicalize(target),
+    ) {
+        (Ok(current), Ok(target)) => weir_contract::autostart::same_exe_path(
+            &current.to_string_lossy(),
+            &target.to_string_lossy(),
+        ),
+        _ => false,
+    }
+}
+
+fn run_relaunch_helper(plan: RelaunchHelperPlan) {
+    // Only allow the helper to relaunch the same Weir shell binary that is
+    // running the helper, never an arbitrary executable passed on the command line.
+    if !relaunch_target_matches_current(&plan.target_exe) {
+        return;
+    }
+    wait_for_process_exit(plan.parent_pid, RELAUNCH_HELPER_WAIT_LIMIT);
+    std::thread::sleep(RELAUNCH_HELPER_SETTLE_DELAY);
+    let _ = relaunch_direct_command(&plan.target_exe).spawn();
+}
+
 /// Relaunches the shell after the old shell quits. L1 supervisor + mihomo are untouched.
 pub fn relaunch_shell() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let exe = exe.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.args([
-            "/C",
-            &format!("ping -n 2 127.0.0.1 >nul & start \"\" \"{exe}\""),
-        ]);
-        cmd.creation_flags(0x0800_0000);
-        let _ = cmd.spawn();
+        let mut cmd = Command::new(&exe);
+        cmd.args(relaunch_helper_args(std::process::id(), &exe));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+        if let Err(err) = cmd.spawn() {
+            tracing::warn!(
+                target: "weir::shell",
+                error = %err,
+                "shell relaunch helper failed to start; trying direct relaunch"
+            );
+            let _ = relaunch_direct_command(&exe).spawn();
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = std::process::Command::new(exe).spawn();
+        let _ = relaunch_direct_command(&exe).spawn();
     }
     tracing::info!(target: "weir::shell", "relaunch scheduled; L1 data plane left untouched");
 }
@@ -338,24 +484,65 @@ fn show_instance_blocked_notice() {
 #[cfg(not(target_os = "windows"))]
 fn show_instance_blocked_notice() {}
 
-fn control_port_busy() -> bool {
+fn legacy_control_probe_port() -> Option<u16> {
     let port = std::env::var("WEIR_CONTROL_PORT")
         .ok()
         .and_then(|value| value.trim().parse::<u16>().ok())
         .unwrap_or(DEFAULT_CONTROL_PORT);
-    if port == 0 {
+    (port != 0).then_some(port)
+}
+
+fn exe_file_name(path: &str) -> &str {
+    path.trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+}
+
+/// Only a listener whose image is actually a Weir executable counts as a
+/// legacy instance. An unrelated local program on the default control port
+/// must never block Weir startup.
+fn legacy_listener_is_weir_image(image_path: &str) -> bool {
+    let name = exe_file_name(image_path);
+    if name.is_empty() {
         return false;
     }
-    TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(120),
-    )
-    .is_ok()
+    [
+        CORE_EXE_NAME,
+        "weir-core.exe",
+        UI_EXE_NAME,
+        LEGACY_UI_EXE_NAME,
+    ]
+    .iter()
+    .any(|wanted| name.eq_ignore_ascii_case(wanted))
+}
+
+fn legacy_weir_control_port_active() -> bool {
+    let Some(port) = legacy_control_probe_port() else {
+        return false;
+    };
+    let Some(pid) = instance::loopback_listener_pid(port) else {
+        return false;
+    };
+    if pid == std::process::id() {
+        return false;
+    }
+    let Some(image) = instance::process_image_path(pid) else {
+        return false;
+    };
+    legacy_listener_is_weir_image(&image)
 }
 
 /// Claims the per-directory shell slot and blocks a second installation from
 /// taking over an already-owned session-wide control plane.
 pub fn acquire_single_instance(home: &Path) -> bool {
+    // The shell-less relaunch helper re-enters main and stops here before any
+    // single-instance lock, runtime file, logging or GUI is initialized.
+    if let Some(plan) = parse_relaunch_helper_args(std::env::args_os().skip(1)) {
+        run_relaunch_helper(plan);
+        return false;
+    }
     let Ok(shell_guard) =
         single_instance::SingleInstance::new(&instance::shell_instance_name(home))
     else {
@@ -372,12 +559,12 @@ pub fn acquire_single_instance(home: &Path) -> bool {
         .is_some_and(|current| instance::is_same_home(home, &current.home));
     let other_home_owner = owner.is_some() && !same_home_owner;
     let legacy_shell_active = instance::legacy_shell_instance_active();
-    let legacy_control_port_busy = owner.is_none() && control_port_busy();
+    let legacy_control_port_weir_owner = owner.is_none() && legacy_weir_control_port_active();
     match decide_instance_startup(
         same_home_owner,
         other_home_owner,
         legacy_shell_active,
-        legacy_control_port_busy,
+        legacy_control_port_weir_owner,
     ) {
         InstanceStartupDecision::Proceed => {
             std::mem::forget(shell_guard);
@@ -477,8 +664,7 @@ fn notify_existing_instance(pipe_path: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{InstanceStartupDecision, decide_instance_startup};
-    use std::path::PathBuf;
+    use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -515,6 +701,127 @@ mod tests {
             decide_instance_startup(false, false, false, true),
             InstanceStartupDecision::BlockedCrossPath
         );
+        // An unrelated listener on the legacy port is not a Weir owner and
+        // must never block startup; a verified Weir listener still blocks.
+        let unrelated = legacy_listener_is_weir_image(r"C:\Python313\python.exe");
+        assert!(!unrelated);
+        assert_eq!(
+            decide_instance_startup(false, false, false, unrelated),
+            InstanceStartupDecision::Proceed
+        );
+        let legacy_weir = legacy_listener_is_weir_image(r"C:\Old\bin\weir.exe");
+        assert!(legacy_weir);
+        assert_eq!(
+            decide_instance_startup(false, false, false, legacy_weir),
+            InstanceStartupDecision::BlockedCrossPath
+        );
+    }
+
+    #[test]
+    fn legacy_port_detection_requires_a_weir_process_image() {
+        assert!(legacy_listener_is_weir_image(r"C:\Apps\Weir\bin\weir.exe"));
+        assert!(legacy_listener_is_weir_image("C:/Apps/Weir/Weir.exe"));
+        assert!(legacy_listener_is_weir_image(
+            r"C:\dev\target\debug\weir-prototype.exe"
+        ));
+        assert!(legacy_listener_is_weir_image(r"D:\old\weir-core.exe"));
+        assert!(legacy_listener_is_weir_image("WEIR.EXE"));
+        assert!(!legacy_listener_is_weir_image(r"C:\Python313\python.exe"));
+        assert!(!legacy_listener_is_weir_image(
+            r"C:\Windows\System32\svchost.exe"
+        ));
+        assert!(!legacy_listener_is_weir_image(r"C:\Tools\weir-helper.exe"));
+        assert!(!legacy_listener_is_weir_image("not-weir.exe"));
+        assert!(!legacy_listener_is_weir_image(""));
+        assert_eq!(
+            exe_file_name(r#""C:\Program Files\Weir\bin\weir.exe""#),
+            "weir.exe"
+        );
+    }
+
+    #[test]
+    fn relaunch_helper_plan_keeps_shell_metacharacters_literal_and_separate() {
+        let target = PathBuf::from(r"C:\Program Files\Weir %TEMP% & more\Weir.exe");
+        assert!(is_safe_relaunch_target(&target));
+        let args = relaunch_helper_args(4242, &target);
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], OsString::from(RELAUNCH_HELPER_FLAG));
+        assert_eq!(args[1], OsString::from("4242"));
+        assert_eq!(args[2], target.as_os_str().to_os_string());
+        // Nothing is combined into a single shell command line token.
+        assert!(
+            args.iter()
+                .all(|arg| !arg.to_string_lossy().contains("cmd.exe /C"))
+        );
+        let parsed = parse_relaunch_helper_args(args).expect("helper plan parses");
+        assert_eq!(parsed.parent_pid, 4242);
+        assert_eq!(parsed.target_exe, target);
+    }
+
+    #[test]
+    fn relaunch_helper_rejects_untrusted_targets_and_argument_shapes() {
+        assert!(!is_safe_relaunch_target(Path::new(r"cmd.exe")));
+        assert!(!is_safe_relaunch_target(Path::new(
+            r"C:\Windows\System32\cmd.exe"
+        )));
+        assert!(!is_safe_relaunch_target(Path::new(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        )));
+        assert!(!is_safe_relaunch_target(Path::new(
+            r"C:\Apps\Weir\evil.exe"
+        )));
+        // Relative paths and paths containing control characters or quotes
+        // are rejected by the lexical sanitizer.
+        assert!(!is_safe_relaunch_target(Path::new(r"relative\Weir.exe")));
+        assert!(!is_safe_relaunch_target(Path::new(
+            "C:\\Apps\\Weir\\\nWeir.exe"
+        )));
+        assert!(!is_safe_relaunch_target(Path::new(
+            "C:\\Apps\\Weir\\\"Weir.exe"
+        )));
+        assert!(!is_safe_relaunch_target(Path::new("")));
+
+        let valid_target = r"C:\Apps\Weir\Weir.exe";
+        assert!(
+            parse_relaunch_helper_args(vec![
+                OsString::from(RELAUNCH_HELPER_FLAG),
+                OsString::from("4242"),
+                OsString::from(valid_target),
+                OsString::from("--extra"),
+            ])
+            .is_none(),
+            "unexpected trailing arguments must be rejected"
+        );
+        assert!(
+            parse_relaunch_helper_args(vec![
+                OsString::from(RELAUNCH_HELPER_FLAG),
+                OsString::from("0"),
+                OsString::from(valid_target),
+            ])
+            .is_none(),
+            "zero parent pid must be rejected"
+        );
+        assert!(
+            parse_relaunch_helper_args(vec![
+                OsString::from("--page=overview"),
+                OsString::from("4242"),
+                OsString::from(valid_target),
+            ])
+            .is_none(),
+            "non-helper flag must not parse as helper"
+        );
+        assert!(
+            parse_relaunch_helper_args(vec![
+                OsString::from(RELAUNCH_HELPER_FLAG),
+                OsString::from("4242"),
+                OsString::from(r"C:\Windows\System32\cmd.exe"),
+            ])
+            .is_none(),
+            "helper must never launch a shell"
+        );
+        // The production relaunch command builder targets the executable
+        // directly and performs no shell string assembly.
+        let _cmd = relaunch_direct_command(Path::new(valid_target));
     }
 
     #[test]

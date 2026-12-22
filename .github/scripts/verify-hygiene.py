@@ -2,10 +2,12 @@
 """Repository and release-binary hygiene checks for Weir.
 
 Modes:
-  source  Scan tracked source text for non-English comments/templates, unplanned
-          CJK in lang-en code paths, and local identity/path/test fingerprints.
-  binary  Scan a release PE for local user/workspace path leaks and, for lang-en,
-          unplanned CJK string literals in read-only data sections.
+  source         Scan tracked source text for non-English comments/templates, unplanned
+                 CJK in lang-en code paths, and local identity/path/test fingerprints.
+  binary         Scan a release PE for local user/workspace path leaks and, for lang-en,
+                 unplanned CJK string literals in read-only data sections.
+  nightly-guard  Compare new update manifests against the currently published rolling
+                 nightly feed manifests and reject version downgrades (fail closed).
 
 The script itself stays ASCII-only. Allowed subscription parser terms are built
 from Unicode escapes so the whitelist never puts CJK text into repository files.
@@ -81,6 +83,8 @@ RELEASE_LATEST_KEYS = [
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 VERSION_STABLE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 VERSION_PRERELEASE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$")
+VERSION_SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(preview|dev|rc)\.([0-9]+))?$")
+VERSION_DEV_BUILD_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)-(dev)-([0-9]+)$")
 
 PAIR_RE = re.compile(
     r'weir_text!\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)',
@@ -327,6 +331,85 @@ def format_hits(hits):
     return summaries
 
 
+def parse_release_version(value):
+    """Return a SemVer-comparable key for X.Y.Z, X.Y.Z-(preview|dev|rc).N,
+    or the dev-build display form X.Y.Z-dev-N."""
+    if not isinstance(value, str):
+        raise ValueError("manifest version must be a string")
+    match = VERSION_SEMVER_RE.match(value)
+    if not match:
+        match = VERSION_DEV_BUILD_RE.match(value)
+    if not match:
+        raise ValueError(f"unsupported manifest version syntax: {value!r}")
+    major, minor, patch, kind, number = match.groups()
+    base = (int(major), int(minor), int(patch))
+    if kind is None:
+        # Stable releases sort after every prerelease of the same base version.
+        return (base, 1, "", 0)
+    # SemVer prerelease precedence for the supported identifiers: dev < preview < rc,
+    # then the numeric suffix.
+    return (base, 0, kind, int(number))
+
+
+def read_manifest_nightly_version(path: Path) -> str:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} root must be an object")
+    channels = data.get("channels")
+    if not isinstance(channels, dict):
+        raise ValueError(f"{path.name} is missing the channels object")
+    nightly = channels.get("nightly")
+    if not isinstance(nightly, dict):
+        raise ValueError(f"{path.name} is missing channels.nightly")
+    version = nightly.get("version")
+    if not isinstance(version, str) or not version:
+        raise ValueError(f"{path.name} is missing channels.nightly.version")
+    return version
+
+
+def check_nightly_guard(new_dir: Path, current_dir: Path, expected_version: str):
+    failures = []
+    transitions = []
+    for lang in ("zh", "en"):
+        name = f"update-manifest-{lang}.json"
+        new_path = new_dir / name
+        if not new_path.is_file():
+            failures.append(f"new {name} is missing from {new_dir}")
+            continue
+        try:
+            new_version = read_manifest_nightly_version(new_path)
+            new_key = parse_release_version(new_version)
+        except (OSError, ValueError) as exc:
+            failures.append(f"new {name} cannot be parsed: {exc}")
+            continue
+        if expected_version and new_version != expected_version:
+            failures.append(
+                f"new {name} version {new_version} does not match build version {expected_version}"
+            )
+        current_path = current_dir / name
+        if not current_path.is_file():
+            transitions.append({"lang": lang, "current": "", "new": new_version, "result": "bootstrap"})
+            continue
+        try:
+            current_version = read_manifest_nightly_version(current_path)
+            current_key = parse_release_version(current_version)
+        except (OSError, ValueError) as exc:
+            failures.append(f"published nightly {name} cannot be parsed: {exc}")
+            continue
+        result = "allowed" if new_key >= current_key else "downgrade"
+        transitions.append({"lang": lang, "current": current_version, "new": new_version, "result": result})
+        if result == "downgrade":
+            failures.append(
+                f"refusing rolling nightly feed downgrade for {lang}: published {current_version}, new {new_version}"
+            )
+    return {
+        "mode": "nightly-guard",
+        "ok": not failures,
+        "failures": failures,
+        "metrics": {"expected_version": expected_version, "transitions": transitions},
+    }
+
+
 def check_release_pins(root: Path):
     failures = []
     metrics = {}
@@ -507,6 +590,98 @@ def check_release_pins(root: Path):
         failures.append("release.yml preview feed bootstrap does not create a pinned Weir Preview Feed prerelease")
     if 'pins["mihomo"]["version"]' not in release_text:
         failures.append("release.yml gh-pages manifest does not read release-pins.json mihomo version")
+
+    # M-05: manual workflow_dispatch stays a nightly-only test build. It must
+    # read the channel input through env, require a branch ref, and never reach
+    # the stable track or gh-pages.
+    if not re.search(r"(?m)^[ \t]+options:[ \t]*\[nightly\][ \t]*$", release_text):
+        failures.append("release.yml workflow_dispatch channel options must be limited to nightly")
+    if re.search(r"(?m)^[ \t]+options:[ \t]*\[[^\]]*\bstable\b", release_text):
+        failures.append("release.yml workflow_dispatch must not expose the stable channel")
+    if not re.search(r"(?m)^[ \t]+DISPATCH_CHANNEL:[ \t]*\$\{\{[ \t]*github\.event\.inputs\.channel[ \t]*\}\}[ \t]*$", release_text):
+        failures.append("release.yml must pass github.event.inputs.channel through env")
+    if release_text.count("github.event.inputs.channel") != 1:
+        failures.append("release.yml interpolates github.event.inputs.channel outside the env binding")
+    if "EVENT_NAME: ${{ github.event_name }}" not in release_text:
+        failures.append("release.yml channel resolution must read github.event_name through env")
+    push_branch = release_text.find('if [[ "$EVENT_NAME" == "push" ]]')
+    dispatch_branch = release_text.find('elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]')
+    stable_echo = release_text.find('echo "channel=stable"')
+    branch_guard = release_text.find('if [[ "${GITHUB_REF}" != refs/heads/* ]]')
+    deny_message = release_text.find("manual release dispatch only supports the nightly test-build channel")
+    if release_text.count('echo "channel=stable"') != 1:
+        failures.append("release.yml must define the stable channel exactly once inside the tag push branch")
+    if not (0 <= push_branch < stable_echo < dispatch_branch < branch_guard < deny_message):
+        failures.append("release.yml must gate stable to tag pushes, require a branch for dispatch, and deny non-nightly input")
+    if 'dispatch_channel="${DISPATCH_CHANNEL:-nightly}"' not in release_text:
+        failures.append("release.yml manual dispatch does not read the channel input from env")
+
+    # M-06: repository-level concurrency serializes all release/feed writers.
+    concurrency_match = re.search(
+        r"(?m)^concurrency:[ \t]*\n[ \t]+group:[ \t]*(\S+)[ \t]*\n[ \t]+cancel-in-progress:[ \t]*false[ \t]*$",
+        release_text,
+    )
+    if not concurrency_match:
+        failures.append("release.yml must serialize releases with a shared top-level concurrency group and cancel-in-progress false")
+    else:
+        group_name = concurrency_match.group(1)
+        if group_name != "weir-release-feed" or "${{" in group_name:
+            failures.append("release.yml concurrency group must be the shared repository-level weir-release-feed group")
+        jobs_idx = release_text.find("\njobs:")
+        if jobs_idx >= 0 and release_text.find("concurrency:") > jobs_idx:
+            failures.append("release.yml concurrency must be declared at the top level")
+    if "release-${{ github.ref }}" in release_text:
+        failures.append("release.yml still uses the per-ref release concurrency group")
+
+    # M-06: preview feed refresh uploads signatures first and guards downgrades.
+    preview_marker = "- name: Point preview feed at this prerelease"
+    preview_idx = release_text.find(preview_marker)
+    preview_tail = release_text[preview_idx:] if preview_idx >= 0 else ""
+    if preview_idx < 0:
+        failures.append("release.yml is missing the preview feed refresh step")
+    sig_block = re.search(r"(?ms)feed_signatures=\([ \t]*\n(.*?)\n[ \t]*\)", preview_tail)
+    manifest_block = re.search(r"(?ms)feed_manifests=\([ \t]*\n(.*?)\n[ \t]*\)", preview_tail)
+    if not sig_block or not manifest_block:
+        failures.append("release.yml preview feed refresh must group signature and manifest uploads explicitly")
+    else:
+        sig_lines = [line.strip() for line in sig_block.group(1).splitlines() if line.strip()]
+        manifest_lines = [line.strip() for line in manifest_block.group(1).splitlines() if line.strip()]
+        if not sig_lines or not all(line.endswith(".json.minisig") for line in sig_lines):
+            failures.append("release.yml preview feed signature group must contain only .minisig files")
+        if not manifest_lines or not all(line.endswith(".json") for line in manifest_lines):
+            failures.append("release.yml preview feed manifest group must contain only manifest JSON files")
+    sig_upload = 'gh release upload nightly --repo "$GH_REPO" --clobber "${feed_signatures[@]}"'
+    manifest_upload = 'gh release upload nightly --repo "$GH_REPO" --clobber "${feed_manifests[@]}"'
+    if sig_upload not in preview_tail or manifest_upload not in preview_tail:
+        failures.append("release.yml preview feed refresh must upload .minisig files before manifests")
+    elif preview_tail.find(sig_upload) > preview_tail.find(manifest_upload):
+        failures.append("release.yml preview feed refresh uploads manifests before signatures")
+    if 'gh release upload nightly --repo "$GH_REPO" --clobber "${feed_files[@]}"' in preview_tail:
+        failures.append("release.yml preview feed refresh still uploads signatures and manifests in one combined call")
+
+    guard_invocation = (
+        'python .github/scripts/verify-hygiene.py nightly-guard --new-dir dist '
+        '--current-dir "$guard_dir" --expected-version "$WEIR_VERSION"'
+    )
+    preview_download = preview_tail.find("gh release download nightly")
+    preview_guard = preview_tail.find(guard_invocation)
+    preview_sig_upload = preview_tail.find(sig_upload)
+    if preview_download < 0:
+        failures.append("release.yml preview feed refresh does not download the currently published nightly manifests")
+    if preview_guard < 0:
+        failures.append("release.yml preview feed refresh is missing the rolling nightly downgrade guard")
+    if not (0 <= preview_download < preview_guard < preview_sig_upload):
+        failures.append("release.yml preview feed downgrade guard must run on the published manifests before uploads")
+    publish_marker = "- name: Publish GitHub Release"
+    publish_idx = release_text.find(publish_marker)
+    if publish_idx < 0:
+        failures.append("release.yml is missing the Publish GitHub Release step")
+    else:
+        before_publish = release_text[:publish_idx]
+        if "Guard rolling nightly feed against version regression" not in before_publish or guard_invocation not in before_publish:
+            failures.append("release.yml nightly publish path is missing the rolling nightly downgrade guard")
+        if "steps.meta.outputs.channel == 'nightly'" not in before_publish:
+            failures.append("release.yml nightly publish downgrade guard is not gated to the nightly channel")
 
     return {
         "mode": "pins",
@@ -862,6 +1037,12 @@ def main():
     p_env = sub.add_parser("env")
     p_env.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
 
+    p_guard = sub.add_parser("nightly-guard")
+    p_guard.add_argument("--new-dir", default="dist")
+    p_guard.add_argument("--current-dir", required=True)
+    p_guard.add_argument("--expected-version", default="")
+    p_guard.add_argument("--json", action="store_true")
+
     p_binary = sub.add_parser("binary")
     p_binary.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
     p_binary.add_argument("--file", required=True)
@@ -870,15 +1051,25 @@ def main():
     p_binary.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
-    root = Path(args.root).resolve()
     if args.mode == "env":
-        sys.exit(emit_release_pins_env(root))
-    if args.mode == "source":
-        result = check_source(root)
+        sys.exit(emit_release_pins_env(Path(args.root).resolve()))
+    if args.mode == "nightly-guard":
+        result = check_nightly_guard(
+            Path(args.new_dir).resolve(),
+            Path(args.current_dir).resolve(),
+            args.expected_version,
+        )
+    elif args.mode == "source":
+        result = check_source(Path(args.root).resolve())
     elif args.mode == "pins":
-        result = check_release_pins(root)
+        result = check_release_pins(Path(args.root).resolve())
     else:
-        result = check_binary(root, Path(args.file).resolve(), args.kind, args.lang)
+        result = check_binary(
+            Path(args.root).resolve(),
+            Path(args.file).resolve(),
+            args.kind,
+            args.lang,
+        )
 
     if args.json:
         print(json.dumps(result, ensure_ascii=True, indent=2))

@@ -29,32 +29,10 @@ pub fn parse_mode(value: &str) -> Result<AutostartMode, AgentError> {
 ///
 /// Portable layout: `<root>/bin/weir.exe` -> `<root>/Weir.exe`. Flat layouts
 /// (release drop or dev `target/<profile>`) resolve a sibling `Weir.exe` or
-/// the legacy `weir-prototype.exe`.
+/// the legacy `weir-prototype.exe`. The shared contract resolver is also used
+/// by the elevated helper so both sides derive the identical target.
 pub fn ui_exe_for(current_exe: &Path) -> Option<PathBuf> {
-    let dir = current_exe.parent()?;
-    let is_bin_dir = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case(weir_contract::BIN_DIR_NAME));
-    // Inside layout `bin/` the GUI entry lives at `<root>/Weir.exe`; never look
-    // for `Weir.exe` beside `weir.exe` because Windows file names are
-    // case-insensitive and that would resolve the CLI itself.
-    let search_dir = if is_bin_dir { dir.parent()? } else { dir };
-    for name in [
-        weir_contract::UI_EXE_NAME,
-        weir_contract::LEGACY_UI_EXE_NAME,
-    ] {
-        let candidate = search_dir.join(name);
-        if candidate.is_file()
-            && !weir_contract::autostart::same_exe_path(
-                &candidate.to_string_lossy(),
-                &current_exe.to_string_lossy(),
-            )
-        {
-            return Some(candidate);
-        }
-    }
-    None
+    weir_contract::autostart::ui_exe_for(current_exe)
 }
 
 pub fn resolve_ui_exe() -> Option<PathBuf> {

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use weir_contract::{
-    CORE_EXE_NAME, ControlInfo, RpcResponse, RuntimePaths, SupervisorSnapshot, read_control_info,
-    resolve_bin_tool, resolve_home, rpc_call_from,
+    CORE_EXE_NAME, ControlInfo, RpcResponse, RuntimePaths, SupervisorSnapshot, instance,
+    read_control_info, resolve_bin_tool, resolve_home, rpc_call_from,
 };
 
 pub const BRIDGE_INTERVAL: Duration = Duration::from_millis(200);
@@ -17,6 +17,7 @@ const RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
 const RESPAWN_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const UI_TOKEN_ENV: &str = "WEIR_UI_TOKEN";
 const UI_TOKEN_FILE: &str = "ui.token";
+const CONTROL_VERIFY_ERROR_PREFIX: &str = "control endpoint verification failed";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransportFailure {
@@ -116,15 +117,43 @@ fn control_port_accepts(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
+/// Canonical path of the supervisor binary expected to own the control port.
+fn expected_control_exe() -> Option<String> {
+    resolve_bin_tool(CORE_EXE_NAME).map(|path| {
+        std::fs::canonicalize(&path)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string()
+    })
+}
+
+fn control_info_is_trusted(info: &ControlInfo, expected_exe: Option<&str>) -> bool {
+    instance::verify_control_endpoint(info, expected_exe).is_ok()
+}
+
+/// Port from a verified control record; an unrelated listener on a stale or
+/// fixed port is never treated as a live supervisor.
+fn trusted_control_port(paths: &RuntimePaths, expected_exe: Option<&str>) -> Option<u16> {
+    let info = read_control_info(&paths.control_file)?;
+    (info.port != 0 && control_info_is_trusted(&info, expected_exe)).then_some(info.port)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn call_ui(
     info: &ControlInfo,
     ui_token: &mut String,
     paths: &RuntimePaths,
+    expected_exe: Option<&str>,
     seq: u64,
     op: &str,
     params: serde_json::Value,
     timeout: Duration,
 ) -> Result<RpcResponse, String> {
+    let verify = || {
+        instance::verify_control_endpoint(info, expected_exe)
+            .map_err(|err| format!("{CONTROL_VERIFY_ERROR_PREFIX}: {err}"))
+    };
+    verify()?;
     let first = rpc_call_from(info.port, ui_token, seq, op, params.clone(), timeout, "ui");
     if let Ok(response) = &first
         && !response.ok
@@ -134,6 +163,7 @@ fn call_ui(
             .is_some_and(|error| error.code == "UNAUTHORIZED")
         && reload_ui_token(paths, ui_token)
     {
+        verify()?;
         return rpc_call_from(info.port, ui_token, seq, op, params, timeout, "ui");
     }
     first
@@ -190,15 +220,34 @@ fn handle_shell_quit(paths: &RuntimePaths) -> bool {
     true
 }
 
-fn read_fresh_control(
+fn read_fresh_control_with_verifier(
     paths: &RuntimePaths,
     rejected: Option<&(u16, String)>,
+    verify: impl Fn(&ControlInfo) -> bool,
 ) -> Option<ControlInfo> {
     let info = read_control_info(&paths.control_file)?;
     if rejected.is_some_and(|(port, token)| *port == info.port && *token == info.token) {
         return None;
     }
+    if !verify(&info) {
+        tracing::debug!(
+            target: "weir::bridge",
+            port = info.port,
+            "control endpoint failed owner verification; refusing to send credentials"
+        );
+        return None;
+    }
     Some(info)
+}
+
+fn read_fresh_control(
+    paths: &RuntimePaths,
+    rejected: Option<&(u16, String)>,
+    expected_exe: Option<&str>,
+) -> Option<ControlInfo> {
+    read_fresh_control_with_verifier(paths, rejected, |info| {
+        control_info_is_trusted(info, expected_exe)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -341,6 +390,7 @@ pub fn spawn_bridge() -> BridgeHandle {
         .name("weir-bridge".into())
         .spawn(move || {
             let paths = RuntimePaths::new(resolve_home());
+            let expected_exe = expected_control_exe();
             let mut control: Option<ControlInfo> = None;
             let mut rejected_control: Option<(u16, String)> = None;
             let mut seq = 1u64;
@@ -364,7 +414,11 @@ pub fn spawn_bridge() -> BridgeHandle {
                 // snapshot reflects the supervisor's authoritative state.
                 while let Ok(command) = cmd_rx.try_recv() {
                     if control.is_none() {
-                        control = read_fresh_control(&paths, rejected_control.as_ref());
+                        control = read_fresh_control(
+                            &paths,
+                            rejected_control.as_ref(),
+                            expected_exe.as_deref(),
+                        );
                         if control.is_some() {
                             rejected_control = None;
                         }
@@ -526,6 +580,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                         info,
                         &mut ui_token,
                         &paths,
+                        expected_exe.as_deref(),
                         seq,
                         op,
                         params,
@@ -618,16 +673,19 @@ pub fn spawn_bridge() -> BridgeHandle {
                 }
 
                 if control.is_none() {
-                    control = read_fresh_control(&paths, rejected_control.as_ref());
+                    control = read_fresh_control(
+                        &paths,
+                        rejected_control.as_ref(),
+                        expected_exe.as_deref(),
+                    );
                     if control.is_some() {
                         rejected_control = None;
                     }
                 }
                 if control.is_none() && !shell_quit_pending(&paths) && Instant::now() >= next_spawn
                 {
-                    let known_port = read_control_info(&paths.control_file)
-                        .map(|info| info.port)
-                        .filter(|port| *port != 0 && control_port_accepts(*port));
+                    let known_port = trusted_control_port(&paths, expected_exe.as_deref())
+                        .filter(|port| control_port_accepts(*port));
                     if known_port.is_some() {
                         let _ = reload_ui_token(&paths, &mut ui_token);
                         next_spawn = Instant::now() + respawn_backoff;
@@ -639,7 +697,11 @@ pub fn spawn_bridge() -> BridgeHandle {
                             tracing::info!(target: "weir::bridge", "spawned detached Weir supervisor (bin/weir.exe supervise)");
                         }
                     }
-                    control = read_fresh_control(&paths, rejected_control.as_ref());
+                    control = read_fresh_control(
+                        &paths,
+                        rejected_control.as_ref(),
+                        expected_exe.as_deref(),
+                    );
                     if control.is_some() {
                         rejected_control = None;
                     }
@@ -651,6 +713,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                         info,
                         &mut ui_token,
                         &paths,
+                        expected_exe.as_deref(),
                         seq,
                         "snapshot",
                         json!({}),
@@ -690,6 +753,16 @@ pub fn spawn_bridge() -> BridgeHandle {
                                     .map(|e| e.message)
                                     .unwrap_or_else(|| "snapshot rejected".to_string());
                             }
+                        }
+                        Err(err) if err.starts_with(CONTROL_VERIFY_ERROR_PREFIX) => {
+                            // The endpoint no longer belongs to the recorded
+                            // supervisor: drop it so the next loop re-reads the
+                            // control file or respawns a genuine supervisor.
+                            control = None;
+                            rejected_control = None;
+                            consecutive_failures = 0;
+                            slow_failures = 0;
+                            last_error = err;
                         }
                         Err(err) => match classify_transport_failure(&err, info.port) {
                             TransportFailure::Slow => {
@@ -738,9 +811,8 @@ pub fn spawn_bridge() -> BridgeHandle {
                         LossRecovery::RespawnNow => {
                             next_spawn = Instant::now() + respawn_backoff;
                             respawn_backoff = (respawn_backoff * 2).min(RESPAWN_BACKOFF_MAX);
-                            let live_port = read_control_info(&paths.control_file)
-                                .map(|info| info.port)
-                                .filter(|port| *port != 0 && control_port_accepts(*port));
+                            let live_port = trusted_control_port(&paths, expected_exe.as_deref())
+                                .filter(|port| control_port_accepts(*port));
                             if live_port.is_some() {
                                 let _ = reload_ui_token(&paths, &mut ui_token);
                                 tracing::info!(
@@ -753,7 +825,11 @@ pub fn spawn_bridge() -> BridgeHandle {
                                     "respawning detached Weir supervisor after unexpected loss"
                                 );
                             }
-                            control = read_fresh_control(&paths, rejected_control.as_ref());
+                            control = read_fresh_control(
+                                &paths,
+                                rejected_control.as_ref(),
+                                expected_exe.as_deref(),
+                            );
                             if control.is_some() {
                                 rejected_control = None;
                             }
@@ -911,17 +987,91 @@ mod tests {
             contract: weir_contract::CONTRACT_VERSION,
             port: 47811,
             token: "old-token".to_string(),
+            pid: 4242,
+            exe_path: r"C:\Apps\Weir\bin\weir.exe".to_string(),
         };
         weir_contract::write_control_info(&paths.control_file, &old).unwrap();
-        assert!(read_fresh_control(&paths, Some(&rejected)).is_none());
+        assert!(read_fresh_control_with_verifier(&paths, Some(&rejected), |_| true).is_none());
         let fresh = ControlInfo {
             contract: weir_contract::CONTRACT_VERSION,
             port: 47811,
             token: "new-token".to_string(),
+            pid: 4242,
+            exe_path: r"C:\Apps\Weir\bin\weir.exe".to_string(),
         };
         weir_contract::write_control_info(&paths.control_file, &fresh).unwrap();
-        let adopted = read_fresh_control(&paths, Some(&rejected)).expect("fresh control");
+        let adopted = read_fresh_control_with_verifier(&paths, Some(&rejected), |_| true)
+            .expect("fresh control");
         assert_eq!(adopted.token, "new-token");
+        assert_eq!(adopted.pid, 4242);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untrusted_control_record_is_never_adopted_for_token_delivery() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-bridge-untrusted-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&dir);
+        std::fs::create_dir_all(&paths.run).unwrap();
+        let fake = ControlInfo {
+            contract: weir_contract::CONTRACT_VERSION,
+            port: 47811,
+            token: "new-token".to_string(),
+            pid: 4242,
+            exe_path: r"C:\Apps\Weir\bin\weir.exe".to_string(),
+        };
+        weir_contract::write_control_info(&paths.control_file, &fake).unwrap();
+        assert!(
+            read_fresh_control_with_verifier(&paths, None, |_| false).is_none(),
+            "failed owner verification must discard the control record"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn call_ui_refuses_unverified_endpoint_before_sending_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-bridge-call-verify-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&dir);
+        std::fs::create_dir_all(&paths.run).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut token = "f".repeat(64);
+        let info = ControlInfo {
+            contract: weir_contract::CONTRACT_VERSION,
+            port,
+            token: "legacy".to_string(),
+            pid: std::process::id(),
+            exe_path: r"C:\Program Files\Evil\server.exe".to_string(),
+        };
+        let error = call_ui(
+            &info,
+            &mut token,
+            &paths,
+            Some(r"C:\Apps\Weir\bin\weir.exe"),
+            1,
+            "snapshot",
+            json!({}),
+            Duration::from_millis(200),
+        )
+        .expect_err("unverified endpoint must be refused");
+        assert!(
+            error.contains("verification failed"),
+            "unexpected error: {error}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

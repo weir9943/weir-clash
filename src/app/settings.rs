@@ -8,7 +8,7 @@ use weir_contract::autostart::{self, AutostartMode, AutostartStatus, SystemBacke
 use weir_contract::weir_text;
 
 use super::{Page, WeirApp};
-use crate::prefs::{UpdateChannel, default_update_channel_for};
+use crate::prefs::{StoredPrefs, UpdateChannel, default_update_channel_for};
 use crate::theme::apply_theme;
 
 #[derive(Clone)]
@@ -88,16 +88,29 @@ impl Default for SettingsState {
     }
 }
 
+/// Copies user-editable settings into persisted preferences. Unrelated saves
+/// must never claim the update channel was explicitly chosen.
+pub(crate) fn sync_prefs_from_settings(prefs: &mut StoredPrefs, settings: &SettingsState) {
+    prefs.reduce_motion = settings.reduce_motion;
+    prefs.start_minimized = settings.start_minimized;
+    prefs.update_mode = settings.update_mode.clone();
+    prefs.autostart_mode = settings.autostart_mode.as_str().to_string();
+    prefs.update_channel = settings.update_channel.as_str().to_string();
+    prefs.agent_control = settings.agent_control;
+    prefs.show_dev_bug_button = settings.show_dev_bug_button;
+    prefs.normalize();
+}
+
+/// Records an explicit update channel choice made through the settings UI.
+pub(crate) fn mark_update_channel_selected(prefs: &mut StoredPrefs, channel: UpdateChannel) {
+    prefs.update_channel = channel.as_str().to_string();
+    prefs.update_channel_explicit = true;
+    prefs.normalize();
+}
+
 impl WeirApp {
     pub(crate) fn persist_prefs(&mut self) {
-        self.prefs.reduce_motion = self.settings.reduce_motion;
-        self.prefs.start_minimized = self.settings.start_minimized;
-        self.prefs.update_mode = self.settings.update_mode.clone();
-        self.prefs.autostart_mode = self.settings.autostart_mode.as_str().to_string();
-        self.prefs.update_channel = self.settings.update_channel.as_str().to_string();
-        self.prefs.agent_control = self.settings.agent_control;
-        self.prefs.show_dev_bug_button = self.settings.show_dev_bug_button;
-        self.prefs.normalize();
+        sync_prefs_from_settings(&mut self.prefs, &self.settings);
         self.prefs.save();
     }
 
@@ -118,18 +131,22 @@ impl WeirApp {
     }
 
     pub(crate) fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
-        if self.settings.update_channel == channel {
+        let changed = self.settings.update_channel != channel;
+        if !changed && self.prefs.update_channel_explicit {
             return;
         }
         self.settings.update_channel = channel;
+        mark_update_channel_selected(&mut self.prefs, channel);
         self.persist_prefs();
-        tracing::info!(
-            target: "weir::settings",
-            channel = channel.as_str(),
-            "update channel updated"
-        );
-        crate::update::request_update_recheck();
-        cx.notify();
+        if changed {
+            tracing::info!(
+                target: "weir::settings",
+                channel = channel.as_str(),
+                "update channel updated"
+            );
+            crate::update::request_update_recheck();
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_dark(&mut self, dark: bool, _window: &mut Window, cx: &mut Context<Self>) {
@@ -308,7 +325,7 @@ impl WeirApp {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || {
-                // UI mode: task register/delete elevates only schtasks.exe via UAC.
+                // UI mode: register/delete elevates the hidden Weir autostart helper via UAC.
                 let backend = SystemBackend::new(true);
                 autostart::apply(&backend, mode, &exe).map(|()| {
                     let probe_backend = SystemBackend::new(false);
@@ -443,6 +460,65 @@ mod tests {
             WeirApp::autostart_status_suffix(false, false, AutostartMode::Elevated, Some(&double)),
             weir_contract::weir_text!("需修复", "Repair"),
             "double registration is never healthy"
+        );
+    }
+
+    #[test]
+    fn unrelated_pref_save_does_not_mark_update_channel_explicit() {
+        use super::{SettingsState, mark_update_channel_selected, sync_prefs_from_settings};
+        use crate::prefs::{StoredPrefs, UpdateChannel};
+
+        let mut legacy = StoredPrefs {
+            update_channel: "preview".into(),
+            update_channel_explicit: false,
+            ..StoredPrefs::default()
+        };
+        let settings = SettingsState {
+            update_channel: UpdateChannel::Preview,
+            reduce_motion: true,
+            update_mode: "notify".into(),
+            start_minimized: false,
+            ..SettingsState::default()
+        };
+        sync_prefs_from_settings(&mut legacy, &settings);
+        assert_eq!(legacy.update_channel, "preview");
+        assert_eq!(legacy.update_track, "nightly");
+        assert!(
+            !legacy.update_channel_explicit,
+            "saving unrelated preferences must not mark the channel as explicitly chosen"
+        );
+        assert!(legacy.reduce_motion);
+        assert_eq!(legacy.update_mode, "notify");
+
+        let mut explicit_stable = StoredPrefs {
+            update_channel: "stable".into(),
+            update_channel_explicit: true,
+            ..StoredPrefs::default()
+        };
+        let stable_settings = SettingsState {
+            update_channel: UpdateChannel::Stable,
+            reduce_motion: true,
+            ..SettingsState::default()
+        };
+        sync_prefs_from_settings(&mut explicit_stable, &stable_settings);
+        assert!(explicit_stable.update_channel_explicit);
+        assert_eq!(explicit_stable.update_channel, "stable");
+
+        mark_update_channel_selected(&mut legacy, UpdateChannel::Stable);
+        assert!(legacy.update_channel_explicit);
+        assert_eq!(legacy.update_channel, "stable");
+        assert_eq!(legacy.update_track, "stable");
+        sync_prefs_from_settings(
+            &mut legacy,
+            &SettingsState {
+                update_channel: UpdateChannel::Stable,
+                update_mode: "auto".into(),
+                ..SettingsState::default()
+            },
+        );
+        assert!(
+            legacy.update_channel_explicit,
+            "explicit marker must survive later unrelated saves"
         );
     }
 }

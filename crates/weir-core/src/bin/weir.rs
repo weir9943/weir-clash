@@ -1,4 +1,8 @@
 fn main() {
+    // Controlled elevated autostart helper stays out of the public CLI schema.
+    if let Some(code) = weir_contract::autostart::try_run_helper_from_env() {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Internal daemon modes stay out of clap/schema so the machine contract is unchanged.
     if matches!(

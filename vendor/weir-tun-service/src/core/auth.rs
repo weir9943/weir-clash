@@ -901,14 +901,14 @@ mod windows_tests {
         let credentials = test_owner_credentials(&root)?;
 
         assert_eq!(
-            authenticate(&credentials)?.app_data_root,
+            authenticate(&credentials, Some(std::process::id()))?.app_data_root,
             root.canonicalize()?
         );
 
         let mut wrong_token = credentials.clone();
         wrong_token.token = Some("00".repeat(32));
         assert_eq!(
-            authenticate(&wrong_token)
+            authenticate(&wrong_token, Some(std::process::id()))
                 .expect_err("wrong owner token must be rejected")
                 .code,
             ServiceErrorCode::UnauthorizedOwner
@@ -919,7 +919,7 @@ mod windows_tests {
             sid: "S-1-5-18".to_string(),
         };
         assert_eq!(
-            authenticate(&wrong_owner)
+            authenticate(&wrong_owner, Some(std::process::id()))
                 .expect_err("wrong owner SID must be rejected")
                 .code,
             ServiceErrorCode::UnauthorizedOwner
@@ -938,7 +938,7 @@ mod windows_tests {
         std::fs::remove_file(&token_path)?;
         std::fs::create_dir(&token_path)?;
         assert_eq!(
-            authenticate(&directory_credentials)
+            authenticate(&directory_credentials, Some(std::process::id()))
                 .expect_err("token directory must be rejected")
                 .code,
             ServiceErrorCode::UnauthorizedOwner
@@ -950,7 +950,7 @@ mod windows_tests {
         let dacl_credentials = test_owner_credentials(&dacl_root)?;
         apply_everyone_dacl(&dacl_root.join(OWNER_TOKEN_FILE_NAME))?;
         assert_eq!(
-            authenticate(&dacl_credentials)
+            authenticate(&dacl_credentials, Some(std::process::id()))
                 .expect_err("Everyone token DACL must be rejected")
                 .code,
             ServiceErrorCode::UnauthorizedOwner
@@ -968,7 +968,7 @@ mod windows_tests {
         let mut link_credentials = dacl_credentials;
         link_credentials.app_data_dir = link_root.to_string_lossy().into_owned();
         assert_eq!(
-            authenticate(&link_credentials)
+            authenticate(&link_credentials, Some(std::process::id()))
                 .expect_err("reparse-point app root must be rejected")
                 .code,
             ServiceErrorCode::UnauthorizedOwner

@@ -17,12 +17,21 @@
 //! the unelevated CLI and MCP bridge. Installing the TUN service is a separate
 //! system-level concern handled by `weir-tun-service` and stays untouched.
 //!
+//! Elevation boundary: the unprivileged process never writes a task XML file
+//! or passes an executable/XML path across `runas`. It re-launches its own
+//! executable with a hidden, strictly validated helper subcommand
+//! ([`AUTOSTART_HELPER_FLAG`]); the elevated helper derives the `Weir.exe`
+//! target from its own `current_exe()`, builds the XML in memory, stages it in
+//! a directory protected for SYSTEM/Administrators only, invokes the real
+//! System32 `schtasks.exe` and removes the staging directory immediately.
+//!
 //! The module is backend-injected ([`AutostartBackend`]) so all state-machine
-//! rules (mutual exclusion, path drift, double registration, XML escaping)
-//! are unit-testable without touching the real registry or Task Scheduler.
+//! rules (mutual exclusion, path drift, double registration, XML escaping,
+//! registration ordering) are unit-testable without touching the real
+//! registry or Task Scheduler.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -32,6 +41,26 @@ pub const AUTOSTART_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\
 pub const AUTOSTART_RUN_VALUE: &str = "Weir";
 pub const AUTOSTART_TASK_NAME: &str = "WeirAutoStart";
 pub const AUTOSTART_FLAG: &str = "--autostart";
+
+/// Hidden first argument that switches `Weir.exe` / `bin/weir.exe` into the
+/// controlled elevated autostart helper. Ordinary launches never match it.
+pub const AUTOSTART_HELPER_FLAG: &str = "--weir-autostart-helper";
+pub const HELPER_EXIT_OK: i32 = 0;
+pub const HELPER_EXIT_FAILED: i32 = 1;
+pub const HELPER_EXIT_USAGE: i32 = 2;
+
+/// Protected-DACL staging descriptors: Builtin Administrators owns the object
+/// and only LocalSystem/Administrators have access; no ordinary-user ACEs.
+const PROTECTED_STAGING_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+const PROTECTED_STAGING_FILE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// Strictly validated elevated helper request. The helper never accepts a
+/// task XML path or executable path from its low-privilege parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutostartHelperCommand {
+    Register { sid: String },
+    Remove,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -161,6 +190,166 @@ pub fn same_exe_path(a: &str, b: &str) -> bool {
             .to_ascii_lowercase()
     }
     !a.trim().is_empty() && normalize(a) == normalize(b)
+}
+
+fn ordinary_file_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+fn resolve_ui_exe(
+    current_exe: &Path,
+    allow_self_ui_name: bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    let dir = current_exe
+        .parent()
+        .ok_or_else(|| "Autostart target has no executable directory".to_string())?;
+    let is_bin_dir = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(crate::BIN_DIR_NAME));
+    // Inside the portable `bin/` layout the GUI entry lives at `<root>/Weir.exe`;
+    // never resolve `Weir.exe` beside `weir.exe` because that is the CLI itself.
+    let search_dir = if is_bin_dir {
+        dir.parent()
+            .ok_or_else(|| "Weir bin directory has no installation root".to_string())?
+    } else {
+        dir
+    };
+    // The elevated GUI helper IS `Weir.exe` at the install root. Exact case
+    // keeps a flat-layout CLI `weir.exe` from ever resolving to itself.
+    if allow_self_ui_name && !is_bin_dir {
+        let exact_gui_name = current_exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == crate::UI_EXE_NAME || name == crate::LEGACY_UI_EXE_NAME);
+        if exact_gui_name && exists(current_exe) {
+            return Ok(current_exe.to_path_buf());
+        }
+    }
+    for name in [crate::UI_EXE_NAME, crate::LEGACY_UI_EXE_NAME] {
+        let candidate = search_dir.join(name);
+        if exists(&candidate)
+            && !same_exe_path(&candidate.to_string_lossy(), &current_exe.to_string_lossy())
+        {
+            return Ok(candidate);
+        }
+    }
+    Err("Weir.exe was not found beside the running executable".to_string())
+}
+
+/// Resolves the sibling GUI `Weir.exe` for a CLI binary path. Never returns
+/// `current_exe` itself, matching the CLI self-exclusion invariant.
+pub fn ui_exe_for(current_exe: &Path) -> Option<PathBuf> {
+    resolve_ui_exe(current_exe, false, ordinary_file_exists).ok()
+}
+
+/// Target resolution used by the elevated helper and its parent. The elevated
+/// GUI process resolves to itself; a CLI binary under `bin/` resolves to the
+/// root `Weir.exe`. The result is validated as a real, ordinary `Weir.exe`.
+pub fn elevated_target_exe(current_exe: &Path) -> Result<PathBuf, String> {
+    let target = resolve_ui_exe(current_exe, true, ordinary_file_exists)?;
+    validate_exe_path(&target)?;
+    if !ordinary_file_exists(&target) {
+        return Err("Autostart target is not an ordinary file".to_string());
+    }
+    Ok(target)
+}
+
+/// Parses arguments following the helper flag (`register <sid>` or `remove`).
+pub fn parse_helper_args(args: &[String]) -> Result<AutostartHelperCommand, String> {
+    match args.first().map(String::as_str) {
+        Some("register") => {
+            if args.len() != 2 {
+                return Err("register requires exactly one user SID argument".to_string());
+            }
+            let sid = &args[1];
+            validate_sid(sid)?;
+            Ok(AutostartHelperCommand::Register { sid: sid.clone() })
+        }
+        Some("remove") => {
+            if args.len() != 1 {
+                return Err("remove takes no arguments".to_string());
+            }
+            Ok(AutostartHelperCommand::Remove)
+        }
+        _ => Err("unknown autostart helper command".to_string()),
+    }
+}
+
+/// Parses the full argument vector (excluding argv[0]) for the controlled
+/// helper dispatch. `Ok(None)` means this is an ordinary launch.
+pub fn parse_helper_invocation(args: &[String]) -> Result<Option<AutostartHelperCommand>, String> {
+    if args.first().map(String::as_str) != Some(AUTOSTART_HELPER_FLAG) {
+        return Ok(None);
+    }
+    parse_helper_args(&args[1..]).map(Some)
+}
+
+/// Runs the hidden elevated autostart helper when invoked with the helper
+/// flag. Both the GUI and CLI entry points call this before any single-instance
+/// or UI initialization so the helper works while Weir is already running.
+pub fn try_run_helper_from_env() -> Option<i32> {
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    let first = args.next()?;
+    if first.to_str() != Some(AUTOSTART_HELPER_FLAG) {
+        return None;
+    }
+    let mut rest = Vec::new();
+    for argument in args {
+        match argument.into_string() {
+            Ok(value) => rest.push(value),
+            Err(_) => {
+                eprintln!("weir autostart helper: arguments must be valid Unicode");
+                return Some(HELPER_EXIT_USAGE);
+            }
+        }
+    }
+    Some(run_helper(&rest))
+}
+
+fn run_helper(rest: &[String]) -> i32 {
+    match parse_helper_args(rest) {
+        Ok(AutostartHelperCommand::Register { sid }) => match helper_register_platform(&sid) {
+            Ok(()) => HELPER_EXIT_OK,
+            Err(error) => {
+                eprintln!("weir autostart helper: {error}");
+                HELPER_EXIT_FAILED
+            }
+        },
+        Ok(AutostartHelperCommand::Remove) => match helper_remove_platform() {
+            Ok(()) => HELPER_EXIT_OK,
+            Err(error) => {
+                eprintln!("weir autostart helper: {error}");
+                HELPER_EXIT_FAILED
+            }
+        },
+        Err(error) => {
+            eprintln!("weir autostart helper: {error}");
+            HELPER_EXIT_USAGE
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn helper_register_platform(sid: &str) -> Result<(), String> {
+    windows_impl::helper_register(sid)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn helper_register_platform(_sid: &str) -> Result<(), String> {
+    Err("autostart helper is only supported on Windows".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn helper_remove_platform() -> Result<(), String> {
+    windows_impl::helper_remove()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn helper_remove_platform() -> Result<(), String> {
+    Err("autostart helper is only supported on Windows".to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -306,6 +495,7 @@ fn xml_escape(value: &str) -> String {
 fn validate_sid(sid: &str) -> Result<(), String> {
     let body = sid.strip_prefix("S-1-").unwrap_or("");
     let valid = !body.is_empty()
+        && sid.len() <= 128
         && body
             .split('-')
             .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()));
@@ -473,8 +663,9 @@ pub fn probe(backend: &dyn AutostartBackend, current_exe: &Path) -> AutostartSta
 /// * `Off`: removes the Run value and the scheduled task (when present).
 /// * `User`: removes a residual scheduled task first, then writes the quoted
 ///   `"<Weir.exe>" --autostart` Run value.
-/// * `Elevated`: removes a residual Run value first, then registers the
-///   `WeirAutoStart` scheduled task.
+/// * `Elevated`: registers the `WeirAutoStart` scheduled task first and only
+///   removes a residual Run value after registration succeeded. A cancelled
+///   UAC prompt or failed registration leaves the existing Run value intact.
 pub fn apply(
     backend: &dyn AutostartBackend,
     mode: AutostartMode,
@@ -515,15 +706,6 @@ pub fn apply(
         }
         AutostartMode::Elevated => {
             validate_exe_path(current_exe).map_err(AutostartFailure::from_backend)?;
-            let run_present = backend
-                .read_run_value()
-                .map_err(AutostartFailure::from_backend)?
-                .is_some();
-            if run_present {
-                backend
-                    .delete_run_value()
-                    .map_err(AutostartFailure::from_backend)?;
-            }
             let sid = backend.current_user_sid().ok_or_else(|| {
                 AutostartFailure::new(
                     "AUTOSTART_FAILED",
@@ -535,6 +717,16 @@ pub fn apply(
             })?;
             let xml = task_xml(current_exe, &sid).map_err(AutostartFailure::from_backend)?;
             backend.register_task(&xml)?;
+            // Registration succeeded: only now retire the legacy per-user Run value.
+            let run_present = backend
+                .read_run_value()
+                .map_err(AutostartFailure::from_backend)?
+                .is_some();
+            if run_present {
+                backend
+                    .delete_run_value()
+                    .map_err(AutostartFailure::from_backend)?;
+            }
         }
     }
     Ok(())
@@ -545,9 +737,12 @@ pub struct MemoryBackend {
     run: RefCell<Option<String>>,
     task_xml: RefCell<Option<String>>,
     sid: RefCell<String>,
+    ops: RefCell<Vec<&'static str>>,
     pub task_delete_needs_elevation: Cell<bool>,
     pub task_register_needs_elevation: Cell<bool>,
+    pub fail_task_register: Cell<bool>,
     pub fail_run_write: Cell<bool>,
+    pub fail_run_delete: Cell<bool>,
 }
 
 impl Default for MemoryBackend {
@@ -562,9 +757,12 @@ impl MemoryBackend {
             run: RefCell::new(run.map(str::to_string)),
             task_xml: RefCell::new(task_xml.map(str::to_string)),
             sid: RefCell::new("S-1-5-21-0-0-0-1001".to_string()),
+            ops: RefCell::new(Vec::new()),
             task_delete_needs_elevation: Cell::new(false),
             task_register_needs_elevation: Cell::new(false),
+            fail_task_register: Cell::new(false),
             fail_run_write: Cell::new(false),
+            fail_run_delete: Cell::new(false),
         }
     }
 
@@ -574,6 +772,19 @@ impl MemoryBackend {
 
     pub fn task_xml_value(&self) -> Option<String> {
         self.task_xml.borrow().clone()
+    }
+
+    /// Mutation order recorded since creation or the last [`Self::take_operations`].
+    pub fn operations(&self) -> Vec<&'static str> {
+        self.ops.borrow().clone()
+    }
+
+    pub fn take_operations(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.ops.borrow_mut())
+    }
+
+    fn record(&self, operation: &'static str) {
+        self.ops.borrow_mut().push(operation);
     }
 }
 
@@ -586,11 +797,16 @@ impl AutostartBackend for MemoryBackend {
         if self.fail_run_write.get() {
             return Err("simulated registry write failure".to_string());
         }
+        self.record("write_run_value");
         *self.run.borrow_mut() = Some(command.to_string());
         Ok(())
     }
 
     fn delete_run_value(&self) -> Result<(), String> {
+        self.record("delete_run_value");
+        if self.fail_run_delete.get() {
+            return Err("simulated registry delete failure".to_string());
+        }
         *self.run.borrow_mut() = None;
         Ok(())
     }
@@ -604,10 +820,17 @@ impl AutostartBackend for MemoryBackend {
     }
 
     fn register_task(&self, xml: &str) -> Result<(), AutostartFailure> {
+        self.record("register_task");
         if self.task_register_needs_elevation.get() {
             return Err(AutostartFailure::new(
                 "AUTOSTART_ELEVATION_REQUIRED",
                 "simulated elevation required",
+            ));
+        }
+        if self.fail_task_register.get() {
+            return Err(AutostartFailure::new(
+                "AUTOSTART_FAILED",
+                "simulated task registration failure",
             ));
         }
         *self.task_xml.borrow_mut() = Some(xml.to_string());
@@ -615,6 +838,7 @@ impl AutostartBackend for MemoryBackend {
     }
 
     fn delete_task(&self) -> Result<(), AutostartFailure> {
+        self.record("delete_task");
         if self.task_delete_needs_elevation.get() {
             return Err(AutostartFailure::new(
                 "AUTOSTART_ELEVATION_REQUIRED",
@@ -780,6 +1004,212 @@ mod tests {
     }
 
     #[test]
+    fn apply_elevated_registers_task_before_removing_run_value() {
+        let backend = MemoryBackend::with_state(Some(r#""C:\Old\Weir.exe" --autostart"#), None);
+        let current = exe(r"C:\Apps\Weir\Weir.exe");
+        apply(&backend, AutostartMode::Elevated, &current).expect("apply elevated");
+        assert_eq!(
+            backend.operations(),
+            vec!["register_task", "delete_run_value"]
+        );
+        assert!(backend.run_value().is_none());
+        assert!(backend.task_xml_value().is_some());
+    }
+
+    #[test]
+    fn apply_elevated_keeps_run_value_when_uac_is_cancelled() {
+        let original = r#""C:\Apps\Weir\Weir.exe" --autostart"#;
+        let backend = MemoryBackend::with_state(Some(original), None);
+        backend.task_register_needs_elevation.set(true);
+        let current = exe(r"C:\Apps\Weir\Weir.exe");
+        let failure =
+            apply(&backend, AutostartMode::Elevated, &current).expect_err("cancelled elevation");
+        assert_eq!(failure.code, "AUTOSTART_ELEVATION_REQUIRED");
+        assert_eq!(backend.run_value().as_deref(), Some(original));
+        assert!(backend.task_xml_value().is_none());
+        assert_eq!(backend.operations(), vec!["register_task"]);
+
+        backend.task_register_needs_elevation.set(false);
+        apply(&backend, AutostartMode::Elevated, &current).expect("retry elevated");
+        assert!(backend.run_value().is_none());
+        assert!(backend.task_xml_value().is_some());
+    }
+
+    #[test]
+    fn apply_elevated_keeps_run_value_when_registration_fails() {
+        let original = r#""C:\Apps\Weir\Weir.exe" --autostart"#;
+        let backend = MemoryBackend::with_state(Some(original), None);
+        backend.fail_task_register.set(true);
+        let current = exe(r"C:\Apps\Weir\Weir.exe");
+        let failure =
+            apply(&backend, AutostartMode::Elevated, &current).expect_err("registration failed");
+        assert_eq!(failure.code, "AUTOSTART_FAILED");
+        assert_eq!(backend.run_value().as_deref(), Some(original));
+        assert!(backend.task_xml_value().is_none());
+        assert!(!backend.operations().contains(&"delete_run_value"));
+    }
+
+    #[test]
+    fn failed_run_cleanup_after_registration_keeps_task_and_reports_error() {
+        let original = r#""C:\Old\Weir.exe" --autostart"#;
+        let backend = MemoryBackend::with_state(Some(original), None);
+        backend.fail_run_delete.set(true);
+        let current = exe(r"C:\Apps\Weir\Weir.exe");
+        let failure =
+            apply(&backend, AutostartMode::Elevated, &current).expect_err("cleanup failed");
+        assert_eq!(failure.code, "AUTOSTART_FAILED");
+        assert!(backend.task_xml_value().is_some());
+        assert_eq!(backend.run_value().as_deref(), Some(original));
+        assert_eq!(
+            backend.operations(),
+            vec!["register_task", "delete_run_value"]
+        );
+    }
+
+    #[test]
+    fn helper_invocation_requires_the_exact_flag_and_controlled_arguments() {
+        let sid = "S-1-5-21-0-0-0-1001";
+        let invocation = vec![
+            AUTOSTART_HELPER_FLAG.to_string(),
+            "register".to_string(),
+            sid.to_string(),
+        ];
+        assert_eq!(
+            parse_helper_invocation(&invocation).unwrap(),
+            Some(AutostartHelperCommand::Register {
+                sid: sid.to_string()
+            })
+        );
+        assert_eq!(
+            parse_helper_invocation(&[AUTOSTART_HELPER_FLAG.to_string(), "remove".to_string()])
+                .unwrap(),
+            Some(AutostartHelperCommand::Remove)
+        );
+        // Ordinary launches never enter the helper, including lookalike commands.
+        assert_eq!(
+            parse_helper_invocation(&["register".to_string(), sid.to_string()]).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_helper_invocation(&["--autostart".to_string()]).unwrap(),
+            None
+        );
+        for rejected in [
+            vec![
+                AUTOSTART_HELPER_FLAG.to_string(),
+                "register".to_string(),
+                "arbitrary.exe".to_string(),
+            ],
+            vec![
+                AUTOSTART_HELPER_FLAG.to_string(),
+                "register".to_string(),
+                "S-1-5-21-0-0-0-1001\"><Command>".to_string(),
+            ],
+            vec![
+                AUTOSTART_HELPER_FLAG.to_string(),
+                "register".to_string(),
+                sid.to_string(),
+                "--extra".to_string(),
+            ],
+            vec![
+                AUTOSTART_HELPER_FLAG.to_string(),
+                "remove".to_string(),
+                "extra".to_string(),
+            ],
+            vec![AUTOSTART_HELPER_FLAG.to_string(), "exec".to_string()],
+            vec![AUTOSTART_HELPER_FLAG.to_string()],
+            vec![
+                AUTOSTART_HELPER_FLAG.to_string(),
+                "register".to_string(),
+                format!("S-1-5-21-{}", "9".repeat(130)),
+            ],
+        ] {
+            assert!(
+                parse_helper_invocation(&rejected).is_err(),
+                "must reject helper arguments {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_resolution_derives_portable_bin_and_flat_gui_layouts() {
+        let bin_cli = exe(r"C:\Apps\Weir\bin\weir.exe");
+        let root_gui = exe(r"C:\Apps\Weir\Weir.exe");
+        let exists =
+            |path: &std::path::Path| path == root_gui.as_path() || path == bin_cli.as_path();
+        // Portable layout: bin/weir.exe -> root/Weir.exe for both CLI and helper.
+        assert_eq!(resolve_ui_exe(&bin_cli, false, exists).unwrap(), root_gui);
+        assert_eq!(resolve_ui_exe(&bin_cli, true, exists).unwrap(), root_gui);
+        // GUI at the install root resolves to itself for the elevated helper only.
+        assert_eq!(resolve_ui_exe(&root_gui, true, exists).unwrap(), root_gui);
+        assert!(resolve_ui_exe(&root_gui, false, exists).is_err());
+
+        // Flat dev layout: CLI weir.exe must never resolve to itself; it picks
+        // the sibling legacy GUI binary when present.
+        let flat_cli = exe(r"C:\src\weir.exe");
+        let legacy_gui = exe(r"C:\src\weir-prototype.exe");
+        let flat_exists =
+            |path: &std::path::Path| path == flat_cli.as_path() || path == legacy_gui.as_path();
+        assert_eq!(ui_exe_for_with(&flat_cli, &flat_exists), Some(legacy_gui));
+        let only_cli = |path: &std::path::Path| path == flat_cli.as_path();
+        assert!(resolve_ui_exe(&flat_cli, true, only_cli).is_err());
+        assert!(resolve_ui_exe(&flat_cli, false, only_cli).is_err());
+    }
+
+    fn ui_exe_for_with(current: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+        resolve_ui_exe(current, false, exists).ok()
+    }
+
+    #[test]
+    fn protected_staging_security_descriptors_exclude_ordinary_users() {
+        for sddl in [PROTECTED_STAGING_DIR_SDDL, PROTECTED_STAGING_FILE_SDDL] {
+            let upper = sddl.to_ascii_uppercase();
+            assert!(
+                upper.starts_with("O:BA"),
+                "owner must be Administrators: {sddl}"
+            );
+            assert!(
+                upper.contains("D:P"),
+                "SDDL must have a protected DACL: {sddl}"
+            );
+            assert!(upper.contains(";;;SY)"));
+            assert!(upper.contains(";;;BA)"));
+            for untrusted in [";;;AU)", ";;;WD)", ";;;OW)", ";;;BU)", ";;;DU)", ";;;IU)"] {
+                assert!(
+                    !upper.contains(untrusted),
+                    "SDDL must exclude ordinary users ({untrusted}): {sddl}"
+                );
+            }
+        }
+        assert!(PROTECTED_STAGING_DIR_SDDL.contains("OICI"));
+        assert!(!PROTECTED_STAGING_FILE_SDDL.contains("OICI"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn elevated_target_validates_the_resolved_sibling_layout() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!(
+            "weir-autostart-target-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).map_err(|err| err.to_string())?;
+        let cli = bin.join("weir.exe");
+        let gui = root.join("Weir.exe");
+        std::fs::write(&cli, b"stub").map_err(|err| err.to_string())?;
+        std::fs::write(&gui, b"stub").map_err(|err| err.to_string())?;
+        assert_eq!(resolve_ui_exe(&cli, true, ordinary_file_exists), Ok(gui));
+        // Temporary install locations are rejected even when the layout resolves.
+        assert!(elevated_target_exe(&cli).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
     fn switching_modes_never_leaves_double_registration() {
         let current = exe(r"C:\Apps\Weir\Weir.exe");
         let backend = MemoryBackend::default();
@@ -842,15 +1272,20 @@ mod tests {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use std::ffi::c_void;
-    use std::path::PathBuf;
+    use std::ffi::{OsString, c_void};
+    use std::io::Write as _;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::windows::io::FromRawHandle as _;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
     use crate::weir_text;
 
     use super::{
-        AUTOSTART_RUN_KEY, AUTOSTART_RUN_VALUE, AUTOSTART_TASK_NAME, AutostartBackend,
-        AutostartFailure, encode_task_xml, extract_task_command,
+        AUTOSTART_HELPER_FLAG, AUTOSTART_RUN_KEY, AUTOSTART_RUN_VALUE, AUTOSTART_TASK_NAME,
+        AutostartBackend, AutostartFailure, PROTECTED_STAGING_DIR_SDDL,
+        PROTECTED_STAGING_FILE_SDDL, elevated_target_exe, encode_task_xml, extract_task_command,
+        task_xml, validate_sid,
     };
 
     type Handle = *mut c_void;
@@ -861,6 +1296,7 @@ mod windows_impl {
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
     const ERROR_MORE_DATA: i32 = 234;
     const ERROR_SUCCESS: i32 = 0;
     const CR_PROC_NO_WINDOW: u32 = 0x0800_0000;
@@ -868,6 +1304,33 @@ mod windows_impl {
     const ERROR_CANCELLED: u32 = 1223;
     const WAIT_OBJECT_0: u32 = 0;
     const PROCESS_WAIT_MS: u32 = 30_000;
+    const INVALID_HANDLE_VALUE: Handle = !0usize as Handle;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+    const CREATE_NEW: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_TYPE_DISK: u32 = 1;
+    const SE_FILE_OBJECT: i32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const SDDL_REVISION_1: u32 = 1;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
+    const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+    const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+    const WIN_CREATOR_OWNER_RIGHTS_SID: i32 = 71;
+    const STAGING_ROOT_DIR_NAME: &str = "WeirAutostart";
 
     #[repr(C)]
     struct ShellExecuteInfoW {
@@ -894,6 +1357,71 @@ mod windows_impl {
         token_is_elevated: u32,
     }
 
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    #[allow(dead_code)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct AclHeader {
+        acl_revision: u8,
+        sbz1: u8,
+        acl_size: u16,
+        ace_count: u16,
+        sbz2: u16,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const FOLDERID_PROGRAM_DATA: Guid = Guid {
+        data1: 0x62AB_5D82,
+        data2: 0xFDC1,
+        data3: 0x4DC3,
+        data4: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+    };
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> Handle;
@@ -902,6 +1430,22 @@ mod windows_impl {
         fn GetLastError() -> u32;
         fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
         fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
+        fn CreateFileW(
+            path: *const u16,
+            access: u32,
+            share: u32,
+            attributes: *const SecurityAttributes,
+            disposition: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn GetFileInformationByHandle(
+            handle: Handle,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileType(handle: Handle) -> u32;
     }
 
     #[link(name = "advapi32")]
@@ -940,20 +1484,196 @@ mod windows_impl {
             ret_len: *mut u32,
         ) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityInfo(
+            handle: Handle,
+            object_type: i32,
+            security_info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
+        fn GetAce(dacl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
+        fn IsValidAcl(dacl: *mut c_void) -> i32;
+        fn IsValidSid(sid: *mut c_void) -> i32;
+        fn CreateWellKnownSid(
+            kind: i32,
+            domain: *mut c_void,
+            sid: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
     }
 
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+        fn SHGetKnownFolderPath(
+            folder: *const Guid,
+            flags: u32,
+            token: Handle,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(value: *mut c_void);
     }
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn schtasks_exe() -> PathBuf {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-        PathBuf::from(root).join("System32").join("schtasks.exe")
+    fn wide_path(path: &Path) -> Result<Vec<u16>, String> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err("path contains an embedded NUL".to_string());
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn system32_dir() -> Result<PathBuf, String> {
+        let mut buffer = vec![0u16; 260];
+        loop {
+            let length =
+                unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+            if length == 0 {
+                return Err(format!(
+                    "GetSystemDirectoryW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if length < buffer.len() {
+                return Ok(PathBuf::from(OsString::from_wide(&buffer[..length])));
+            }
+            buffer.resize(length + 1, 0);
+        }
+    }
+
+    fn schtasks_exe() -> Result<PathBuf, String> {
+        Ok(system32_dir()?.join("schtasks.exe"))
+    }
+
+    fn program_data_dir() -> Result<PathBuf, String> {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let status = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_PROGRAM_DATA, 0, std::ptr::null_mut(), &mut raw)
+        };
+        if status < 0 || raw.is_null() {
+            if !raw.is_null() {
+                unsafe { CoTaskMemFree(raw.cast()) };
+            }
+            return Err(format!(
+                "SHGetKnownFolderPath(FOLDERID_ProgramData) failed with HRESULT 0x{:08X}",
+                status as u32
+            ));
+        }
+        let mut length = 0usize;
+        unsafe {
+            while *raw.add(length) != 0 {
+                length += 1;
+            }
+        }
+        let path = PathBuf::from(OsString::from_wide(unsafe {
+            std::slice::from_raw_parts(raw, length)
+        }));
+        unsafe { CoTaskMemFree(raw.cast()) };
+        if !path.is_absolute() {
+            return Err(
+                "SHGetKnownFolderPath(FOLDERID_ProgramData) returned a non-absolute path"
+                    .to_string(),
+            );
+        }
+        Ok(path)
+    }
+
+    fn security_descriptor(sddl: &str) -> Result<*mut c_void, String> {
+        let wide = wide(sddl);
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 || descriptor.is_null() {
+            return Err(format!(
+                "cannot build the protected staging security descriptor: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(descriptor)
+    }
+
+    fn sid_matches_well_known(sid: *mut c_void, kind: i32) -> bool {
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return false;
+        }
+        // SECURITY_MAX_SID_SIZE (68 bytes) rounded up to 8-byte words.
+        let mut buffer = [0u64; 9];
+        let mut size = (std::mem::size_of_val(&buffer)) as u32;
+        if unsafe {
+            CreateWellKnownSid(
+                kind,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast::<c_void>(),
+                &mut size,
+            )
+        } == 0
+        {
+            return false;
+        }
+        unsafe { EqualSid(sid, buffer.as_mut_ptr().cast::<c_void>()) != 0 }
+    }
+
+    fn sid_to_string(sid: *mut c_void) -> Option<String> {
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return None;
+        }
+        let mut out: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(sid, &mut out) } == 0 || out.is_null() {
+            return None;
+        }
+        let mut length = 0usize;
+        unsafe {
+            while *out.add(length) != 0 {
+                length += 1;
+            }
+        }
+        let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(out, length) });
+        unsafe { LocalFree(out.cast()) };
+        Some(text)
+    }
+
+    fn sid_is_system_or_admin(sid: *mut c_void) -> bool {
+        sid_matches_well_known(sid, WIN_LOCAL_SYSTEM_SID)
+            || sid_matches_well_known(sid, WIN_BUILTIN_ADMINISTRATORS_SID)
+    }
+
+    fn sid_is_test_trusted(sid: *mut c_void) -> bool {
+        if sid_matches_well_known(sid, WIN_CREATOR_OWNER_RIGHTS_SID) {
+            return true;
+        }
+        match (sid_to_string(sid), current_user_sid()) {
+            (Some(candidate), Some(current)) => candidate.eq_ignore_ascii_case(&current),
+            _ => false,
+        }
     }
 
     fn read_reg_string(key: &str, value: &str) -> Result<Option<String>, String> {
@@ -1095,7 +1815,11 @@ mod windows_impl {
 
     fn run_schtasks_direct(args: &[&str]) -> Result<(bool, String), String> {
         use std::os::windows::process::CommandExt;
-        let output = Command::new(schtasks_exe())
+        let exe = schtasks_exe()?;
+        if !exe.is_file() {
+            return Err("schtasks.exe was not found under System32".to_string());
+        }
+        let output = Command::new(&exe)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1112,33 +1836,56 @@ mod windows_impl {
         Ok((output.status.success(), text.trim().to_string()))
     }
 
-    fn run_schtasks_elevated(args: &[&str]) -> Result<bool, AutostartFailure> {
-        let exe = schtasks_exe();
-        if !exe.is_file() {
+    fn ensure_safe_helper_args(args: &[&str]) -> Result<String, AutostartFailure> {
+        if args.is_empty() {
             return Err(AutostartFailure::new(
                 "AUTOSTART_FAILED",
-                "schtasks.exe was not found under System32",
+                "autostart helper requires a command",
             ));
         }
-        let params = args
-            .iter()
-            .map(|arg| {
-                if arg.contains('"') || arg.contains('\n') || arg.contains('\r') {
-                    Err(AutostartFailure::new(
-                        "AUTOSTART_FAILED",
-                        "schtasks parameter contains unsupported characters",
-                    ))
-                } else if arg.contains(' ') {
-                    Ok(format!("\"{arg}\""))
-                } else {
-                    Ok((*arg).to_string())
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .join(" ");
+        for arg in args {
+            if arg.is_empty()
+                || !arg
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            {
+                return Err(AutostartFailure::new(
+                    "AUTOSTART_FAILED",
+                    "autostart helper argument contains unsupported characters",
+                ));
+            }
+        }
+        Ok(args.join(" "))
+    }
+
+    /// Launches the running executable again through UAC with only the hidden
+    /// helper subcommand and strictly validated arguments. No XML file path,
+    /// task command or arbitrary executable crosses the elevation boundary.
+    fn run_helper_elevated(args: &[&str]) -> Result<(), AutostartFailure> {
+        let exe = std::env::current_exe().map_err(|err| {
+            AutostartFailure::new(
+                "AUTOSTART_FAILED",
+                format!("cannot resolve the running Weir executable: {err}"),
+            )
+        })?;
+        if !std::fs::metadata(&exe).is_ok_and(|metadata| metadata.is_file()) {
+            return Err(AutostartFailure::new(
+                "AUTOSTART_FAILED",
+                "running Weir executable is not an ordinary file",
+            ));
+        }
+        let exe_text = exe.to_string_lossy();
+        if exe_text.contains('"') || exe_text.contains('\n') || exe_text.contains('\r') {
+            return Err(AutostartFailure::new(
+                "AUTOSTART_FAILED",
+                "Weir executable path contains unsupported characters",
+            ));
+        }
+        let parameters = ensure_safe_helper_args(args)?;
+        let parameters = format!("{AUTOSTART_HELPER_FLAG} {parameters}");
         let verb = wide("runas");
-        let file = wide(&exe.to_string_lossy());
-        let params_wide = wide(&params);
+        let file = wide(&exe_text);
+        let params_wide = wide(&parameters);
         let mut info = ShellExecuteInfoW {
             cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
             f_mask: SEE_MASK_NOCLOSEPROCESS,
@@ -1170,13 +1917,13 @@ mod windows_impl {
                 }
                 return Err(AutostartFailure::new(
                     "AUTOSTART_FAILED",
-                    format!("cannot start elevated schtasks.exe (Win32 error {code})"),
+                    format!("cannot start elevated autostart helper (Win32 error {code})"),
                 ));
             }
             if info.h_process.is_null() {
                 return Err(AutostartFailure::new(
                     "AUTOSTART_FAILED",
-                    "elevated schtasks.exe returned no process handle",
+                    "elevated autostart helper returned no process handle",
                 ));
             }
             let wait = WaitForSingleObject(info.h_process, PROCESS_WAIT_MS);
@@ -1184,13 +1931,342 @@ mod windows_impl {
                 CloseHandle(info.h_process);
                 return Err(AutostartFailure::new(
                     "AUTOSTART_FAILED",
-                    "timed out waiting for elevated schtasks.exe",
+                    "timed out waiting for the elevated autostart helper",
                 ));
             }
             let mut exit_code = 1u32;
             GetExitCodeProcess(info.h_process, &mut exit_code);
             CloseHandle(info.h_process);
-            Ok(exit_code == 0)
+            if exit_code == 0 {
+                Ok(())
+            } else {
+                Err(AutostartFailure::new(
+                    "AUTOSTART_FAILED",
+                    format!("elevated autostart helper failed with exit code {exit_code}"),
+                ))
+            }
+        }
+    }
+
+    fn validate_protected_security(
+        handle: Handle,
+        label: &str,
+        allow_test_owner_or_rights: bool,
+    ) -> Result<(), String> {
+        let mut owner: *mut c_void = std::ptr::null_mut();
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 || descriptor.is_null() || owner.is_null() {
+            if !descriptor.is_null() {
+                unsafe { LocalFree(descriptor) };
+            }
+            return Err(format!(
+                "cannot inspect {label} security descriptor: Windows error {status}"
+            ));
+        }
+        let result =
+            validate_security_parts(owner, dacl, descriptor, label, allow_test_owner_or_rights);
+        unsafe { LocalFree(descriptor) };
+        result
+    }
+
+    fn validate_security_parts(
+        owner: *mut c_void,
+        dacl: *mut c_void,
+        descriptor: *mut c_void,
+        label: &str,
+        allow_test_owner_or_rights: bool,
+    ) -> Result<(), String> {
+        if owner.is_null() || unsafe { IsValidSid(owner) } == 0 {
+            return Err(format!("{label} has an invalid owner SID"));
+        }
+        let owner_trusted = sid_is_system_or_admin(owner)
+            || (allow_test_owner_or_rights && sid_is_test_trusted(owner));
+        if !owner_trusted {
+            return Err(format!(
+                "{label} is owned by an account other than SYSTEM or Administrators"
+            ));
+        }
+        if dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+            return Err(format!("{label} has no valid DACL"));
+        }
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
+            || control & SE_DACL_PROTECTED == 0
+            || control & SE_DACL_PRESENT == 0
+        {
+            return Err(format!("{label} does not have a protected DACL"));
+        }
+        let ace_count = unsafe { (*dacl.cast::<AclHeader>()).ace_count } as u32;
+        for index in 0..ace_count {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+                return Err(format!("{label} has an unreadable DACL"));
+            }
+            let header = unsafe { &*ace.cast::<AceHeader>() };
+            if header.ace_flags & INHERIT_ONLY_ACE_FLAG != 0 {
+                continue;
+            }
+            match header.ace_type {
+                ACCESS_DENIED_ACE_TYPE => continue,
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    let ace_size = usize::from(header.ace_size);
+                    if ace_size < 16 {
+                        return Err(format!("{label} DACL contains a truncated ACE"));
+                    }
+                    let sid = unsafe { ace.cast::<u8>().add(8).cast::<c_void>() };
+                    if unsafe { IsValidSid(sid) } == 0 {
+                        return Err(format!("{label} DACL contains an invalid SID"));
+                    }
+                    let sub_authorities = unsafe { *sid.cast::<u8>().add(1) } as usize;
+                    let sid_size = 8 + 4 * sub_authorities;
+                    if sid_size > ace_size - 8 {
+                        return Err(format!("{label} DACL contains an out-of-bounds SID"));
+                    }
+                    let sid_trusted = sid_is_system_or_admin(sid)
+                        || (allow_test_owner_or_rights && sid_is_test_trusted(sid));
+                    if !sid_trusted {
+                        return Err(format!(
+                            "{label} DACL grants access to an untrusted principal"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "{label} DACL carries an ACE type that cannot be verified"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_protected_path(path: &Path, directory: bool, label: &str) -> Result<Handle, String> {
+        let wide = wide_path(path)?;
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT
+            | if directory {
+                FILE_FLAG_BACKUP_SEMANTICS
+            } else {
+                FILE_ATTRIBUTE_NORMAL
+            };
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "cannot open {label} {path:?}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut information = ByHandleFileInformation::default();
+        let ordinary = unsafe { GetFileInformationByHandle(handle, &mut information) } != 0
+            && information.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && (information.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0) == directory
+            && unsafe { GetFileType(handle) } == FILE_TYPE_DISK;
+        if !ordinary {
+            unsafe { CloseHandle(handle) };
+            return Err(format!(
+                "{label} {path:?} is not an ordinary file system entry"
+            ));
+        }
+        if let Err(error) = validate_protected_security(handle, label, cfg!(test)) {
+            unsafe { CloseHandle(handle) };
+            return Err(error);
+        }
+        Ok(handle)
+    }
+
+    fn ensure_protected_directory(path: &Path) -> Result<(), String> {
+        let descriptor = security_descriptor(PROTECTED_STAGING_DIR_SDDL)?;
+        let attributes = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: descriptor,
+            b_inherit_handle: 0,
+        };
+        let wide = wide_path(path)?;
+        let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
+        let error = std::io::Error::last_os_error();
+        unsafe { LocalFree(descriptor) };
+        if created == 0 && error.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
+            return Err(format!(
+                "cannot create protected staging directory {path:?}: {error}"
+            ));
+        }
+        let handle = open_protected_path(path, true, "protected staging directory")?;
+        unsafe { CloseHandle(handle) };
+        Ok(())
+    }
+
+    struct StagingRun {
+        directory: PathBuf,
+        file: PathBuf,
+    }
+
+    impl Drop for StagingRun {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
+
+    fn write_protected_staging_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let descriptor = security_descriptor(PROTECTED_STAGING_FILE_SDDL)?;
+        let attributes = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: descriptor,
+            b_inherit_handle: 0,
+        };
+        let wide = wide_path(path)?;
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE | READ_CONTROL,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        let error = std::io::Error::last_os_error();
+        unsafe { LocalFree(descriptor) };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "cannot create protected task XML {path:?}: {error}"
+            ));
+        }
+        let validation = validate_protected_security(handle, "task XML file", cfg!(test));
+        if let Err(error) = validation {
+            unsafe { CloseHandle(handle) };
+            return Err(error);
+        }
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
+        file.write_all(bytes)
+            .map_err(|err| format!("cannot write task XML {path:?}: {err}"))?;
+        file.sync_all()
+            .map_err(|err| format!("cannot flush task XML {path:?}: {err}"))
+    }
+
+    impl StagingRun {
+        fn create(bytes: &[u8]) -> Result<Self, String> {
+            let root = program_data_dir()?.join(STAGING_ROOT_DIR_NAME);
+            ensure_protected_directory(&root)?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0);
+            let mut created = None;
+            for attempt in 0..32u32 {
+                let candidate = root.join(format!("run-{}-{stamp}-{attempt}", std::process::id()));
+                let descriptor = security_descriptor(PROTECTED_STAGING_DIR_SDDL)?;
+                let attributes = SecurityAttributes {
+                    n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                    lp_security_descriptor: descriptor,
+                    b_inherit_handle: 0,
+                };
+                let wide = wide_path(&candidate)?;
+                let result = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
+                let error = std::io::Error::last_os_error();
+                unsafe { LocalFree(descriptor) };
+                if result != 0 {
+                    created = Some(candidate);
+                    break;
+                }
+                if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
+                    return Err(format!(
+                        "cannot create protected autostart staging directory {candidate:?}: {error}"
+                    ));
+                }
+            }
+            let directory = created.ok_or_else(|| {
+                "could not allocate a unique autostart staging directory".to_string()
+            })?;
+            let handle = match open_protected_path(&directory, true, "autostart staging directory")
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let _ = std::fs::remove_dir(&directory);
+                    return Err(error);
+                }
+            };
+            unsafe { CloseHandle(handle) };
+            let file = directory.join("task.xml");
+            if let Err(error) = write_protected_staging_file(&file, bytes) {
+                let _ = std::fs::remove_file(&file);
+                let _ = std::fs::remove_dir(&directory);
+                return Err(error);
+            }
+            Ok(Self { directory, file })
+        }
+    }
+
+    fn register_task_protected(bytes: &[u8]) -> Result<(), String> {
+        let staging = StagingRun::create(bytes)?;
+        let path_text = staging.file.to_string_lossy().into_owned();
+        if path_text.contains('"') || path_text.contains('\n') || path_text.contains('\r') {
+            return Err("autostart staging path contains unsupported characters".to_string());
+        }
+        let path_arg = path_text.as_str();
+        let outcome = run_schtasks_direct(&[
+            "/Create",
+            "/TN",
+            AUTOSTART_TASK_NAME,
+            "/XML",
+            path_arg,
+            "/F",
+        ]);
+        drop(staging);
+        let (ok, text) = outcome?;
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("schtasks /Create failed: {text}"))
+        }
+    }
+
+    pub fn helper_register(sid: &str) -> Result<(), String> {
+        if !is_process_elevated() {
+            return Err("autostart helper requires an elevated process token".to_string());
+        }
+        validate_sid(sid)?;
+        let current = std::env::current_exe()
+            .map_err(|err| format!("cannot resolve the helper executable: {err}"))?;
+        let target = elevated_target_exe(&current)?;
+        let xml = task_xml(&target, sid)?;
+        let bytes = encode_task_xml(&xml);
+        register_task_protected(&bytes)
+    }
+
+    pub fn helper_remove() -> Result<(), String> {
+        if !is_process_elevated() {
+            return Err("autostart helper requires an elevated process token".to_string());
+        }
+        let (ok, text) = run_schtasks_direct(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])?;
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("schtasks /Delete failed: {text}"))
         }
     }
 
@@ -1257,25 +2333,16 @@ mod windows_impl {
         }
     }
 
-    fn temp_xml_path() -> Result<PathBuf, String> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("weir-autostart-{}-{stamp}.xml", std::process::id()));
-        if path.to_string_lossy().contains('"') {
-            return Err("temporary directory path contains an unsupported quote".to_string());
-        }
-        Ok(path)
-    }
-
     /// Real Windows backend.
     ///
-    /// `elevate = true` (shell UI) elevates only the `schtasks.exe` task
-    /// registration/removal call through a standard UAC consent; the launched
-    /// Weir instance still runs with the user's normal token. `elevate = false`
-    /// (CLI) never pops UAC and returns a clear elevation error instead.
+    /// `elevate = true` (shell UI) relaunches the running executable through a
+    /// one-time UAC consent with the hidden helper subcommand. The helper
+    /// derives the target `Weir.exe` from its own `current_exe()`, builds the
+    /// task XML in memory, stages it under a SYSTEM/Administrators-only
+    /// ProgramData directory, calls the real System32 `schtasks.exe` and cleans
+    /// up immediately. The launched Weir instance still runs with the user's
+    /// normal token (`LeastPrivilege`). `elevate = false` (CLI) never pops UAC
+    /// and returns a clear elevation error instead.
     pub struct SystemBackend {
         pub elevate: bool,
     }
@@ -1309,63 +2376,63 @@ mod windows_impl {
         }
 
         fn register_task(&self, xml: &str) -> Result<(), AutostartFailure> {
-            let path = temp_xml_path().map_err(AutostartFailure::from_backend)?;
-            let bytes = encode_task_xml(xml);
-            std::fs::write(&path, bytes).map_err(|err| {
-                AutostartFailure::new("AUTOSTART_FAILED", format!("cannot write task XML: {err}"))
+            let current = std::env::current_exe().map_err(|err| {
+                AutostartFailure::new(
+                    "AUTOSTART_FAILED",
+                    format!("cannot resolve the running Weir executable: {err}"),
+                )
             })?;
-            let path_text = path.to_string_lossy().to_string();
-            let args = [
-                "/Create",
-                "/TN",
-                AUTOSTART_TASK_NAME,
-                "/XML",
-                path_text.as_str(),
-                "/F",
-            ];
-            let outcome = if self.elevate {
-                run_schtasks_elevated(&args).map(|ok| (ok, String::new()))
-            } else {
-                run_schtasks_direct(&args).map_err(AutostartFailure::from_backend)
-            };
-            let _ = std::fs::remove_file(&path);
-            let (ok, text) = outcome?;
-            if ok {
-                Ok(())
-            } else if !self.elevate && !is_process_elevated() {
-                Err(AutostartFailure::new(
+            let target = elevated_target_exe(&current).map_err(AutostartFailure::from_backend)?;
+            let sid = current_user_sid().ok_or_else(|| {
+                AutostartFailure::new(
+                    "AUTOSTART_FAILED",
+                    weir_text!(
+                        "无法读取当前用户 SID，不能注册极速自启",
+                        "Cannot read the current user SID; fast autostart was not registered"
+                    ),
+                )
+            })?;
+            let expected = task_xml(&target, &sid).map_err(AutostartFailure::from_backend)?;
+            if xml != expected.as_str() {
+                return Err(AutostartFailure::new(
+                    "AUTOSTART_FAILED",
+                    "scheduled task definition does not match the installed Weir target",
+                ));
+            }
+            if self.elevate {
+                return run_helper_elevated(&["register", &sid]);
+            }
+            if !is_process_elevated() {
+                return Err(AutostartFailure::new(
                     "AUTOSTART_ELEVATION_REQUIRED",
                     weir_text!(
                         "注册极速自启（计划任务 WeirAutoStart）需要管理员权限：请在 Weir 设置中切换，或以管理员身份重新运行该命令",
                         "Registering fast autostart (scheduled task WeirAutoStart) requires administrator rights: switch it in Weir Settings or rerun this command from an elevated prompt"
                     ),
-                ))
-            } else {
-                Err(AutostartFailure::new(
-                    "AUTOSTART_FAILED",
-                    format!("schtasks /Create failed: {text}"),
-                ))
+                ));
             }
+            let bytes = encode_task_xml(&expected);
+            register_task_protected(&bytes)
+                .map_err(|err| AutostartFailure::new("AUTOSTART_FAILED", err))
         }
 
         fn delete_task(&self) -> Result<(), AutostartFailure> {
-            let args = ["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"];
-            let outcome = if self.elevate {
-                run_schtasks_elevated(&args).map(|ok| (ok, String::new()))
-            } else {
-                run_schtasks_direct(&args).map_err(AutostartFailure::from_backend)
-            };
-            let (ok, text) = outcome?;
-            if ok {
-                Ok(())
-            } else if !self.elevate && !is_process_elevated() {
-                Err(AutostartFailure::new(
+            if self.elevate {
+                return run_helper_elevated(&["remove"]);
+            }
+            if !is_process_elevated() {
+                return Err(AutostartFailure::new(
                     "AUTOSTART_ELEVATION_REQUIRED",
                     weir_text!(
                         "移除极速自启（计划任务 WeirAutoStart）需要管理员权限：请在 Weir 设置中切换，或以管理员身份重新运行该命令",
                         "Removing fast autostart (scheduled task WeirAutoStart) requires administrator rights: switch it in Weir Settings or rerun this command from an elevated prompt"
                     ),
-                ))
+                ));
+            }
+            let (ok, text) = run_schtasks_direct(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+                .map_err(AutostartFailure::from_backend)?;
+            if ok {
+                Ok(())
             } else {
                 Err(AutostartFailure::new(
                     "AUTOSTART_FAILED",
@@ -1376,6 +2443,147 @@ mod windows_impl {
 
         fn current_user_sid(&self) -> Option<String> {
             current_user_sid()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn temp_label(tag: &str) -> String {
+            format!(
+                "weir-autostart-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|value| value.as_nanos())
+                    .unwrap_or(0)
+            )
+        }
+
+        #[test]
+        fn protected_directory_creation_and_validation_use_restricted_dacl() -> Result<(), String> {
+            let user_sid =
+                current_user_sid().ok_or_else(|| "current user SID unavailable".to_string())?;
+            if user_sid.eq_ignore_ascii_case("S-1-5-18") {
+                // Running as SYSTEM cannot create a non-privileged owner for this test.
+                return Ok(());
+            }
+            let path = std::env::temp_dir().join(temp_label("acl-dir"));
+            // Use a test-only descriptor that pins a non-privileged owner and keeps
+            // owner rights so cleanup works, while proving the protected-DACL verifier.
+            let test_sddl =
+                format!("O:{user_sid}D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+            let descriptor = security_descriptor(&test_sddl)?;
+            let attributes = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: descriptor,
+                b_inherit_handle: 0,
+            };
+            let wide = wide_path(&path)?;
+            let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
+            unsafe { LocalFree(descriptor) };
+            if created == 0 {
+                return Err(format!(
+                    "cannot create test directory: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let result = (|| -> Result<(), String> {
+                let handle = open_protected_path(&path, true, "test directory")?;
+                let strict = validate_protected_security(handle, "test directory", false);
+                let relaxed = validate_protected_security(handle, "test directory", true);
+                unsafe { CloseHandle(handle) };
+                if strict.is_ok() {
+                    return Err("non-SYSTEM/Administrators owner must be rejected".to_string());
+                }
+                relaxed
+            })();
+            let _ = std::fs::remove_dir(&path);
+            result
+        }
+
+        #[test]
+        fn permissive_directory_entries_are_rejected() -> Result<(), String> {
+            let path = std::env::temp_dir().join(temp_label("acl-bad-dir"));
+            let descriptor =
+                security_descriptor("D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
+            let attributes = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: descriptor,
+                b_inherit_handle: 0,
+            };
+            let wide = wide_path(&path)?;
+            let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
+            let error = std::io::Error::last_os_error();
+            unsafe { LocalFree(descriptor) };
+            if created == 0 {
+                return Err(format!("cannot create permissive test directory: {error}"));
+            }
+            let result = match open_protected_path(&path, true, "permissive directory") {
+                Ok(handle) => {
+                    unsafe { CloseHandle(handle) };
+                    Err("permissive directory DACL must be rejected".to_string())
+                }
+                Err(_) => Ok(()),
+            };
+            let _ = std::fs::remove_dir(&path);
+            result
+        }
+
+        #[test]
+        fn staging_guard_removes_staged_file_and_run_directory() -> Result<(), String> {
+            let base = std::env::temp_dir().join(temp_label("staging"));
+            std::fs::create_dir(&base).map_err(|err| err.to_string())?;
+            let run = base.join("run");
+            let descriptor =
+                security_descriptor("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
+            let attributes = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: descriptor,
+                b_inherit_handle: 0,
+            };
+            let wide = wide_path(&run)?;
+            let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
+            let error = std::io::Error::last_os_error();
+            unsafe { LocalFree(descriptor) };
+            if created == 0 {
+                let _ = std::fs::remove_dir(&base);
+                return Err(format!("cannot create staging test directory: {error}"));
+            }
+            let file = run.join("task.xml");
+            std::fs::write(&file, b"staged").map_err(|err| err.to_string())?;
+            let staging = StagingRun {
+                directory: run.clone(),
+                file: file.clone(),
+            };
+            drop(staging);
+            let cleaned = !file.exists() && !run.exists();
+            let _ = std::fs::remove_dir(&base);
+            if cleaned {
+                Ok(())
+            } else {
+                Err("staging cleanup left files behind".to_string())
+            }
+        }
+
+        #[test]
+        fn system32_schtasks_path_ignores_system_root_environment() -> Result<(), String> {
+            let path = schtasks_exe()?;
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default();
+            if !name.eq_ignore_ascii_case("schtasks.exe") {
+                return Err(format!("unexpected schtasks path {path:?}"));
+            }
+            let system_dir = system32_dir()?;
+            if path.parent() != Some(system_dir.as_path()) {
+                return Err(format!(
+                    "schtasks must resolve under GetSystemDirectoryW, got {path:?}"
+                ));
+            }
+            Ok(())
         }
     }
 }

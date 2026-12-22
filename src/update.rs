@@ -110,11 +110,73 @@ fn wait_for_update_tick(observed_generation: u64, timeout: Duration) -> u64 {
     *generation
 }
 
+const DEFAULT_UPDATE_START_DELAY_SECS: u64 = 8;
+const DEFAULT_UPDATE_INTERVAL_SECS: u64 = 4 * 60 * 60;
+
+#[cfg(any(debug_assertions, test))]
 fn env_secs(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
+    secs_from_override(std::env::var(name).ok().as_deref(), default)
+}
+
+#[cfg(any(debug_assertions, test))]
+fn secs_from_override(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(default)
+}
+
+/// Start delay: debug/test builds may shorten it via env, release builds
+/// strictly use the compiled default.
+#[cfg(any(debug_assertions, test))]
+fn update_start_delay() -> Duration {
+    Duration::from_secs(env_secs(
+        "WEIR_UPDATE_START_DELAY_SECS",
+        DEFAULT_UPDATE_START_DELAY_SECS,
+    ))
+}
+
+#[cfg(not(any(debug_assertions, test)))]
+fn update_start_delay() -> Duration {
+    Duration::from_secs(DEFAULT_UPDATE_START_DELAY_SECS)
+}
+
+/// Check interval: debug/test builds may override it via env, release builds
+/// strictly use the compiled default.
+#[cfg(any(debug_assertions, test))]
+fn update_interval() -> Duration {
+    Duration::from_secs(env_secs("WEIR_UPDATE_INTERVAL_SECS", DEFAULT_UPDATE_INTERVAL_SECS).max(1))
+}
+
+#[cfg(not(any(debug_assertions, test)))]
+fn update_interval() -> Duration {
+    Duration::from_secs(DEFAULT_UPDATE_INTERVAL_SECS)
+}
+
+/// Debug/test-only update mode override; release builds always use the
+/// persisted user setting.
+#[cfg(any(debug_assertions, test))]
+fn update_mode_override() -> Option<UpdateMode> {
+    std::env::var("WEIR_UPDATE_MODE")
+        .ok()
+        .map(|value| UpdateMode::parse(&value))
+}
+
+#[cfg(not(any(debug_assertions, test)))]
+fn update_mode_override() -> Option<UpdateMode> {
+    None
+}
+
+/// Debug/test-only update track override; release builds always resolve the
+/// persisted channel (including its explicit marker) against compiled defaults.
+#[cfg(any(debug_assertions, test))]
+fn update_track_override() -> Option<UpdateTrack> {
+    std::env::var("WEIR_UPDATE_TRACK")
+        .ok()
+        .map(|value| UpdateTrack::parse(&value))
+}
+
+#[cfg(not(any(debug_assertions, test)))]
+fn update_track_override() -> Option<UpdateTrack> {
+    None
 }
 
 pub fn spawn_update_loop(
@@ -126,9 +188,9 @@ pub fn spawn_update_loop(
     std::thread::Builder::new()
         .name("weir-updater".into())
         .spawn(move || {
-            let start_delay = env_secs("WEIR_UPDATE_START_DELAY_SECS", 8);
-            let interval = env_secs("WEIR_UPDATE_INTERVAL_SECS", 4 * 60 * 60).max(1);
-            let mut wait_for = Duration::from_secs(start_delay);
+            let start_delay = update_start_delay();
+            let interval = update_interval();
+            let mut wait_for = start_delay;
             let mut observed_generation = update_wake_generation();
             let mut engine: Option<UpdateEngine> = None;
             loop {
@@ -150,12 +212,8 @@ pub fn spawn_update_loop(
                     continue;
                 };
                 let prefs = read_prefs(&home);
-                let mode = std::env::var("WEIR_UPDATE_MODE")
-                    .map(|v| UpdateMode::parse(&v))
-                    .unwrap_or_else(|_| UpdateMode::parse(&prefs.0));
-                let track = std::env::var("WEIR_UPDATE_TRACK")
-                    .map(|v| UpdateTrack::parse(&v))
-                    .unwrap_or_else(|_| resolve_update_track(Some(&prefs.1), Some(&prefs.2)));
+                let mode = resolve_effective_mode(update_mode_override(), &prefs);
+                let track = resolve_effective_track(update_track_override(), &prefs);
                 let proxy_port = read_proxy_port(&home);
                 // Auto mode uses the healthy local proxy when present; the engine
                 // itself falls back to a direct request if the proxy fails.
@@ -217,14 +275,21 @@ pub fn spawn_update_loop(
                         });
                     }
                 }
-                wait_for = Duration::from_secs(interval);
+                wait_for = interval;
             }
         })
         .ok();
     rx
 }
 
-fn read_prefs(home: &std::path::Path) -> (String, String, String) {
+struct SavedUpdatePrefs {
+    update_mode: String,
+    update_channel: String,
+    update_track: String,
+    update_channel_explicit: bool,
+}
+
+fn read_prefs(home: &std::path::Path) -> SavedUpdatePrefs {
     let value: Option<Value> = std::fs::read(home.join("settings.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -236,20 +301,53 @@ fn read_prefs(home: &std::path::Path) -> (String, String, String) {
             .unwrap_or(default)
             .to_string()
     };
-    (
-        field("update_mode", "auto"),
-        field("update_channel", ""),
-        field("update_track", ""),
-    )
+    let update_channel_explicit = value
+        .as_ref()
+        .and_then(|v| v.get("update_channel_explicit"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    SavedUpdatePrefs {
+        update_mode: field("update_mode", "auto"),
+        update_channel: field("update_channel", ""),
+        update_track: field("update_track", ""),
+        update_channel_explicit,
+    }
+}
+
+fn resolve_effective_mode(
+    override_mode: Option<UpdateMode>,
+    prefs: &SavedUpdatePrefs,
+) -> UpdateMode {
+    override_mode.unwrap_or_else(|| UpdateMode::parse(&prefs.update_mode))
+}
+
+fn resolve_effective_track(
+    override_track: Option<UpdateTrack>,
+    prefs: &SavedUpdatePrefs,
+) -> UpdateTrack {
+    override_track.unwrap_or_else(|| {
+        resolve_update_track(
+            Some(&prefs.update_channel),
+            Some(&prefs.update_track),
+            prefs.update_channel_explicit,
+        )
+    })
 }
 
 /// Resolves the update track from `update_channel` (preferred) with a
 /// backward-compatible fallback to the legacy v0.2.0 `update_track` field.
-fn resolve_update_track(channel: Option<&str>, legacy_track: Option<&str>) -> UpdateTrack {
+/// Without the explicit-selection marker, a `stable` value is treated as the
+/// legacy auto-written default and follows the build's default channel.
+fn resolve_update_track(
+    channel: Option<&str>,
+    legacy_track: Option<&str>,
+    channel_explicit: bool,
+) -> UpdateTrack {
     resolve_update_track_for_build(
         channel,
         legacy_track,
         weir_contract::build_info::BUILD_CHANNEL,
+        channel_explicit,
     )
 }
 
@@ -257,21 +355,26 @@ fn resolve_update_track_for_build(
     channel: Option<&str>,
     legacy_track: Option<&str>,
     build_channel: &str,
+    channel_explicit: bool,
 ) -> UpdateTrack {
-    match channel.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => crate::prefs::UpdateChannel::parse(value).as_track(),
+    let default_channel = crate::prefs::default_update_channel_for(build_channel);
+    let channel = channel.map(str::trim).filter(|value| !value.is_empty());
+    let effective = match channel {
+        Some(value) if channel_explicit => value,
+        Some(value) => match crate::prefs::UpdateChannel::parse(value) {
+            crate::prefs::UpdateChannel::Preview => "preview",
+            crate::prefs::UpdateChannel::Stable => default_channel,
+        },
         None => match legacy_track
             .map(str::trim)
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("nightly") | Some("preview") => UpdateTrack::Nightly,
-            _ => crate::prefs::UpdateChannel::parse(crate::prefs::default_update_channel_for(
-                build_channel,
-            ))
-            .as_track(),
+            Some("nightly") | Some("preview") => "preview",
+            _ => default_channel,
         },
-    }
+    };
+    crate::prefs::UpdateChannel::parse(effective).as_track()
 }
 
 fn read_proxy_port(home: &std::path::Path) -> Option<u16> {
@@ -407,9 +510,7 @@ impl WeirApp {
         let exe = std::env::current_exe().unwrap_or_default();
         let version = weir_contract::build_info::DISPLAY_VERSION;
         let prefs = read_prefs(&home);
-        let saved_mode = std::env::var("WEIR_UPDATE_MODE")
-            .map(|value| UpdateMode::parse(&value))
-            .unwrap_or_else(|_| UpdateMode::parse(&prefs.0));
+        let saved_mode = resolve_effective_mode(update_mode_override(), &prefs);
         // A manual check must still work when automatic updates are off; it
         // stays in notify mode in that case instead of silently staging.
         let mode = if saved_mode == UpdateMode::Off {
@@ -417,9 +518,7 @@ impl WeirApp {
         } else {
             saved_mode
         };
-        let track = std::env::var("WEIR_UPDATE_TRACK")
-            .map(|value| UpdateTrack::parse(&value))
-            .unwrap_or_else(|_| resolve_update_track(Some(&prefs.1), Some(&prefs.2)));
+        let track = resolve_effective_track(update_track_override(), &prefs);
         let proxy_port = read_proxy_port(&home);
 
         cx.spawn_in(window, async move |this, cx| {
@@ -652,11 +751,12 @@ impl WeirApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        mock_update_outcome_view, resolve_update_track, resolve_update_track_for_build,
-        update_outcome_view,
+        SavedUpdatePrefs, mock_update_outcome_view, read_prefs, resolve_effective_mode,
+        resolve_effective_track, resolve_update_track, resolve_update_track_for_build,
+        secs_from_override, update_outcome_view,
     };
     use weir_contract::weir_text;
-    use weir_updater::{CheckOutcome, UpdateTrack};
+    use weir_updater::{CheckOutcome, UpdateMode, UpdateTrack};
 
     #[test]
     fn manual_update_outcomes_map_to_localized_status_and_capsules() {
@@ -713,51 +813,142 @@ mod tests {
     #[test]
     fn update_channel_isolates_stable_and_preview_tracks() {
         assert_eq!(
-            resolve_update_track(Some("stable"), Some("nightly")),
+            resolve_update_track(Some("stable"), Some("nightly"), true),
             UpdateTrack::Stable
         );
         assert_eq!(
-            resolve_update_track(Some("preview"), Some("stable")),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(resolve_update_track(Some(""), None), UpdateTrack::Stable);
-        assert_eq!(
-            resolve_update_track(None, Some("nightly")),
+            resolve_update_track(Some("preview"), Some("stable"), true),
             UpdateTrack::Nightly
         );
         assert_eq!(
-            resolve_update_track(None, Some("stable")),
+            resolve_update_track(Some(""), None, false),
             UpdateTrack::Stable
         );
-        assert_eq!(resolve_update_track(None, None), UpdateTrack::Stable);
+        assert_eq!(
+            resolve_update_track(None, Some("nightly"), false),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            resolve_update_track(None, Some("stable"), false),
+            UpdateTrack::Stable
+        );
+        assert_eq!(resolve_update_track(None, None, false), UpdateTrack::Stable);
+        assert_eq!(
+            resolve_update_track(Some("stable"), None, false),
+            UpdateTrack::Stable
+        );
     }
 
     #[test]
     fn preview_build_track_resolution_defaults_to_nightly_but_honors_explicit_stable() {
         assert_eq!(
-            resolve_update_track_for_build(None, None, "preview"),
+            resolve_update_track_for_build(None, None, "preview", false),
             UpdateTrack::Nightly
         );
         assert_eq!(
-            resolve_update_track_for_build(None, Some("stable"), "preview"),
+            resolve_update_track_for_build(None, Some("stable"), "preview", false),
             UpdateTrack::Nightly
         );
         assert_eq!(
-            resolve_update_track_for_build(None, Some("nightly"), "preview"),
+            resolve_update_track_for_build(None, Some("nightly"), "preview", false),
             UpdateTrack::Nightly
         );
         assert_eq!(
-            resolve_update_track_for_build(Some("stable"), Some("nightly"), "preview"),
+            resolve_update_track_for_build(Some("stable"), Some("stable"), "preview", false),
+            UpdateTrack::Nightly,
+            "legacy auto-written stable without the explicit marker follows the preview default"
+        );
+        assert_eq!(
+            resolve_update_track_for_build(Some("stable"), Some("nightly"), "preview", false),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            resolve_update_track_for_build(Some("stable"), Some("nightly"), "preview", true),
             UpdateTrack::Stable
         );
         assert_eq!(
-            resolve_update_track_for_build(Some("preview"), Some("stable"), "stable"),
+            resolve_update_track_for_build(Some("stable"), Some("stable"), "preview", true),
+            UpdateTrack::Stable,
+            "explicit stable selection is preserved on preview builds"
+        );
+        assert_eq!(
+            resolve_update_track_for_build(Some("preview"), Some("stable"), "stable", true),
             UpdateTrack::Nightly
         );
         assert_eq!(
-            resolve_update_track_for_build(None, None, "stable"),
+            resolve_update_track_for_build(Some("preview"), Some("stable"), "stable", false),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            resolve_update_track_for_build(None, None, "stable", false),
             UpdateTrack::Stable
         );
+        assert_eq!(
+            resolve_update_track_for_build(Some("stable"), Some("stable"), "stable", false),
+            UpdateTrack::Stable
+        );
+    }
+
+    #[test]
+    fn read_prefs_reads_update_mode_channel_and_explicit_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-update-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = read_prefs(&dir);
+        assert_eq!(prefs.update_mode, "auto");
+        assert_eq!(prefs.update_channel, "");
+        assert_eq!(prefs.update_track, "");
+        assert!(!prefs.update_channel_explicit);
+
+        std::fs::write(
+            dir.join("settings.json"),
+            br#"{"update_mode":"notify","update_channel":"stable","update_track":"stable","update_channel_explicit":true}"#,
+        )
+        .unwrap();
+        let prefs = read_prefs(&dir);
+        assert_eq!(prefs.update_mode, "notify");
+        assert_eq!(prefs.update_channel, "stable");
+        assert_eq!(prefs.update_track, "stable");
+        assert!(prefs.update_channel_explicit);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_overrides_are_optional_and_release_path_uses_persisted_settings() {
+        let prefs = SavedUpdatePrefs {
+            update_mode: "off".into(),
+            update_channel: "preview".into(),
+            update_track: "nightly".into(),
+            update_channel_explicit: true,
+        };
+        // Release builds pass no override: persisted mode and channel win.
+        assert_eq!(resolve_effective_mode(None, &prefs), UpdateMode::Off);
+        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Nightly);
+        // Debug/test overrides win when present.
+        assert_eq!(
+            resolve_effective_mode(Some(UpdateMode::Notify), &prefs),
+            UpdateMode::Notify
+        );
+        assert_eq!(
+            resolve_effective_track(Some(UpdateTrack::Stable), &prefs),
+            UpdateTrack::Stable
+        );
+    }
+
+    #[test]
+    fn secs_override_parses_valid_values_and_falls_back_to_default() {
+        assert_eq!(secs_from_override(Some("1"), 8), 1);
+        assert_eq!(secs_from_override(Some(" 3600 "), 8), 3600);
+        assert_eq!(secs_from_override(Some(""), 8), 8);
+        assert_eq!(secs_from_override(Some("abc"), 8), 8);
+        assert_eq!(secs_from_override(Some("-5"), 8), 8);
+        assert_eq!(secs_from_override(None, 8), 8);
     }
 
     #[test]

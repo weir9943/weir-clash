@@ -109,6 +109,11 @@ pub struct StoredPrefs {
     /// `stable` (default) | `preview` (explicit opt-in to prerelease builds).
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
+    /// True only when the user explicitly selected an update channel. Legacy
+    /// or auto-written defaults leave it false so preview builds can migrate
+    /// the old auto-written `stable` default to `preview`.
+    #[serde(default)]
+    pub update_channel_explicit: bool,
     #[serde(default)]
     pub agent_control: AgentControl,
     /// Dev/non-stable builds only: controls the bottom-right `!` feedback entry.
@@ -144,6 +149,7 @@ impl Default for StoredPrefs {
             update_track: default_update_track(),
             autostart_mode: default_autostart_mode(),
             update_channel: default_update_channel(),
+            update_channel_explicit: false,
             agent_control: AgentControl::ReadOnly,
             show_dev_bug_button: true,
             onboarding_skipped: false,
@@ -210,20 +216,27 @@ impl StoredPrefs {
                 default_autostart_mode()
             };
         }
-        if value
-            .get("update_channel")
-            .and_then(|v| v.as_str())
-            .is_none()
-        {
-            prefs.update_channel = if matches!(
-                prefs.update_track.trim().to_ascii_lowercase().as_str(),
-                "nightly" | "preview"
-            ) {
-                "preview".to_string()
-            } else {
-                default_update_channel_for(build_channel).to_string()
-            };
-        }
+        let raw_channel = value.get("update_channel").and_then(|v| v.as_str());
+        let explicit = value
+            .get("update_channel_explicit")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        prefs.update_channel_explicit = explicit;
+        let default_channel = default_update_channel_for(build_channel);
+        let legacy_preview = matches!(
+            prefs.update_track.trim().to_ascii_lowercase().as_str(),
+            "nightly" | "preview"
+        );
+        prefs.update_channel = match raw_channel.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) if explicit => UpdateChannel::parse(raw).as_str().to_string(),
+            Some(raw) => match UpdateChannel::parse(raw) {
+                UpdateChannel::Preview => "preview".to_string(),
+                UpdateChannel::Stable => default_channel.to_string(),
+            },
+            None if explicit => default_channel.to_string(),
+            None if legacy_preview => "preview".to_string(),
+            None => default_channel.to_string(),
+        };
         prefs.normalize();
         Some(prefs)
     }
@@ -375,6 +388,7 @@ mod tests {
             .expect("preview fresh settings");
         assert_eq!(fresh.effective_update_channel(), UpdateChannel::Preview);
         assert_eq!(fresh.update_track, "nightly");
+        assert!(!fresh.update_channel_explicit);
 
         let legacy_default =
             StoredPrefs::from_json_bytes_with_build(br#"{"update_track":"stable"}"#, "preview")
@@ -384,9 +398,10 @@ mod tests {
             UpdateChannel::Preview,
             "missing update_channel on a preview build follows the preview default"
         );
+        assert!(!legacy_default.update_channel_explicit);
 
         let explicit_stable = StoredPrefs::from_json_bytes_with_build(
-            br#"{"update_channel":"stable","update_track":"stable"}"#,
+            br#"{"update_channel":"stable","update_track":"stable","update_channel_explicit":true}"#,
             "preview",
         )
         .expect("explicit stable settings");
@@ -395,6 +410,7 @@ mod tests {
             UpdateChannel::Stable
         );
         assert_eq!(explicit_stable.update_track, "stable");
+        assert!(explicit_stable.update_channel_explicit);
 
         let explicit_preview =
             StoredPrefs::from_json_bytes_with_build(br#"{"update_channel":"preview"}"#, "stable")
@@ -403,6 +419,99 @@ mod tests {
             explicit_preview.effective_update_channel(),
             UpdateChannel::Preview
         );
+        assert_eq!(explicit_preview.update_track, "nightly");
+    }
+
+    #[test]
+    fn preview_build_migrates_legacy_auto_written_stable_without_marker() {
+        let legacy_cases: [&[u8]; 4] = [
+            br#"{"update_channel":"stable"}"#,
+            br#"{"update_channel":"stable","update_track":"stable"}"#,
+            br#"{"update_channel":"stable","update_channel_explicit":false}"#,
+            br#"{"update_track":"stable"}"#,
+        ];
+        for legacy in legacy_cases {
+            let prefs = StoredPrefs::from_json_bytes_with_build(legacy, "preview")
+                .expect("legacy preview settings");
+            assert_eq!(
+                prefs.effective_update_channel(),
+                UpdateChannel::Preview,
+                "legacy auto default without marker must migrate on preview builds: {}",
+                String::from_utf8_lossy(legacy)
+            );
+            assert_eq!(prefs.update_track, "nightly");
+            assert!(!prefs.update_channel_explicit);
+        }
+    }
+
+    #[test]
+    fn stable_build_default_and_explicit_channels_resolve_as_expected() {
+        let default_stable =
+            StoredPrefs::from_json_bytes_with_build(br#"{}"#, "stable").expect("stable fresh");
+        assert_eq!(
+            default_stable.effective_update_channel(),
+            UpdateChannel::Stable
+        );
+        assert!(!default_stable.update_channel_explicit);
+
+        let legacy_stable = StoredPrefs::from_json_bytes_with_build(
+            br#"{"update_channel":"stable","update_track":"stable"}"#,
+            "stable",
+        )
+        .expect("stable legacy");
+        assert_eq!(
+            legacy_stable.effective_update_channel(),
+            UpdateChannel::Stable
+        );
+
+        let explicit_preview = StoredPrefs::from_json_bytes_with_build(
+            br#"{"update_channel":"preview","update_channel_explicit":true}"#,
+            "stable",
+        )
+        .expect("explicit preview on stable build");
+        assert_eq!(
+            explicit_preview.effective_update_channel(),
+            UpdateChannel::Preview
+        );
+        assert!(explicit_preview.update_channel_explicit);
+    }
+
+    #[test]
+    fn explicit_update_channel_marker_survives_save_and_reload() {
+        let mut prefs = StoredPrefs {
+            update_channel: "stable".into(),
+            update_channel_explicit: true,
+            ..StoredPrefs::default()
+        };
+        prefs.normalize();
+        let bytes = serde_json::to_vec(&prefs).expect("serialize explicit stable");
+        let restored = StoredPrefs::from_json_bytes_with_build(&bytes, "preview")
+            .expect("reload explicit stable on preview build");
+        assert!(restored.update_channel_explicit);
+        assert_eq!(restored.effective_update_channel(), UpdateChannel::Stable);
+        assert_eq!(restored.update_track, "stable");
+
+        let dir = std::env::temp_dir().join(format!(
+            "weir-prefs-marker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        prefs.save_to(&path);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["update_channel"], "stable");
+        assert_eq!(saved["update_channel_explicit"], true);
+        let reloaded =
+            StoredPrefs::from_json_bytes_with_build(&std::fs::read(&path).unwrap(), "preview")
+                .expect("reload saved marker");
+        assert!(reloaded.update_channel_explicit);
+        assert_eq!(reloaded.effective_update_channel(), UpdateChannel::Stable);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

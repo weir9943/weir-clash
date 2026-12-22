@@ -102,6 +102,10 @@ impl UpdateEngine {
         self.dir().join(format!("etag-{}.txt", track.as_str()))
     }
 
+    fn clear_etag(&self, track: UpdateTrack) {
+        let _ = fs::remove_file(self.etag_path(track));
+    }
+
     pub fn check(
         &self,
         track: UpdateTrack,
@@ -151,32 +155,45 @@ impl UpdateEngine {
             Err(_) => return CheckOutcome::Error("manifest signature is not UTF-8".to_string()),
         };
         if let Err(err) = verify_manifest_bytes(&response.body, &signature_text, &self.public_key) {
+            self.clear_etag(track);
             self.record_status(track, "signature_rejected", &err);
             return CheckOutcome::Error(err);
         }
-        if let Some(next_etag) = response.etag.as_deref() {
-            let _ = fs::create_dir_all(self.dir());
-            let _ = fs::write(self.etag_path(track), next_etag);
-        }
         let manifest: UpdateManifest = match serde_json::from_slice(&response.body) {
             Ok(manifest) => manifest,
-            Err(err) => return CheckOutcome::Error(format!("invalid update manifest: {err}")),
+            Err(err) => {
+                self.clear_etag(track);
+                return CheckOutcome::Error(format!("invalid update manifest: {err}"));
+            }
         };
         if manifest.schema != 1 {
+            self.clear_etag(track);
             return CheckOutcome::Error(format!("unsupported manifest schema {}", manifest.schema));
         }
         if manifest.min_contract > CONTRACT_VERSION {
+            self.clear_etag(track);
             return CheckOutcome::Error(format!(
                 "release requires contract v{} (current v{})",
                 manifest.min_contract, CONTRACT_VERSION
             ));
         }
         let Some(release) = manifest.release_for(track) else {
+            self.clear_etag(track);
             return CheckOutcome::Error(format!("no {} release in manifest", track.as_str()));
         };
         if let Err(err) = language_gate(release) {
+            self.clear_etag(track);
             self.record_status(track, "language_mismatch", &err);
             return CheckOutcome::Error(err);
+        }
+        // Persist the feed validator only after the signed manifest has passed
+        // every structural, contract, track and language check, so a rejected
+        // response can never leave an ETag that turns a later check into 304.
+        if let Some(next_etag) = response.etag.as_deref()
+            && !next_etag.trim().is_empty()
+        {
+            let _ = fs::create_dir_all(self.dir());
+            let _ = fs::write(self.etag_path(track), next_etag);
         }
         if !version_is_newer(&release.version, &self.current_version) {
             self.record_status(track, "up_to_date", &release.version);
@@ -421,13 +438,69 @@ fn sibling_signature_url(feed_url: &str) -> String {
     }
 }
 
-fn origin_parts(url: &str) -> Option<(String, String)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
+const MAX_REDIRECT_AUTHORITY_BYTES: usize = 255;
+
+/// Validates and normalizes a redirect authority (host plus optional numeric
+/// port). Userinfo (`@`), backslashes, whitespace, control characters and
+/// malformed hosts or ports are rejected so policy checks compare the exact
+/// host that a client would connect to.
+fn parse_authority(authority: &str) -> Option<String> {
+    if authority.is_empty()
+        || authority.len() > MAX_REDIRECT_AUTHORITY_BYTES
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return None;
     }
-    Some((scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = port.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (host, Some(port))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        })
+    {
+        return None;
+    }
+    let mut normalized = host.to_ascii_lowercase();
+    if let Some(port) = port {
+        normalized.push(':');
+        normalized.push_str(&port.to_string());
+    }
+    Some(normalized)
+}
+
+fn origin_parts(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = parse_authority(authority)?;
+    Some((scheme.to_ascii_lowercase(), authority))
 }
 
 const GITHUB_RELEASE_HOSTS: &[&str] = &["github.com", "www.github.com"];
@@ -469,6 +542,7 @@ fn allow_local_http(url: &str) -> bool {
 fn resolve_trusted_redirect(current: &str, location: &str) -> Result<String, String> {
     let location = location.trim();
     if location.is_empty()
+        || location.contains('\\')
         || location
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
@@ -720,9 +794,45 @@ mod tests {
         .expect("serialize manifest")
     }
 
+    fn manifest_with_fields(
+        version: &str,
+        lang: &str,
+        schema: u32,
+        min_contract: u32,
+        track: Option<&str>,
+    ) -> Vec<u8> {
+        let mut channels = serde_json::Map::new();
+        if let Some(track) = track {
+            channels.insert(
+                track.to_string(),
+                json!({
+                    "version": version,
+                    "published_at": "2026-12-22T08:08:39Z",
+                    "notes": format!("Weir {version} ({track}, {lang})"),
+                    "lang": lang,
+                    "ui": {
+                        "url": "https://example.test/Weir.exe",
+                        "sha256": "00".repeat(32),
+                        "size": 1,
+                        "signature": "sig",
+                    },
+                }),
+            );
+        }
+        serde_json::to_vec(&json!({
+            "schema": schema,
+            "min_contract": min_contract,
+            "core_recommended": "v1.19.35",
+            "channels": Value::Object(channels),
+        }))
+        .expect("serialize manifest")
+    }
+
     struct MockFeed {
         base: String,
+        routes: Arc<StdMutex<HashMap<String, Vec<u8>>>>,
         requests: Arc<StdMutex<Vec<String>>>,
+        if_none_match: Arc<StdMutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
@@ -738,10 +848,13 @@ mod tests {
                 .expect("nonblocking mock feed");
             let port = listener.local_addr().expect("mock addr").port();
             let base = format!("http://127.0.0.1:{port}");
-            let routes = Arc::new(build_routes(&base));
+            let routes = Arc::new(StdMutex::new(build_routes(&base)));
             let requests = Arc::new(StdMutex::new(Vec::new()));
+            let if_none_match = Arc::new(StdMutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
+            let thread_routes = routes.clone();
             let thread_requests = requests.clone();
+            let thread_if_none_match = if_none_match.clone();
             let thread_stop = stop.clone();
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
@@ -778,13 +891,17 @@ mod tests {
                                 }
                             }
                             thread_requests.lock().unwrap().push(path.clone());
-                            let Some(body) = routes.get(&path) else {
-                                let _ = stream.write_all(
-                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                );
-                                continue;
+                            thread_if_none_match.lock().unwrap().push(etag_in.clone());
+                            let body = match thread_routes.lock().unwrap().get(&path) {
+                                Some(body) => body.clone(),
+                                None => {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                    continue;
+                                }
                             };
-                            let digest = sha256_hex(body);
+                            let digest = sha256_hex(&body);
                             let etag = format!("\"{}\"", &digest[..24]);
                             if !etag_in.is_empty() && etag_in == etag {
                                 let response = format!(
@@ -798,7 +915,7 @@ mod tests {
                                 body.len()
                             );
                             let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(body);
+                            let _ = stream.write_all(&body);
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -809,7 +926,9 @@ mod tests {
             });
             Self {
                 base,
+                routes,
                 requests,
+                if_none_match,
                 stop,
                 handle: Some(handle),
             }
@@ -819,12 +938,21 @@ mod tests {
             format!("{}{}", self.base, path)
         }
 
+        fn set_route(&self, path: &str, body: Vec<u8>) {
+            self.routes.lock().unwrap().insert(path.to_string(), body);
+        }
+
         fn requests(&self) -> Vec<String> {
             self.requests.lock().unwrap().clone()
         }
 
+        fn if_none_match_headers(&self) -> Vec<String> {
+            self.if_none_match.lock().unwrap().clone()
+        }
+
         fn clear_requests(&self) {
             self.requests.lock().unwrap().clear();
+            self.if_none_match.lock().unwrap().clear();
         }
     }
 
@@ -962,6 +1090,193 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn redirect_policy_rejects_userinfo_ports_and_malformed_authorities() {
+        let base = "https://example.test/releases/update-manifest.json";
+        let github = "https://github.com/weir9943/weir-clash/releases/download/nightly/update-manifest-zh.json";
+
+        for location in [
+            "https://release-assets.githubusercontent.com:443@evil.test/x",
+            "https://release-assets.githubusercontent.com@evil.test/x",
+            "https://github.com@evil.test/x",
+            "https://user@release-assets.githubusercontent.com/x",
+            "https://evil.test@release-assets.githubusercontent.com/x",
+        ] {
+            assert!(
+                resolve_trusted_redirect(github, location).is_err(),
+                "userinfo redirect must be rejected: {location}"
+            );
+        }
+        assert!(resolve_trusted_redirect(base, "https://example.test@evil.test/x").is_err());
+        assert!(resolve_trusted_redirect(base, "https://evil.test@example.test/x").is_err());
+
+        for location in [
+            "https://release-assets.githubusercontent.com:notaport/x",
+            "https://release-assets.githubusercontent.com:/x",
+            "https://release-assets.githubusercontent.com:99999/x",
+            "https://release-assets.githubusercontent.com:0/x",
+            "https://github.com:8443/x",
+            "https://github.com./x",
+            "https://.github.com/x",
+            "https://-github.com/x",
+            "https://github.com:443:444/x",
+            "https:///x",
+            "https://[::1]/x",
+            "https://github.com\\@release-assets.githubusercontent.com/x",
+            "/\\evil.test/x",
+        ] {
+            assert!(
+                resolve_trusted_redirect(github, location).is_err(),
+                "malformed or cross-origin redirect must be rejected: {location}"
+            );
+        }
+
+        assert!(
+            resolve_trusted_redirect(
+                github,
+                "https://release-assets.githubusercontent.com:443/github-production-release-asset/x"
+            )
+            .is_ok(),
+            "default-port GitHub asset hop stays allowed"
+        );
+        assert!(
+            resolve_trusted_redirect(
+                github,
+                "https://github.com/weir9943/weir-clash/releases/download/v0.2.0/Weir-zh.exe"
+            )
+            .is_ok(),
+            "same-origin GitHub release redirect stays allowed"
+        );
+        let asset = "https://release-assets.githubusercontent.com/github-production-release-asset/1504070468/blob?sp=r&sig=x";
+        assert_eq!(
+            resolve_trusted_redirect(github, asset).unwrap(),
+            asset.to_string()
+        );
+    }
+
+    #[test]
+    fn etag_is_persisted_only_after_full_manifest_validation() {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let other_lang = if lang == "zh" { "en" } else { "zh" };
+        let (pair, public_key) = test_keypair();
+        let track = UpdateTrack::Nightly;
+        let manifest_path = format!("/nightly/update-manifest-{lang}.json");
+        let sig_path = format!("{manifest_path}.minisig");
+        let feed = MockFeed::start(|_base| HashMap::new());
+        let feed_url = feed.url(&manifest_path);
+
+        let invalid_cases: Vec<(&str, Vec<u8>, bool)> = vec![
+            (
+                "schema",
+                manifest_with_fields("0.3.0-preview.2", lang, 2, 1, Some("nightly")),
+                true,
+            ),
+            (
+                "min_contract",
+                manifest_with_fields(
+                    "0.3.0-preview.2",
+                    lang,
+                    1,
+                    CONTRACT_VERSION + 1,
+                    Some("nightly"),
+                ),
+                true,
+            ),
+            (
+                "track",
+                manifest_with_fields("0.3.0-preview.2", lang, 1, 1, Some("stable")),
+                true,
+            ),
+            (
+                "language",
+                manifest_with_fields("0.3.0-preview.2", other_lang, 1, 1, Some("nightly")),
+                true,
+            ),
+            (
+                "structure",
+                br#"{"schema":1,"min_contract":1,"core_recommended":"v1.19.35","channels":{"nightly":{"version":"0.3.0-preview.2"}}}"#.to_vec(),
+                true,
+            ),
+            (
+                "signature",
+                manifest_with_fields("0.3.0-preview.2", lang, 1, 1, Some("nightly")),
+                false,
+            ),
+        ];
+        for (name, manifest, sign_matches) in invalid_cases {
+            let home = fresh_home(&format!("etag-{name}"));
+            let engine = UpdateEngine {
+                home: home.clone(),
+                feed_url: String::new(),
+                feed_stable: None,
+                feed_nightly: Some(feed_url.clone()),
+                current_version: "0.3.0-preview.1".into(),
+                public_key: public_key.clone(),
+                exe: PathBuf::from("Weir.exe"),
+            };
+            feed.set_route(&manifest_path, manifest.clone());
+            let signed = if sign_matches {
+                manifest.clone()
+            } else {
+                let mut different = manifest.clone();
+                different.push(b' ');
+                different
+            };
+            feed.set_route(&sig_path, sign_bytes(&pair, &signed).into_bytes());
+            feed.clear_requests();
+            let outcome = engine.check(track, UpdateMode::Notify, None);
+            assert!(
+                matches!(outcome, CheckOutcome::Error(_)),
+                "case {name} must be rejected: {outcome:?}"
+            );
+            assert!(
+                !engine.etag_path(track).exists(),
+                "case {name} must not persist an ETag"
+            );
+            let _ = fs::remove_dir_all(&home);
+        }
+
+        let home = fresh_home("etag-valid");
+        let engine = UpdateEngine {
+            home: home.clone(),
+            feed_url: String::new(),
+            feed_stable: None,
+            feed_nightly: Some(feed_url),
+            current_version: "0.3.0-preview.1".into(),
+            public_key,
+            exe: PathBuf::from("Weir.exe"),
+        };
+        let valid = manifest_with_fields("0.3.0-preview.2", lang, 1, 1, Some("nightly"));
+        let valid_etag = format!("\"{}\"", &sha256_hex(&valid)[..24]);
+        feed.set_route(&manifest_path, valid.clone());
+        feed.set_route(&sig_path, sign_bytes(&pair, &valid).into_bytes());
+        feed.clear_requests();
+        assert_eq!(
+            engine.check(track, UpdateMode::Notify, None),
+            CheckOutcome::Available {
+                version: "0.3.0-preview.2".into()
+            }
+        );
+        assert!(
+            feed.if_none_match_headers()
+                .iter()
+                .all(|value| value.is_empty()),
+            "rejected responses must not leave a stale validator: {:?}",
+            feed.if_none_match_headers()
+        );
+        assert_eq!(
+            fs::read_to_string(engine.etag_path(track)).expect("valid manifest persists an ETag"),
+            valid_etag
+        );
+        feed.clear_requests();
+        assert_eq!(
+            engine.check(track, UpdateMode::Notify, None),
+            CheckOutcome::NotModified
+        );
+        assert_eq!(feed.if_none_match_headers(), vec![valid_etag.clone()]);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

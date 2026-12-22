@@ -136,13 +136,17 @@ impl Drop for Staging {
 }
 #[cfg(any(feature = "client", test))]
 impl Staging {
+    /// Staging holds only caller-supplied core payloads that the elevated
+    /// installer verifies against the `--sha256` attestation before publishing.
+    /// Elevated executables (installer/service) are never copied here; they are
+    /// always launched from their installed directory.
     fn new() -> Result<Self> {
         for index in 0..100 {
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
             let root = std::env::temp_dir().join(format!(
-                "clash-verge-install-{}-{nonce}-{index}",
+                "weir-tun-core-staging-{}-{nonce}-{index}",
                 std::process::id()
             ));
             let builder = std::fs::DirBuilder::new();
@@ -168,6 +172,35 @@ struct PreparedCores {
     staging: Staging,
     requirements: Vec<crate::CoreRequirement>,
     arguments: Vec<OsString>,
+}
+
+/// Validates that the executable elevated through `runas` is the ordinary
+/// installed installer (and, for service installs, that its sibling service
+/// binary is present). The caller must launch `installer` directly, never a
+/// copy staged in a user-writable temporary directory.
+#[cfg(any(feature = "client", test))]
+fn validate_elevation_layout(installer: &Path, core_only: bool) -> Result<()> {
+    anyhow::ensure!(
+        installer.is_absolute(),
+        "installer executable path is not absolute: {installer:?}"
+    );
+    let metadata = std::fs::symlink_metadata(installer)
+        .with_context(|| format!("failed to inspect installer executable {installer:?}"))?;
+    anyhow::ensure!(
+        metadata.file_type().is_file(),
+        "installer executable is not an ordinary file: {installer:?}"
+    );
+    if !core_only {
+        let service =
+            installer.with_file_name(format!("weir-tun-service{}", std::env::consts::EXE_SUFFIX));
+        let service_metadata = std::fs::symlink_metadata(&service)
+            .with_context(|| format!("failed to inspect bundled service binary {service:?}"))?;
+        anyhow::ensure!(
+            service_metadata.file_type().is_file(),
+            "bundled service binary is not an ordinary file: {service:?}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(any(feature = "client", test))]
@@ -280,8 +313,9 @@ pub fn prepare_install_if_requested() -> Result<bool> {
     let installer = std::env::current_exe()?;
     let service =
         installer.with_file_name(format!("weir-tun-service{}", std::env::consts::EXE_SUFFIX));
+    validate_elevation_layout(&installer, core_only)?;
     let PreparedCores {
-        staging,
+        staging: _staging,
         requirements,
         arguments: elevated,
     } = PreparedCores::new(&cores, core_only)?;
@@ -315,23 +349,12 @@ pub fn prepare_install_if_requested() -> Result<bool> {
         }
         arguments
     };
-    // Both executables must be beside each other; a temporary copy also avoids macOS TCC paths.
-    let staged_installer = staging
-        .0
-        .join(installer.file_name().context("installer has no name")?);
-    std::fs::copy(&installer, &staged_installer)?;
-    if !core_only {
-        std::fs::copy(
-            &service,
-            staging
-                .0
-                .join(service.file_name().context("service has no name")?),
-        )?;
-    }
+    // Launch the installed executable directly. A temporary copy in a
+    // user-writable directory could be swapped between consent and execution.
     #[cfg(unix)]
-    elevate(&staged_installer, &elevated, gid, &prompt)?;
+    elevate(&installer, &elevated, gid, &prompt)?;
     #[cfg(windows)]
-    elevate(&staged_installer, &elevated, &prompt)?;
+    elevate(&installer, &elevated, &prompt)?;
     // Core-only publication is verified by the privileged installer and must also work offline.
     if core_only {
         return Ok(true);
@@ -618,5 +641,41 @@ mod tests {
         );
         assert_eq!(windows_quote(r#"C:\core's path\"#), r#""C:\core's path\\""#);
         assert_eq!(windows_quote(r#"a"b"#), r#""a\"b""#);
+    }
+
+    #[test]
+    fn elevation_layout_requires_the_installed_installer_without_temp_copies() -> Result<()> {
+        let staged = Staging::new()?;
+        let installer = staged.0.join(format!(
+            "weir-tun-service-install{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let service = staged
+            .0
+            .join(format!("weir-tun-service{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&installer, b"installer")?;
+        assert!(
+            validate_elevation_layout(&installer, false).is_err(),
+            "a missing sibling service binary must be rejected before elevation"
+        );
+        validate_elevation_layout(&installer, true)?;
+        std::fs::write(&service, b"service")?;
+        validate_elevation_layout(&installer, false)?;
+        // The layout validator never stages or returns a second executable copy.
+        assert_eq!(
+            std::fs::read_dir(&staged.0)?.count(),
+            2,
+            "only the installer and its sibling service binary may exist"
+        );
+        assert!(
+            validate_elevation_layout(&staged.0, true).is_err(),
+            "a directory is not an executable to elevate"
+        );
+        let relative = Path::new("relative").join(format!(
+            "weir-tun-service-install{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert!(validate_elevation_layout(&relative, true).is_err());
+        Ok(())
     }
 }

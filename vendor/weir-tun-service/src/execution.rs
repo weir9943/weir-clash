@@ -1,7 +1,5 @@
 //! Cooperative exclusion between Service supervision and local Sidecar execution.
-#[cfg(unix)]
-use anyhow::bail;
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 #[cfg(unix)]
 use std::fs::OpenOptions;
 use std::{
@@ -159,23 +157,456 @@ fn coordination_path() -> Result<PathBuf> {
     #[cfg(unix)]
     let root = PathBuf::from("/tmp");
     #[cfg(windows)]
-    let root = {
-        use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
-        let mut buffer = vec![0u16; 32768];
-        let size =
-            unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-        anyhow::ensure!(
-            size > 0 && size < buffer.len(),
-            "could not locate Windows coordination directory"
-        );
-        PathBuf::from(String::from_utf16(&buffer[..size])?).join("Temp")
-    };
+    let root = coordination_root()?;
     // Core execution is exclusive system-wide between the Service and any Sidecar.
     #[cfg(feature = "test")]
     let name = "weir-tun-service.core-execution-test.lock";
     #[cfg(not(feature = "test"))]
     let name = "weir-tun-service.core-execution.lock";
     Ok(root.join(name))
+}
+
+#[cfg(windows)]
+fn coordination_base_dir() -> Result<PathBuf> {
+    #[cfg(any(test, feature = "test"))]
+    {
+        Ok(std::env::temp_dir())
+    }
+    #[cfg(not(any(test, feature = "test")))]
+    {
+        program_data_directory()
+    }
+}
+
+/// The execution coordination lock lives in a dedicated protected directory
+/// outside the service's mutable state directory, so legacy repair can still
+/// reserve execution while the old state directory is being quarantined.
+#[cfg(windows)]
+fn coordination_root() -> Result<PathBuf> {
+    #[cfg(any(test, feature = "test"))]
+    let root = coordination_base_dir()?.join(format!(
+        "weir-tun-service-coordination-test-{}",
+        std::process::id()
+    ));
+    #[cfg(not(any(test, feature = "test")))]
+    let root = coordination_base_dir()?.join("Weir").join("tun-service");
+    anyhow::ensure!(
+        root.is_absolute(),
+        "core execution coordination directory is not absolute: {root:?}"
+    );
+    Ok(root)
+}
+
+#[cfg(all(windows, not(any(test, feature = "test"))))]
+fn program_data_directory() -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath},
+    };
+    let mut raw = std::ptr::null_mut();
+    let status =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut raw) };
+    if status < 0 || raw.is_null() {
+        if !raw.is_null() {
+            unsafe { CoTaskMemFree(raw.cast()) };
+        }
+        bail!(
+            "failed to resolve ProgramData: SHGetKnownFolderPath returned HRESULT 0x{:08X}",
+            status as u32
+        );
+    }
+    let mut length = 0usize;
+    unsafe {
+        while *raw.add(length) != 0 {
+            length += 1;
+        }
+    }
+    let path = PathBuf::from(OsString::from_wide(unsafe {
+        std::slice::from_raw_parts(raw, length)
+    }));
+    unsafe { CoTaskMemFree(raw.cast()) };
+    anyhow::ensure!(
+        path.is_absolute(),
+        "resolved ProgramData path is not absolute: {path:?}"
+    );
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> Result<String> {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut raw_token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to open the current process token");
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+    let mut required = 0u32;
+    unsafe {
+        let _ = GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            std::ptr::null_mut(),
+            0,
+            &mut required,
+        );
+    }
+    anyhow::ensure!(required != 0, "failed to size the current user SID buffer");
+    let mut buffer = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            required,
+            &mut required,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("failed to read the current user SID");
+    }
+    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut raw = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut raw) } == 0 || raw.is_null() {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to format the current user SID");
+    }
+    let mut length = 0usize;
+    unsafe {
+        while *raw.add(length) != 0 {
+            length += 1;
+        }
+    }
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, length) });
+    unsafe { LocalFree(raw.cast()) };
+    Ok(text)
+}
+
+#[cfg(windows)]
+fn sid_to_string(sid: *mut std::ffi::c_void) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{Authorization::ConvertSidToStringSidW, IsValidSid},
+    };
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return None;
+    }
+    let mut raw = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut raw) } == 0 || raw.is_null() {
+        return None;
+    }
+    let mut length = 0usize;
+    unsafe {
+        while *raw.add(length) != 0 {
+            length += 1;
+        }
+    }
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, length) });
+    unsafe { LocalFree(raw.cast()) };
+    Some(text)
+}
+
+/// Only SYSTEM and Builtin Administrators may own or be granted access by the
+/// coordination objects. Test builds additionally accept the current user's
+/// owner-rights descriptor so unit tests can run without elevation.
+#[cfg(windows)]
+fn sid_is_trusted_for_coordination(
+    sid: *mut std::ffi::c_void,
+    allow_test_owner_or_rights: bool,
+) -> bool {
+    use windows_sys::Win32::Security::{
+        IsValidSid, IsWellKnownSid, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
+        WinLocalSystemSid,
+    };
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return false;
+    }
+    if unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0
+        || unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } != 0
+    {
+        return true;
+    }
+    if !allow_test_owner_or_rights {
+        return false;
+    }
+    if unsafe { IsWellKnownSid(sid, WinCreatorOwnerRightsSid) } != 0 {
+        return true;
+    }
+    match (sid_to_string(sid), current_user_sid_string().ok()) {
+        (Some(candidate), Some(current)) => candidate.eq_ignore_ascii_case(&current),
+        _ => false,
+    }
+}
+
+#[cfg(all(windows, any(test, feature = "test")))]
+fn coordination_sddl(directory: bool) -> Result<String> {
+    let flags = if directory { "OICI" } else { "" };
+    Ok(format!(
+        "D:P(A;{flags};FA;;;OW)(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)"
+    ))
+}
+
+#[cfg(all(windows, not(any(test, feature = "test"))))]
+fn coordination_sddl(directory: bool) -> Result<String> {
+    let owner = if current_user_sid_string()?.eq_ignore_ascii_case("S-1-5-18") {
+        "O:SY"
+    } else {
+        "O:BA"
+    };
+    let aces = if directory {
+        "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    } else {
+        "(A;;FA;;;SY)(A;;FA;;;BA)"
+    };
+    Ok(format!("{owner}D:P{aces}"))
+}
+
+#[cfg(windows)]
+struct LocalSecurityDescriptor(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for LocalSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+impl LocalSecurityDescriptor {
+    fn from_sddl(sddl: &str) -> Result<Self> {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = std::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+            || descriptor.is_null()
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("could not build coordination security descriptor");
+        }
+        Ok(Self(descriptor))
+    }
+}
+
+#[cfg(windows)]
+fn create_coordination_directory(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::{
+        Foundation::ERROR_ALREADY_EXISTS, Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::CreateDirectoryW,
+    };
+    let sddl = coordination_sddl(true)?;
+    let descriptor = LocalSecurityDescriptor::from_sddl(&sddl)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+            return Err(error).with_context(|| {
+                format!("failed to create protected coordination directory {path:?}")
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_coordination_directory(path: &Path) -> Result<()> {
+    use std::os::windows::{
+        ffi::OsStrExt as _,
+        io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+            GetFileInformationByHandle, GetFileType, OPEN_EXISTING, READ_CONTROL,
+        },
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("could not open coordination directory {path:?}"));
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut information) } == 0
+        || information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || unsafe { GetFileType(handle.as_raw_handle()) } != FILE_TYPE_DISK
+    {
+        bail!("coordination directory {path:?} is not an ordinary directory");
+    }
+    validate_coordination_security(
+        handle.as_raw_handle(),
+        &format!("coordination directory {path:?}"),
+    )
+}
+
+#[cfg(windows)]
+fn validate_coordination_security(handle: *mut std::ffi::c_void, label: &str) -> Result<()> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
+            GetSecurityDescriptorControl, IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID,
+        },
+    };
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+
+    let allow_test_owner_or_rights = cfg!(any(test, feature = "test"));
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() || owner.is_null() {
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor) };
+        }
+        bail!("failed to inspect {label} security descriptor: Windows error {status}");
+    }
+    let outcome = (|| -> Result<()> {
+        if !sid_is_trusted_for_coordination(owner, allow_test_owner_or_rights) {
+            bail!("{label} is owned by an account other than SYSTEM or Administrators");
+        }
+        if dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+            bail!("{label} has no valid DACL");
+        }
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
+            || control & SE_DACL_PROTECTED == 0
+            || control & SE_DACL_PRESENT == 0
+        {
+            bail!("{label} does not have a protected DACL");
+        }
+        let ace_count = unsafe { (*dacl).AceCount } as u32;
+        for index in 0..ace_count {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+                bail!("{label} has an unreadable DACL");
+            }
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            if header.AceFlags & INHERIT_ONLY_ACE_FLAG != 0 {
+                continue;
+            }
+            match header.AceType {
+                ACCESS_DENIED_ACE_TYPE => continue,
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    let ace_size = usize::from(header.AceSize);
+                    let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                    if ace_size < sid_offset + 8 {
+                        bail!("{label} DACL contains a truncated ACE");
+                    }
+                    let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                    let sid: PSID = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
+                    let sub_authorities = usize::from(unsafe { *sid.cast::<u8>().add(1) });
+                    let required = 8usize
+                        .checked_add(
+                            4usize
+                                .checked_mul(sub_authorities)
+                                .ok_or_else(|| anyhow::anyhow!("{label} DACL SID is too large"))?,
+                        )
+                        .ok_or_else(|| anyhow::anyhow!("{label} DACL SID is too large"))?;
+                    if ace_size - sid_offset < required || unsafe { IsValidSid(sid) } == 0 {
+                        bail!("{label} DACL contains an invalid SID");
+                    }
+                    if !sid_is_trusted_for_coordination(sid, allow_test_owner_or_rights) {
+                        bail!("{label} DACL grants access to an untrusted principal");
+                    }
+                }
+                _ => bail!("{label} DACL carries an ACE type that cannot be verified"),
+            }
+        }
+        Ok(())
+    })();
+    unsafe { LocalFree(descriptor) };
+    outcome
+}
+
+#[cfg(windows)]
+fn ensure_coordination_root(root: &Path) -> Result<()> {
+    let base = coordination_base_dir()?;
+    let relative = root.strip_prefix(&base).map_err(|_| {
+        anyhow::anyhow!("coordination directory {root:?} is outside its base {base:?}")
+    })?;
+    let mut current = base;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            bail!("coordination directory contains an unsupported component: {root:?}");
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => validate_coordination_directory(&current)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                create_coordination_directory(&current).with_context(|| {
+                    format!("failed to prepare protected coordination directory {current:?}")
+                })?;
+                validate_coordination_directory(&current)?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to inspect coordination directory {current:?}")
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -209,9 +640,14 @@ fn open_coordination_file(path: &Path) -> Result<File> {
 
 #[cfg(windows)]
 fn open_coordination_file(path: &Path) -> Result<File> {
-    use std::os::windows::{ffi::OsStrExt as _, io::FromRawHandle as _};
+    use std::os::windows::{
+        ffi::OsStrExt as _,
+        io::{AsRawHandle as _, FromRawHandle as _},
+    };
     use windows_sys::Win32::{
-        Foundation::{INVALID_HANDLE_VALUE, LocalFree},
+        Foundation::{
+            ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE, LocalFree, SetLastError,
+        },
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -223,27 +659,38 @@ fn open_coordination_file(path: &Path) -> Result<File> {
             OPEN_ALWAYS,
         },
     };
-    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;GR;;;AU)\0"
-        .encode_utf16()
-        .collect();
-    let mut descriptor = std::ptr::null_mut();
-    anyhow::ensure!(
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            )
-        } != 0,
-        "could not create coordination permissions"
-    );
+    let parent = path
+        .parent()
+        .context("coordination lock path has no parent")?;
+    if let Ok(root) = coordination_root()
+        && root == parent
+    {
+        ensure_coordination_root(&root)?;
+    }
+    validate_coordination_directory(parent)?;
+    let sddl = coordination_sddl(false)?;
+    let mut wide_sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_mut_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || descriptor.is_null()
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("could not create coordination lock permissions");
+    }
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe { SetLastError(0) };
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -256,6 +703,7 @@ fn open_coordination_file(path: &Path) -> Result<File> {
         )
     };
     let error = std::io::Error::last_os_error();
+    let already_existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     unsafe {
         LocalFree(descriptor);
     }
@@ -269,7 +717,40 @@ fn open_coordination_file(path: &Path) -> Result<File> {
         file.metadata()?.is_file() && !std::fs::symlink_metadata(path)?.file_type().is_symlink(),
         "coordination entry is not a regular file"
     );
+    validate_coordination_security(
+        file.as_raw_handle(),
+        &format!("core execution lock {path:?}"),
+    )?;
+    if already_existed {
+        validate_coordination_security(
+            file.as_raw_handle(),
+            &format!("existing core execution lock {path:?}"),
+        )?;
+    }
     Ok(file)
+}
+
+#[cfg(windows)]
+pub(super) fn coordination_entry_unavailable(error: &anyhow::Error, path: &Path) -> bool {
+    let permission_or_missing = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                )
+            })
+    });
+    permission_or_missing
+        && matches!(
+            std::fs::symlink_metadata(path),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                )
+        )
 }
 
 #[cfg(feature = "client")]
@@ -413,7 +894,7 @@ mod tests {
                 Authorization::{
                     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
                 },
-                DACL_SECURITY_INFORMATION, SetFileSecurityW,
+                DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
             },
         };
         let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
@@ -428,8 +909,13 @@ mod tests {
             )
         };
         assert_ne!(converted, 0);
-        let secured =
-            unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) };
+        let secured = unsafe {
+            SetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            )
+        };
         unsafe {
             LocalFree(descriptor);
         }
@@ -437,13 +923,97 @@ mod tests {
     }
 
     #[cfg(windows)]
+    const TEST_COORDINATION_DIR_SDDL: &str = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    #[cfg(windows)]
+    const TEST_COORDINATION_FILE_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+
+    #[cfg(windows)]
+    fn test_coordination_dir(tag: &str) -> Result<PathBuf> {
+        let root = std::env::temp_dir().join(format!("execution-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root)?;
+        set_test_dacl(&root, TEST_COORDINATION_DIR_SDDL);
+        Ok(root)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn coordination_path_stays_inside_the_protected_coordination_root() -> Result<()> {
+        let path = coordination_path()?;
+        assert_eq!(
+            path.parent().map(Path::to_path_buf),
+            Some(coordination_root()?)
+        );
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(if cfg!(feature = "test") {
+                "weir-tun-service.core-execution-test.lock"
+            } else {
+                "weir-tun-service.core-execution.lock"
+            })
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_coordination_entry_only_skips_legacy_lock_when_path_is_inaccessible_or_missing()
+    -> Result<()> {
+        let root = test_coordination_dir("unavailable-probe")?;
+        let path = root.join("core.lock");
+        let denied = anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        ))
+        .context("could not open coordination directory");
+        assert!(coordination_entry_unavailable(&denied, &path));
+        assert!(std::fs::write(&path, b"").is_ok());
+        assert!(!coordination_entry_unavailable(&denied, &path));
+        let other = anyhow::Error::new(std::io::Error::other("unrelated failure"));
+        assert!(!coordination_entry_unavailable(&other, &path));
+        std::fs::remove_file(&path)?;
+        std::fs::remove_dir(&root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permissive_coordination_directory_is_rejected() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("execution-permissive-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root)?;
+        set_test_dacl(&root, "D:P(A;;FA;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)");
+        let error = open_coordination_file(&root.join("core.lock"))
+            .expect_err("permissive directory must be rejected");
+        assert!(format!("{error:#}").contains("DACL"), "got {error:#}");
+        std::fs::remove_dir(&root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permissive_existing_lock_file_is_rejected() -> Result<()> {
+        let root = test_coordination_dir("permissive-file")?;
+        let path = root.join("core.lock");
+        std::fs::write(&path, b"")?;
+        set_test_dacl(&path, "D:P(A;;FA;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)");
+        let error =
+            open_coordination_file(&path).expect_err("permissive lock file DACL must be rejected");
+        assert!(format!("{error:#}").contains("DACL"), "got {error:#}");
+        std::fs::remove_file(&path)?;
+        std::fs::remove_dir(&root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn missing_legacy_lock_does_not_require_parent_write_access() -> Result<()> {
-        let root =
-            std::env::temp_dir().join(format!("execution-readonly-parent-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
+        let root = test_coordination_dir("readonly-parent")?;
         let path = root.join("core.lock");
-        set_test_dacl(&root, "D:P(D;;0x2;;;WD)(A;;FA;;;AU)(A;;FA;;;SY)");
+        set_test_dacl(
+            &root,
+            "D:P(D;;0x2;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)",
+        );
         let result = (|| -> Result<()> {
             let name = test_coordination_name(&path);
             for service_absent in [false, true] {
@@ -482,25 +1052,26 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn unreadable_legacy_file_fails_closed_without_leaking_the_mutex() -> Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("execution-unreadable-{}", std::process::id()));
+        let root = test_coordination_dir("unreadable")?;
+        let path = root.join("core.lock");
         std::fs::write(&path, b"")?;
-        set_test_dacl(&path, "D:P(D;;GR;;;WD)(A;;FA;;;AU)(A;;FA;;;SY)");
+        set_test_dacl(&path, "D:P(D;;GR;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)");
         let refused = CoreExecutionGuard::acquire_at(&path);
-        set_test_dacl(&path, "D:P(A;;FA;;;AU)(A;;FA;;;SY)");
+        set_test_dacl(&path, TEST_COORDINATION_FILE_SDDL);
         let message = refused.unwrap_err().to_string();
         assert!(message.contains("legacy core execution lock"));
         assert!(message.contains(path.file_name().unwrap().to_str().unwrap()));
         drop(CoreExecutionGuard::acquire_at(&path)?);
-        std::fs::remove_file(path)?;
+        std::fs::remove_file(&path)?;
+        std::fs::remove_dir(&root)?;
         Ok(())
     }
 
     #[cfg(windows)]
     #[test]
     fn legacy_and_global_reservations_exclude_each_other() -> Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("execution-legacy-bridge-{}", std::process::id()));
+        let root = test_coordination_dir("legacy-bridge")?;
+        let path = root.join("core.lock");
         let legacy = open_coordination_file(&path)?;
         legacy.try_lock()?;
         assert!(CoreExecutionGuard::acquire_at(&path).is_err());
@@ -513,7 +1084,8 @@ mod tests {
         drop(modern);
         legacy.try_lock()?;
         drop(legacy);
-        std::fs::remove_file(path)?;
+        std::fs::remove_file(&path)?;
+        std::fs::remove_dir(&root)?;
         Ok(())
     }
 
@@ -536,7 +1108,8 @@ mod tests {
     fn terminated_process_releases_both_reservations() -> Result<()> {
         use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
         use windows_sys::Win32::System::Threading::OpenMutexW;
-        let path = std::env::temp_dir().join(format!("execution-crash-{}", std::process::id()));
+        let root = test_coordination_dir("crash")?;
+        let path = root.join("core.lock");
         let ready = path.with_extension("ready");
         let mut keep_mutex_alive = None;
         let mut child = std::process::Command::new(std::env::current_exe()?)
@@ -567,30 +1140,53 @@ mod tests {
         })();
         let _ = child.kill();
         child.wait()?;
-        result?;
-        let checked = std::cell::Cell::new(false);
-        let refused = CoreExecutionGuard::acquire_windows_at(
-            &test_coordination_name(&path),
-            &path,
-            || panic!("the legacy lock exists"),
-            || {
-                checked.set(true);
-                anyhow::bail!("residual core is still running");
-            },
-        );
-        assert!(checked.get());
-        assert!(refused.unwrap_err().to_string().contains("residual core"));
-        drop(CoreExecutionGuard::acquire_at(&path)?);
+        let result = result.and_then(|()| {
+            let checked = std::cell::Cell::new(false);
+            let refused = CoreExecutionGuard::acquire_windows_at(
+                &test_coordination_name(&path),
+                &path,
+                || panic!("the legacy lock exists"),
+                || {
+                    checked.set(true);
+                    anyhow::bail!("residual core is still running");
+                },
+            );
+            match refused {
+                Ok(_) => anyhow::bail!("a surviving core must block the reservation"),
+                Err(error) => {
+                    anyhow::ensure!(
+                        checked.get(),
+                        "reservation was refused before checking surviving cores: {error:#}"
+                    );
+                    anyhow::ensure!(
+                        error.to_string().contains("residual core"),
+                        "unexpected refusal: {error:#}"
+                    );
+                }
+            }
+            drop(CoreExecutionGuard::acquire_at(&path)?);
+            Ok(())
+        });
         drop(keep_mutex_alive);
-        std::fs::remove_file(path)?;
-        std::fs::remove_file(ready)?;
-        Ok(())
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&ready);
+        let _ = std::fs::remove_dir(&root);
+        result
     }
 
     #[tokio::test]
     async fn termination_event_releases_reservation_even_when_pid_still_exists() -> Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("execution-reused-pid-test-{}", std::process::id()));
+        #[cfg(windows)]
+        let (path, root) = {
+            let root = test_coordination_dir("reused-pid")?;
+            let path = root.join("core.lock");
+            (path, Some(root))
+        };
+        #[cfg(unix)]
+        let (path, root) = (
+            std::env::temp_dir().join(format!("execution-reused-pid-test-{}", std::process::id())),
+            None::<PathBuf>,
+        );
         let guard = CoreExecutionGuard::acquire_at(&path).context("initial reservation")?;
         let (terminated, receiver) = tokio::sync::oneshot::channel();
         let waiter = guard.release_after_exit(std::process::id(), receiver);
@@ -600,7 +1196,10 @@ mod tests {
             .map_err(|_| anyhow::anyhow!("exit observer dropped"))?;
         tokio::time::timeout(std::time::Duration::from_secs(1), waiter).await??;
         drop(CoreExecutionGuard::acquire_at(&path).context("reservation after termination event")?);
-        std::fs::remove_file(path)?;
+        std::fs::remove_file(&path)?;
+        if let Some(root) = root {
+            let _ = std::fs::remove_dir(root);
+        }
         Ok(())
     }
 
@@ -681,17 +1280,30 @@ mod tests {
 
     #[test]
     fn reservation_excludes_other_processes_until_drop() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("execution-lock-test-{}", std::process::id()));
-        let first = CoreExecutionGuard::acquire_at(&root)?;
-        assert!(CoreExecutionGuard::acquire_at(&root).is_err());
+        #[cfg(windows)]
+        let (path, root) = {
+            let root = test_coordination_dir("lock")?;
+            let path = root.join("core.lock");
+            (path, Some(root))
+        };
+        #[cfg(unix)]
+        let (path, root) = (
+            std::env::temp_dir().join(format!("execution-lock-test-{}", std::process::id())),
+            None::<PathBuf>,
+        );
+        let first = CoreExecutionGuard::acquire_at(&path)?;
+        assert!(CoreExecutionGuard::acquire_at(&path).is_err());
         let child = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "execution::tests::child_lock_probe"])
-            .env("CLASH_VERGE_TEST_LOCK", &root)
+            .env("CLASH_VERGE_TEST_LOCK", &path)
             .status()?;
         assert!(child.success());
         drop(first);
-        drop(CoreExecutionGuard::acquire_at(&root)?);
-        std::fs::remove_file(root)?;
+        drop(CoreExecutionGuard::acquire_at(&path)?);
+        std::fs::remove_file(&path)?;
+        if let Some(root) = root {
+            let _ = std::fs::remove_dir(root);
+        }
         Ok(())
     }
 

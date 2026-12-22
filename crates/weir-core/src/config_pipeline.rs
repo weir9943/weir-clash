@@ -1,7 +1,8 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use weir_contract::{ConfigIssueSnapshot, PROTECTED_FIELDS, RuntimePaths, weir_text};
@@ -10,9 +11,51 @@ use crate::app_whitelist;
 use crate::mihomo_api;
 use crate::override_doc;
 
-/// mihomo -t must never hang the supervisor control plane for minutes while
-/// trying to fetch geodata from an unreachable default GitHub URL.
+/// Wall-clock timeout for `mihomo -t`.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Per-process monotonic sequence combined with the clock so concurrent
+/// preflights never share temporary config/log paths.
+static TEMP_NONCE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_temp_nonce() -> String {
+    let sequence = TEMP_NONCE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = nanos.rotate_left(17) ^ sequence.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    format!("{sequence:08x}{mixed:016x}")
+}
+
+fn preflight_temp_files(paths: &RuntimePaths) -> (PathBuf, PathBuf) {
+    let pid = std::process::id();
+    let nonce = next_temp_nonce();
+    (
+        paths.tmp.join(format!("preflight-{pid}-{nonce}.json")),
+        paths.tmp.join(format!("preflight-{pid}-{nonce}.log")),
+    )
+}
+
+/// Removes the per-run preflight config and log on every return path.
+struct PreflightTempGuard {
+    config: PathBuf,
+    log: PathBuf,
+}
+
+impl PreflightTempGuard {
+    fn new(paths: &RuntimePaths) -> Self {
+        let (config, log) = preflight_temp_files(paths);
+        Self { config, log }
+    }
+}
+
+impl Drop for PreflightTempGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.config);
+        let _ = fs::remove_file(&self.log);
+    }
+}
+
 /// jsDelivr mirror of MetaCubeX/meta-rules-dat@release. Overridable via
 /// `geox-url` in profile.yaml or override.json.
 const GEODATA_MIRROR_BASE: &str =
@@ -225,9 +268,11 @@ fn commit_composed_named(
     file_name: &str,
 ) -> PipelineResult {
     let previous = fs::read(&paths.effective_config).ok();
-    let staged = paths
-        .run
-        .join(format!("config.json.tmp-{}", std::process::id()));
+    let staged = paths.run.join(format!(
+        "config.json.tmp-{}-{}",
+        std::process::id(),
+        next_temp_nonce()
+    ));
     if let Err(err) = fs::write(&staged, composed_text.as_bytes()) {
         return failed(issue(
             file_name,
@@ -559,6 +604,19 @@ fn compose_and_preflight(
         }
     }
 
+    if let Some(root) = profile_root.as_ref()
+        && let Err((section, detail)) = crate::subscription::validate_provider_sections_json(root)
+    {
+        let (line, column) = locate_key(&profile_raw, section, profile_yaml);
+        return Err(issue(
+            &profile_name,
+            line,
+            column,
+            format!("unsafe provider configuration: {detail}"),
+            "Provider entries in profile.yaml must use type: http with a public http(s) URL; local, private and reserved hosts are rejected.".to_string(),
+        ));
+    }
+
     let whitelist = app_whitelist::load_for(paths);
     let composed = match compose_config(profile_root.as_ref(), &doc, &whitelist, cfg) {
         Ok(map) => map,
@@ -588,10 +646,9 @@ fn compose_and_preflight(
     };
 
     let _ = fs::create_dir_all(&paths.tmp);
-    let temp_path = paths
-        .tmp
-        .join(format!("preflight-{}.json", std::process::id()));
-    if let Err(err) = fs::write(&temp_path, composed_text.as_bytes()) {
+    let temp_files = PreflightTempGuard::new(paths);
+    let temp_path = &temp_files.config;
+    if let Err(err) = fs::write(temp_path, composed_text.as_bytes()) {
         return Err(issue(
             file_name,
             1,
@@ -600,9 +657,8 @@ fn compose_and_preflight(
             err.to_string(),
         ));
     }
-    let _ = crate::tun::protect_private_file(&temp_path);
+    let _ = crate::tun::protect_private_file(temp_path);
     if !slot_bin.exists() {
-        let _ = fs::remove_file(&temp_path);
         return Err(issue(
             file_name,
             1,
@@ -612,16 +668,14 @@ fn compose_and_preflight(
         ));
     }
 
-    let log_path = paths
-        .tmp
-        .join(format!("preflight-{}.log", std::process::id()));
-    let _ = fs::remove_file(&log_path);
+    let log_path = &temp_files.log;
+    let _ = fs::remove_file(log_path);
     let run_result: Result<(bool, String), std::io::Error> = (|| {
-        let log_file = fs::File::create(&log_path)?;
+        let log_file = fs::File::create(log_path)?;
         let mut cmd = Command::new(slot_bin);
         cmd.arg("-t")
             .arg("-f")
-            .arg(&temp_path)
+            .arg(temp_path)
             .arg("-d")
             .arg(&paths.preflight_data)
             .stdin(std::process::Stdio::null())
@@ -645,8 +699,8 @@ fn compose_and_preflight(
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        let combined = fs::read_to_string(&log_path).unwrap_or_default();
-        let _ = fs::remove_file(&log_path);
+        let combined = fs::read_to_string(log_path).unwrap_or_default();
+        let _ = fs::remove_file(log_path);
         if timed_out {
             return Ok((
                 false,
@@ -661,8 +715,6 @@ fn compose_and_preflight(
     let (success, combined) = match run_result {
         Ok(result) => result,
         Err(err) => {
-            let _ = fs::remove_file(&log_path);
-            let _ = fs::remove_file(&temp_path);
             return Err(issue(
                 file_name,
                 1,
@@ -673,7 +725,6 @@ fn compose_and_preflight(
         }
     };
     if !success {
-        let _ = fs::remove_file(&temp_path);
         if combined.starts_with("PREFLIGHT_TIMEOUT:") {
             let seconds = PREFLIGHT_TIMEOUT.as_secs();
             return Err(issue(
@@ -704,7 +755,6 @@ fn compose_and_preflight(
         };
         return Err(mapped);
     }
-    let _ = fs::remove_file(&temp_path);
     share_preflight_geodata(paths);
     Ok(PreparedConfig {
         text: composed_text,
@@ -761,7 +811,9 @@ fn share_preflight_geodata(paths: &RuntimePaths) {
         if fs::metadata(&dst).is_ok_and(|existing| existing.len() == meta.len()) {
             continue;
         }
-        let tmp = paths.run.join(format!("{name}.share-tmp"));
+        let tmp = paths
+            .run
+            .join(format!("{name}.share-tmp-{}", next_temp_nonce()));
         if fs::copy(&src, &tmp).is_err() {
             continue;
         }
@@ -983,6 +1035,9 @@ pub(crate) fn compose_config(
     let mut composed = Map::new();
     apply_base_defaults(&mut composed, cfg);
     if let Some(profile) = profile_root {
+        if let Err((_, detail)) = crate::subscription::validate_provider_sections_json(profile) {
+            return Err(format!("unsafe provider URL: {detail}"));
+        }
         for (key, value) in profile {
             if PROTECTED_FIELDS.contains(&key.as_str()) {
                 continue;
@@ -991,6 +1046,10 @@ pub(crate) fn compose_config(
         }
     }
     for (key, value) in &doc.legacy {
+        if matches!(key.as_str(), "rule-providers" | "proxy-providers") {
+            crate::subscription::validate_provider_section_json(key, value)
+                .map_err(|detail| format!("unsafe provider URL: {detail}"))?;
+        }
         composed.insert(key.clone(), value.clone());
     }
     // Rules: a legacy flat array replaces the subscription rules; structured
@@ -1404,6 +1463,72 @@ mod tests {
     }
 
     #[test]
+    fn non_subscription_profile_and_override_providers_use_public_url_policy() {
+        let cfg = test_cfg();
+        let whitelist = app_whitelist::AppWhitelistConfig::default();
+        let empty_doc = parse_doc(json!({}));
+        for bad in [
+            "http://localhost.:8080/rules.yaml",
+            "http://foo.local./rules.yaml",
+            "http://127.1/rules.yaml",
+            "http://0.1.2.3/rules.yaml",
+            "http://198.18.0.1/rules.yaml",
+        ] {
+            let profile = json!({
+                "proxies": [],
+                "rule-providers": {
+                    "bad": {"type": "http", "behavior": "domain", "url": bad}
+                }
+            });
+            let root = profile.as_object().unwrap();
+            let err = compose_config(Some(root), &empty_doc, &whitelist, &cfg).unwrap_err();
+            assert!(err.contains("unsafe provider URL"), "{bad}: {err}");
+        }
+
+        let good_profile = json!({
+            "proxies": [],
+            "proxy-providers": {
+                "ok": {"type": "http", "url": "https://providers.example.test/nodes.yaml"}
+            }
+        });
+        let composed = compose_config(good_profile.as_object(), &empty_doc, &whitelist, &cfg)
+            .expect("public provider URL stays accepted");
+        assert_eq!(
+            composed["proxy-providers"]["ok"]["url"],
+            "https://providers.example.test/nodes.yaml"
+        );
+
+        let bad_override = json!({
+            "rule-providers": {
+                "bad": {"type": "http", "url": "http://localhost.:8080/rules.yaml"}
+            }
+        });
+        let err = override_doc::validate_document(&bad_override).unwrap_err();
+        assert_eq!(err.code, "INVALID_VALUE");
+        let non_http = json!({
+            "proxy-providers": {
+                "local": {"type": "file", "path": "./ruleset/local.yaml"}
+            }
+        });
+        assert_eq!(
+            override_doc::validate_document(&non_http).unwrap_err().code,
+            "INVALID_VALUE"
+        );
+        let good_override = json!({
+            "rule-providers": {
+                "ok": {"type": "http", "url": "https://rules.example.test/rules.yaml"}
+            }
+        });
+        let doc =
+            override_doc::validate_document(&good_override).expect("public override provider");
+        let composed = compose_config(None, &doc, &whitelist, &cfg).unwrap();
+        assert_eq!(
+            composed["rule-providers"]["ok"]["url"],
+            "https://rules.example.test/rules.yaml"
+        );
+    }
+
+    #[test]
     fn tun_linkage_injects_neutral_dns_and_tailscale_baseline() {
         let mut composed = Map::new();
         composed.insert("tun".into(), json!({"stack": "mixed", "mtu": 1400}));
@@ -1629,6 +1754,118 @@ mod tests {
             fs::read(paths.run.join("GeoSite.dat")).unwrap(),
             b"geosite-bytes"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "weir-config-pipeline-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    fn assert_no_preflight_temp_files(paths: &RuntimePaths) {
+        let leftovers: Vec<String> = fs::read_dir(&paths.tmp)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().to_string())
+                    .filter(|name| name.starts_with("preflight-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "preflight temp files were not cleaned up: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn preflight_temp_names_are_unique_across_concurrent_runs() {
+        let root = unique_test_dir("names");
+        let paths = RuntimePaths::new(&root);
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let paths = paths.clone();
+            threads.push(std::thread::spawn(move || {
+                (0..16)
+                    .map(|_| preflight_temp_files(&paths))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut names = std::collections::HashSet::new();
+        let pid = std::process::id();
+        for thread in threads {
+            for (config, log) in thread.join().expect("preflight naming thread") {
+                let config_name = config
+                    .file_name()
+                    .expect("config file name")
+                    .to_string_lossy()
+                    .to_string();
+                let log_name = log
+                    .file_name()
+                    .expect("log file name")
+                    .to_string_lossy()
+                    .to_string();
+                let prefix = format!("preflight-{pid}-");
+                assert!(config_name.starts_with(&prefix), "{config_name}");
+                assert!(log_name.starts_with(&prefix), "{log_name}");
+                assert!(config_name.ends_with(".json"), "{config_name}");
+                assert!(log_name.ends_with(".log"), "{log_name}");
+                assert_eq!(
+                    config_name.trim_end_matches(".json"),
+                    log_name.trim_end_matches(".log"),
+                    "config and log must share the same nonce"
+                );
+                assert_ne!(config_name, format!("preflight-{pid}.json"));
+                assert!(names.insert(config_name));
+                assert!(names.insert(log_name));
+            }
+        }
+        assert_eq!(names.len(), 8 * 16 * 2);
+    }
+
+    #[test]
+    fn preflight_cleans_unique_temp_files_on_error_paths() {
+        let root = unique_test_dir("cleanup");
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        fs::write(&paths.override_json, "{\n}\n").unwrap();
+        let cfg = test_cfg();
+
+        // Missing core binary: the composed temp file is staged, then cleaned.
+        let missing_bin = root.join("missing-core.exe");
+        let report =
+            preflight_override_text(&paths, &missing_bin, "{\n}\n", "override.json", false, &cfg);
+        assert!(!report.valid);
+        assert!(
+            report
+                .issue
+                .as_ref()
+                .is_some_and(|issue| issue.summary.contains("core binary missing"))
+        );
+        assert_no_preflight_temp_files(&paths);
+
+        // A binary that fails to spawn after both temp paths were created must
+        // still leave no preflight config or log behind.
+        let fake_bin = root.join("fake-core.exe");
+        fs::write(&fake_bin, b"not a real executable").unwrap();
+        let report =
+            preflight_override_text(&paths, &fake_bin, "{\n}\n", "override.json", false, &cfg);
+        assert!(!report.valid);
+        assert_no_preflight_temp_files(&paths);
+
+        // The RAII guard also cleans up when files were created directly.
+        {
+            let files = PreflightTempGuard::new(&paths);
+            fs::write(&files.config, b"{}").unwrap();
+            fs::write(&files.log, b"log").unwrap();
+        }
+        assert_no_preflight_temp_files(&paths);
         let _ = fs::remove_dir_all(&root);
     }
 }

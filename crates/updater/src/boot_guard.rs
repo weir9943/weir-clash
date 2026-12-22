@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(15);
 pub const MAX_STARTUP_CRASHES: u32 = 2;
+const MAX_PREV_EXE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct RollbackNotice {
@@ -97,6 +99,22 @@ fn pending_matches(state: &BootGuardState, version: &str) -> bool {
 }
 
 pub fn startup_check(home: &Path, exe: &Path, version: &str) -> StartupOutcome {
+    startup_check_with_replacer(home, exe, version, |staged| {
+        self_replace::self_replace(staged)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    })
+}
+
+fn startup_check_with_replacer<F>(
+    home: &Path,
+    exe: &Path,
+    version: &str,
+    replace: F,
+) -> StartupOutcome
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
     let mut state = load_state(home);
     if pending_matches(&state, version) && !state.healthy {
         if state.pending_active {
@@ -105,80 +123,7 @@ pub fn startup_check(home: &Path, exe: &Path, version: &str) -> StartupOutcome {
             state.pending_since = Some(now_unix());
         }
         if state.startup_crashes >= MAX_STARTUP_CRASHES {
-            let prev = prev_path_for(exe);
-            if prev.exists() {
-                let hash_ok = if state.pending_prev_sha256.trim().is_empty() {
-                    true
-                } else {
-                    fs::read(&prev)
-                        .ok()
-                        .map(|bytes| crate::verify::sha256_hex(&bytes))
-                        .is_some_and(|hash| {
-                            hash.eq_ignore_ascii_case(state.pending_prev_sha256.trim())
-                        })
-                };
-                if !hash_ok {
-                    tracing::error!(target: "weir::boot_guard", "previous release hash mismatch; refusing rollback");
-                    state.pending_version = None;
-                    state.pending_since = None;
-                    state.startup_crashes = 0;
-                    state.pending_active = false;
-                    state.pending_prev_sha256.clear();
-                    let _ = save_state(home, &state);
-                    return StartupOutcome::Normal;
-                }
-                let temp = exe.with_file_name(format!(
-                    "restore-{}-{}.exe",
-                    std::process::id(),
-                    now_unix()
-                ));
-                match fs::copy(&prev, &temp) {
-                    Ok(_) => {
-                        if let Err(err) = self_replace::self_replace(&temp) {
-                            let _ = fs::remove_file(&temp);
-                            tracing::error!(target: "weir::boot_guard", %err, "self-replace rollback failed");
-                        } else {
-                            let _ = fs::remove_file(&temp);
-                            let bad = state.pending_version.clone().unwrap_or_default();
-                            if !bad.is_empty() && !state.blacklist.contains(&bad) {
-                                state.blacklist.push(bad.clone());
-                            }
-                            let restored = if state.last_good_version.is_empty() {
-                                version.to_string()
-                            } else {
-                                state.last_good_version.clone()
-                            };
-                            let notice = RollbackNotice {
-                                from_version: bad,
-                                to_version: restored.clone(),
-                                at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                            };
-                            state.current_version = restored.clone();
-                            state.last_good_version = restored;
-                            state.pending_version = None;
-                            state.pending_since = None;
-                            state.startup_crashes = 0;
-                            state.pending_active = false;
-                            state.pending_prev_sha256.clear();
-                            state.healthy = true;
-                            state.rollback_notice = Some(notice.clone());
-                            let _ = save_state(home, &state);
-                            return StartupOutcome::RolledBack(notice);
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(target: "weir::boot_guard", %err, "cannot copy .prev for rollback");
-                    }
-                }
-            } else {
-                state.pending_version = None;
-                state.pending_since = None;
-                state.startup_crashes = 0;
-                state.pending_active = false;
-                state.pending_prev_sha256.clear();
-                let _ = save_state(home, &state);
-                return StartupOutcome::Normal;
-            }
+            return rollback_pending(home, exe, version, &mut state, replace);
         }
         state.pending_active = true;
         let attempt = state.startup_crashes;
@@ -197,6 +142,140 @@ pub fn startup_check(home: &Path, exe: &Path, version: &str) -> StartupOutcome {
         let _ = save_state(home, &state);
     }
     StartupOutcome::Normal
+}
+
+fn clear_pending_fields(state: &mut BootGuardState) {
+    state.pending_version = None;
+    state.pending_since = None;
+    state.startup_crashes = 0;
+    state.pending_active = false;
+    state.pending_prev_sha256.clear();
+}
+
+/// Reads `.prev` once into memory with a size bound and verifies its digest.
+/// The returned bytes are the exact bytes that were hashed, eliminating the
+/// hash-then-copy race between validation and rollback.
+fn read_verified_prev(prev: &Path, expected_sha256: &str) -> Result<Vec<u8>, String> {
+    let expected = expected_sha256.trim();
+    if expected.is_empty() {
+        return Err("missing expected previous release hash".to_string());
+    }
+    let file = fs::File::open(prev).map_err(|err| format!("cannot open .prev: {err}"))?;
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_PREV_EXE_BYTES.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read .prev: {err}"))?;
+    if bytes.len() as u64 > MAX_PREV_EXE_BYTES {
+        return Err(format!(".prev exceeds the {MAX_PREV_EXE_BYTES} byte limit"));
+    }
+    let actual = crate::verify::sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err("previous release hash mismatch".to_string());
+    }
+    Ok(bytes)
+}
+
+fn write_verified_staged(staged: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file =
+        fs::File::create(staged).map_err(|err| format!("cannot create restore file: {err}"))?;
+    file.write_all(bytes)
+        .map_err(|err| format!("cannot write restore file: {err}"))?;
+    file.sync_all()
+        .map_err(|err| format!("cannot flush restore file: {err}"))?;
+    Ok(())
+}
+
+fn rollback_pending<F>(
+    home: &Path,
+    exe: &Path,
+    version: &str,
+    state: &mut BootGuardState,
+    replace: F,
+) -> StartupOutcome
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let prev = prev_path_for(exe);
+    let expected_hash = state.pending_prev_sha256.trim().to_string();
+    if expected_hash.is_empty() {
+        tracing::error!(
+            target: "weir::boot_guard",
+            "missing previous release hash; refusing rollback"
+        );
+        clear_pending_fields(state);
+        let _ = save_state(home, state);
+        return StartupOutcome::Normal;
+    }
+    if !prev.is_file() {
+        clear_pending_fields(state);
+        let _ = save_state(home, state);
+        return StartupOutcome::Normal;
+    }
+    let verified = match read_verified_prev(&prev, &expected_hash) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::error!(
+                target: "weir::boot_guard",
+                %err,
+                "previous release validation failed; refusing rollback"
+            );
+            clear_pending_fields(state);
+            let _ = save_state(home, state);
+            return StartupOutcome::Normal;
+        }
+    };
+    let staged = exe.with_file_name(format!("restore-{}-{}.exe", std::process::id(), now_unix()));
+    if let Err(err) = write_verified_staged(&staged, &verified) {
+        let _ = fs::remove_file(&staged);
+        tracing::error!(
+            target: "weir::boot_guard",
+            %err,
+            "cannot stage verified previous release"
+        );
+        state.pending_active = true;
+        let attempt = state.startup_crashes;
+        let _ = save_state(home, state);
+        return StartupOutcome::PendingAttempt { attempt };
+    }
+    if let Err(err) = replace(&staged) {
+        let _ = fs::remove_file(&staged);
+        tracing::error!(
+            target: "weir::boot_guard",
+            %err,
+            "self-replace rollback failed"
+        );
+        state.pending_active = true;
+        let attempt = state.startup_crashes;
+        let _ = save_state(home, state);
+        return StartupOutcome::PendingAttempt { attempt };
+    }
+    let _ = fs::remove_file(&staged);
+    let bad = state.pending_version.clone().unwrap_or_default();
+    if !bad.is_empty() && !state.blacklist.contains(&bad) {
+        state.blacklist.push(bad.clone());
+    }
+    let restored = if state.last_good_version.is_empty() {
+        version.to_string()
+    } else {
+        state.last_good_version.clone()
+    };
+    let notice = RollbackNotice {
+        from_version: bad,
+        to_version: restored.clone(),
+        at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    };
+    state.current_version = restored.clone();
+    state.last_good_version = restored;
+    state.pending_version = None;
+    state.pending_since = None;
+    state.startup_crashes = 0;
+    state.pending_active = false;
+    state.pending_prev_sha256.clear();
+    state.healthy = true;
+    state.rollback_notice = Some(notice.clone());
+    let _ = save_state(home, state);
+    StartupOutcome::RolledBack(notice)
 }
 
 /// Spawns the 15 second healthy timer for the running shell.
@@ -298,6 +377,144 @@ mod tests {
         let state = load_state(&home);
         assert_eq!(state.startup_crashes, 0);
         assert!(state.pending_active);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    fn temp_guard_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "weir-boot-guard-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&home).expect("create temp home");
+        home
+    }
+
+    fn seed_pending_rollback(
+        home: &Path,
+        exe: &Path,
+        prev_bytes: &[u8],
+        expected_hash: Option<&str>,
+        exe_bytes: &[u8],
+    ) {
+        fs::write(exe, exe_bytes).expect("write current exe");
+        fs::write(prev_path_for(exe), prev_bytes).expect("write .prev");
+        record_pending_update(home, "0.2.0", "0.3.0", expected_hash).expect("record pending");
+        let mut state = load_state(home);
+        state.startup_crashes = MAX_STARTUP_CRASHES;
+        state.pending_active = true;
+        save_state(home, &state).expect("seed crash count");
+    }
+
+    fn assert_no_restore_artifacts(home: &Path) {
+        let leftovers: Vec<String> = fs::read_dir(home)
+            .expect("read temp home")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staged restore files must not remain: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn rollback_rejects_empty_prev_hash() {
+        let home = temp_guard_home("empty-hash");
+        let exe = home.join("Weir.exe");
+        let prev_bytes = b"previous-good-exe".to_vec();
+        let exe_bytes = b"current-broken-exe".to_vec();
+        seed_pending_rollback(&home, &exe, &prev_bytes, None, &exe_bytes);
+        let replaced = std::cell::Cell::new(false);
+        let outcome = startup_check_with_replacer(&home, &exe, "0.3.0", |_| {
+            replaced.set(true);
+            Err("replacement must not run".to_string())
+        });
+        assert_eq!(outcome, StartupOutcome::Normal);
+        assert!(!replaced.get(), "empty hash must never reach replacement");
+        assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
+        assert_eq!(fs::read(prev_path_for(&exe)).unwrap(), prev_bytes);
+        let state = load_state(&home);
+        assert!(state.pending_version.is_none());
+        assert!(state.pending_prev_sha256.is_empty());
+        assert!(state.blacklist.is_empty());
+        assert_no_restore_artifacts(&home);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rollback_rejects_tampered_prev_without_partial_replacement() {
+        let home = temp_guard_home("tampered");
+        let exe = home.join("Weir.exe");
+        let expected = crate::verify::sha256_hex(b"previous-good-exe");
+        let tampered_prev = b"tampered-prev-exe".to_vec();
+        let exe_bytes = b"current-broken-exe".to_vec();
+        seed_pending_rollback(&home, &exe, &tampered_prev, Some(&expected), &exe_bytes);
+        let replaced = std::cell::Cell::new(false);
+        let outcome = startup_check_with_replacer(&home, &exe, "0.3.0", |_| {
+            replaced.set(true);
+            Err("replacement must not run".to_string())
+        });
+        assert_eq!(outcome, StartupOutcome::Normal);
+        assert!(
+            !replaced.get(),
+            "tampered .prev must never reach replacement"
+        );
+        assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
+        assert_eq!(fs::read(prev_path_for(&exe)).unwrap(), tampered_prev);
+        let state = load_state(&home);
+        assert!(state.pending_version.is_none());
+        assert!(state.pending_prev_sha256.is_empty());
+        assert!(state.blacklist.is_empty());
+        assert!(state.rollback_notice.is_none());
+        assert_no_restore_artifacts(&home);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rollback_restores_verified_prev_bytes() {
+        let home = temp_guard_home("restore");
+        let exe = home.join("Weir.exe");
+        let prev_bytes = b"previous-good-exe".to_vec();
+        let expected = crate::verify::sha256_hex(&prev_bytes);
+        let exe_bytes = b"current-broken-exe".to_vec();
+        seed_pending_rollback(&home, &exe, &prev_bytes, Some(&expected), &exe_bytes);
+        let target = exe.clone();
+        let expected_stage = prev_bytes.clone();
+        let outcome = startup_check_with_replacer(&home, &exe, "0.3.0", move |staged| {
+            let staged_bytes = fs::read(staged).map_err(|err| err.to_string())?;
+            assert_eq!(
+                staged_bytes, expected_stage,
+                "staged rollback must carry the verified .prev bytes"
+            );
+            fs::rename(staged, &target).map_err(|err| err.to_string())
+        });
+        let notice = match outcome {
+            StartupOutcome::RolledBack(notice) => notice,
+            other => panic!("expected rollback outcome, got {other:?}"),
+        };
+        assert_eq!(notice.from_version, "0.3.0");
+        assert_eq!(notice.to_version, "0.2.0");
+        assert_eq!(fs::read(&exe).unwrap(), prev_bytes);
+        let state = load_state(&home);
+        assert!(state.blacklist.contains(&"0.3.0".to_string()));
+        assert!(state.pending_version.is_none());
+        assert!(state.pending_prev_sha256.is_empty());
+        assert_eq!(state.current_version, "0.2.0");
+        assert_eq!(state.last_good_version, "0.2.0");
+        assert!(state.healthy);
+        assert_eq!(
+            state
+                .rollback_notice
+                .as_ref()
+                .map(|n| n.from_version.as_str()),
+            Some("0.3.0")
+        );
+        assert_no_restore_artifacts(&home);
         let _ = fs::remove_dir_all(&home);
     }
 }

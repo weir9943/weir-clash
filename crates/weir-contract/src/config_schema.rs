@@ -122,7 +122,7 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         default: "stable",
         effect: SettingEffect::Live,
         group: "update",
-        description: "Update channel: stable (vX.Y.Z) or preview (vX.Y.Z-preview.N).",
+        description: "Update channel: stable (vX.Y.Z) or preview (vX.Y.Z-preview.N). Explicit user selections set update_channel_explicit=true so preview builds keep them across upgrades.",
     },
     SettingSpec {
         key: "update_mode",
@@ -317,7 +317,8 @@ pub fn settings_schema_json() -> Value {
         },
         "legacy_migrations": {
             "launch_at_login=true without autostart_mode": "autostart_mode=user",
-            "update_track=nightly without update_channel": "update_channel=preview"
+            "update_track=nightly without update_channel": "update_channel=preview",
+            "update_channel=stable without update_channel_explicit=true on preview builds": "update_channel=preview"
         },
         "keys": keys
     })

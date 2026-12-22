@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use weir_contract::{
     AgentControl, AppWhitelistEntry, CONTRACT_VERSION, ConfigIssueSnapshot, ConfigStatusSnapshot,
     ControlInfo, FailoverSnapshot, ProxyNodeSnapshot, RpcRequest, RpcResponse, RuntimePaths,
-    SupervisorSnapshot, TunSnapshot, normalize_slot, weir_text, write_control_info,
+    SupervisorSnapshot, TunSnapshot, normalize_slot, weir_text,
 };
 
 use crate::agent::{sanitize_external, sanitize_name, sanitize_rule, sanitize_text};
@@ -437,6 +437,130 @@ fn pick_free_port() -> Result<u16, String> {
     Ok(port)
 }
 
+/// Requested control port. `0` means the OS assigns an ephemeral loopback
+/// port; `WEIR_CONTROL_PORT` is honored only as an explicit test/integration
+/// override and invalid values fall back to `0`, never to a fixed port.
+fn desired_control_port(override_value: Option<&str>) -> u16 {
+    override_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+fn bind_control_listener(requested_port: u16) -> Result<(TcpListener, u16), String> {
+    let listener = TcpListener::bind(("127.0.0.1", requested_port))
+        .map_err(|e| format!("control port {requested_port} unavailable: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    Ok((listener, port))
+}
+
+fn control_exe_path() -> String {
+    let text = std::env::current_exe()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_default();
+    text.strip_prefix(r"\\?\")
+        .unwrap_or(text.as_str())
+        .to_string()
+}
+
+fn control_record_is_stale(info: &ControlInfo, live_image: Option<&str>) -> bool {
+    if info.contract != CONTRACT_VERSION
+        || info.port == 0
+        || info.pid == 0
+        || info.exe_path.trim().is_empty()
+    {
+        return true;
+    }
+    match live_image {
+        Some(image) => !weir_contract::autostart::same_exe_path(image, &info.exe_path),
+        None => true,
+    }
+}
+
+/// Removes a stale `run/control.json` before a new supervisor starts. A live
+/// record matching its process image is left for the subsequent atomic write.
+fn cleanup_stale_control_file(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let stale = match serde_json::from_slice::<ControlInfo>(&bytes) {
+        Ok(info) => {
+            let live_image = (info.pid != 0)
+                .then(|| weir_contract::instance::process_image_path(info.pid))
+                .flatten();
+            control_record_is_stale(&info, live_image.as_deref())
+        }
+        Err(_) => true,
+    };
+    if stale {
+        fs::remove_file(path).is_ok()
+    } else {
+        false
+    }
+}
+
+fn write_private_control_info(path: &Path, info: &ControlInfo) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let bytes =
+        serde_json::to_vec_pretty(info).map_err(|err| std::io::Error::other(err.to_string()))?;
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    let _ = crate::tun::protect_private_file(&tmp);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let _ = crate::tun::protect_private_file(path);
+    Ok(())
+}
+
+fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!("{name}.tmp-{}", std::process::id()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let _ = crate::tun::protect_private_file(&tmp);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let _ = crate::tun::protect_private_file(path);
+    Ok(())
+}
+
+fn remove_control_file_if_owned(path: &Path, pid: u32, token: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_slice::<ControlInfo>(&bytes) else {
+        return false;
+    };
+    if info.pid != pid || info.token != token {
+        return false;
+    }
+    fs::remove_file(path).is_ok()
+}
+
 impl Supervisor {
     pub fn bootstrap(paths: RuntimePaths) -> Result<(Self, TcpListener), String> {
         paths.ensure_dirs().map_err(|e| e.to_string())?;
@@ -447,13 +571,10 @@ impl Supervisor {
         let active_slot = manifest.active_slot.clone();
         let last_known_good = manifest.last_known_good.clone();
 
-        let control_port = std::env::var("WEIR_CONTROL_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(weir_contract::DEFAULT_CONTROL_PORT);
-        let listener = TcpListener::bind(("127.0.0.1", control_port))
-            .map_err(|e| format!("control port {control_port} unavailable: {e}"))?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let control_override = std::env::var("WEIR_CONTROL_PORT").ok();
+        let requested_control_port = desired_control_port(control_override.as_deref());
+        let stale_control_removed = cleanup_stale_control_file(&paths.control_file);
+        let (listener, control_port) = bind_control_listener(requested_control_port)?;
 
         let started_at = now();
         let token = random_secret_hex();
@@ -635,6 +756,8 @@ impl Supervisor {
             let base = minimal_base_config(&cfg);
             let _ = fs::write(&sup.paths.effective_config, &base);
             let _ = fs::write(&sup.paths.last_good_config, &base);
+            let _ = crate::tun::protect_private_file(&sup.paths.effective_config);
+            let _ = crate::tun::protect_private_file(&sup.paths.last_good_config);
             sup.log("effective config was absent; wrote locked minimal base config");
         }
 
@@ -715,14 +838,18 @@ impl Supervisor {
 
         let control = ControlInfo {
             contract: CONTRACT_VERSION,
-            port: control_port,
+            port: sup.control_port,
             token: sup.token.clone(),
+            pid: std::process::id(),
+            exe_path: control_exe_path(),
         };
-        write_control_info(&sup.paths.control_file, &control).map_err(|e| e.to_string())?;
-        let _ = crate::tun::protect_private_file(&sup.paths.control_file);
+        write_private_control_info(&sup.paths.control_file, &control).map_err(|e| e.to_string())?;
         sup.log(format!(
-            "control endpoint ready on 127.0.0.1:{} (contract v{})",
-            control_port, CONTRACT_VERSION
+            "control endpoint ready on 127.0.0.1:{} (contract v{}, pid={}, stale_removed={})",
+            sup.control_port,
+            CONTRACT_VERSION,
+            std::process::id(),
+            stale_control_removed
         ));
         Ok((sup, listener))
     }
@@ -774,7 +901,7 @@ impl Supervisor {
                         self.refresh_tun_alignment();
                     }
                 }
-                if changed && !self.config_apply_inflight && !self.profile_apply_inflight {
+                if changed && !self.apply_inflight() {
                     if override_hash.is_some() {
                         self.last_override_hash = override_hash;
                     }
@@ -791,7 +918,8 @@ impl Supervisor {
             self.tun_core_pid = None;
         }
         self.stop_core();
-        let _ = fs::remove_file(&self.paths.control_file);
+        let _ =
+            remove_control_file_if_owned(&self.paths.control_file, std::process::id(), &self.token);
         self.log("supervisor stopped");
     }
 
@@ -926,7 +1054,7 @@ impl Supervisor {
             "cli" | "mcp" => {
                 if matches!(
                     req.op.as_str(),
-                    "install_tun_service" | "uninstall_tun_service"
+                    "install_tun_service" | "uninstall_tun_service" | "update_tun_service"
                 ) {
                     return Some(RpcResponse::err(
                         id,
@@ -1013,6 +1141,23 @@ impl Supervisor {
         );
     }
 
+    fn apply_inflight(&self) -> bool {
+        self.profile_apply_inflight || self.config_apply_inflight
+    }
+
+    /// Serializes background preflight workers against synchronous config
+    /// applies so they cannot race on shared temp or effective config files
+    /// or publish a stale result after a newer change.
+    fn reject_apply_busy(&self, id: u64) -> Option<RpcResponse> {
+        self.apply_inflight().then(|| {
+            RpcResponse::err(
+                id,
+                "SUBSCRIPTION_BUSY",
+                "another profile or config apply is running",
+            )
+        })
+    }
+
     fn execute_request(&mut self, req: RpcRequest) -> RpcResponse {
         self.harvest_delay_completions();
         let id = req.id;
@@ -1040,6 +1185,9 @@ impl Supervisor {
             "config_patch" => self.handle_config_patch(id, &req.params),
             "diagnostics_export" => self.handle_diagnostics_export(id, &req.source),
             "revalidate_config" => {
+                if let Some(busy) = self.reject_apply_busy(id) {
+                    return busy;
+                }
                 self.revalidate_config(true, true);
                 RpcResponse::ok(id, self.snapshot_value())
             }
@@ -1099,6 +1247,9 @@ impl Supervisor {
                 }
             }
             "set_core_enabled" => {
+                if let Some(busy) = self.reject_apply_busy(id) {
+                    return busy;
+                }
                 let enabled = req
                     .params
                     .get("enabled")
@@ -1135,6 +1286,9 @@ impl Supervisor {
                 RpcResponse::ok(id, self.snapshot_value())
             }
             "switch_slot" => {
+                if let Some(busy) = self.reject_apply_busy(id) {
+                    return busy;
+                }
                 let Some(slot) = req
                     .params
                     .get("slot")
@@ -1339,7 +1493,7 @@ impl Supervisor {
                 let Some(text) = req.params.get("text").and_then(Value::as_str) else {
                     return RpcResponse::err(id, "BAD_PARAM", "text is required");
                 };
-                if self.profile_apply_inflight {
+                if self.apply_inflight() {
                     return RpcResponse::err(
                         id,
                         "SUBSCRIPTION_BUSY",
@@ -1385,7 +1539,7 @@ impl Supervisor {
                 if yaml.len() > 8 * 1024 * 1024 {
                     return RpcResponse::err(id, "BAD_PARAM", "profile file is too large");
                 }
-                if self.profile_apply_inflight {
+                if self.apply_inflight() {
                     return RpcResponse::err(
                         id,
                         "SUBSCRIPTION_BUSY",
@@ -1426,7 +1580,7 @@ impl Supervisor {
                 let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
                     return RpcResponse::err(id, "BAD_PARAM", "id is required");
                 };
-                if self.profile_apply_inflight {
+                if self.apply_inflight() {
                     return RpcResponse::err(
                         id,
                         "SUBSCRIPTION_BUSY",
@@ -1456,7 +1610,7 @@ impl Supervisor {
                 let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
                     return RpcResponse::err(id, "BAD_PARAM", "id is required");
                 };
-                if self.profile_apply_inflight || self.config_apply_inflight {
+                if self.apply_inflight() {
                     return RpcResponse::err(
                         id,
                         "SUBSCRIPTION_BUSY",
@@ -1522,6 +1676,9 @@ impl Supervisor {
                 RpcResponse::ok(id, self.snapshot_value())
             }
             "app_whitelist_set" => {
+                if let Some(busy) = self.reject_apply_busy(id) {
+                    return busy;
+                }
                 let enabled = req
                     .params
                     .get("enabled")
@@ -1634,6 +1791,9 @@ impl Supervisor {
                 json!({ "tun": self.tun_snapshot(), "revision": self.revision }),
             ),
             "set_tun_enabled" => {
+                if let Some(busy) = self.reject_apply_busy(id) {
+                    return busy;
+                }
                 let enabled = match param_bool(&req.params, "enabled") {
                     Ok(Some(value)) => value,
                     Ok(None) => {
@@ -1698,6 +1858,9 @@ impl Supervisor {
                 )
             }
             "uninstall_tun_service" => {
+                if let Some(busy) = self.reject_apply_busy(id) {
+                    return busy;
+                }
                 if self.tun_job_inflight {
                     return RpcResponse::err(
                         id,
@@ -2100,6 +2263,9 @@ impl Supervisor {
             Ok(value) => value.unwrap_or(false),
             Err(err) => return RpcResponse::err(id, "BAD_PARAM", err),
         };
+        if !dry_run && let Some(busy) = self.reject_apply_busy(id) {
+            return busy;
+        }
         let Some(partial) = params.get("partial").and_then(Value::as_object) else {
             return RpcResponse::err(id, "BAD_PARAM", "partial must be a JSON object");
         };
@@ -3576,6 +3742,13 @@ impl Supervisor {
     }
 
     fn spawn_profile_worker(&mut self, job: ProfileJob, yaml: String) {
+        if self.apply_inflight() {
+            self.fail_profile_job(
+                job,
+                "another profile or config apply is running".to_string(),
+            );
+            return;
+        }
         let paths = self.paths.clone();
         let slot_bin = self.slot_bin_path();
         let cfg = self.pipeline_config(false);
@@ -3597,7 +3770,7 @@ impl Supervisor {
     }
 
     fn spawn_active_config_worker(&mut self, kind: ConfigJobKind) {
-        if self.config_apply_inflight || self.profile_apply_inflight {
+        if self.apply_inflight() {
             return;
         }
         let paths = self.paths.clone();
@@ -3723,32 +3896,34 @@ impl Supervisor {
         let profile_path = self.paths.profile_yaml.clone();
         let previous = fs::read(&profile_path).ok();
         let previous_last_good = fs::read(&self.paths.last_good_config).ok();
-        let staged = self
-            .paths
-            .run
-            .join(format!("profile.yaml.tmp-{}", std::process::id()));
-        if let Err(err) = fs::write(&staged, yaml.as_bytes()) {
-            let _ = fs::remove_file(&staged);
-            let message = format!(
-                weir_text!("无法暂存新配置：{}", "Cannot stage the new profile: {}"),
-                err
-            );
+        let stage_profile = |bytes: &[u8], message: &str| -> Result<(), String> {
+            let staged = self
+                .paths
+                .run
+                .join(format!("profile.yaml.tmp-{}", std::process::id()));
+            if let Err(err) = fs::write(&staged, bytes) {
+                let _ = fs::remove_file(&staged);
+                return Err(format!(
+                    weir_text!("无法暂存新配置：{}", "Cannot stage the new profile: {}"),
+                    err
+                ));
+            }
+            let _ = crate::tun::protect_private_file(&staged);
+            if let Err(err) = fs::rename(&staged, &profile_path) {
+                let _ = fs::remove_file(&staged);
+                return Err(format!("{}{}", message, err));
+            }
+            let _ = crate::tun::protect_private_file(&profile_path);
+            Ok(())
+        };
+        let stage_error = weir_text!(
+            "无法替换配置文件：{}",
+            "Cannot replace the profile file: {}"
+        );
+        if let Err(message) = stage_profile(yaml.as_bytes(), stage_error) {
             self.fail_profile_job(job, message);
             return;
         }
-        if let Err(err) = fs::rename(&staged, &profile_path) {
-            let _ = fs::remove_file(&staged);
-            let message = format!(
-                weir_text!(
-                    "无法替换配置文件：{}",
-                    "Cannot replace the profile file: {}"
-                ),
-                err
-            );
-            self.fail_profile_job(job, message);
-            return;
-        }
-        let _ = crate::tun::protect_private_file(&profile_path);
         self.last_override_hash = fs::read(self.paths.active_override())
             .ok()
             .map(|bytes| hash_bytes(&bytes));
@@ -3760,14 +3935,14 @@ impl Supervisor {
                 let summary = sanitize_text(&issue.summary);
                 match previous {
                     Some(bytes) => {
-                        let _ = fs::write(&profile_path, bytes);
+                        let _ = write_private_bytes_atomic(&profile_path, &bytes);
                     }
                     None => {
                         let _ = fs::remove_file(&profile_path);
                     }
                 }
                 if let Some(bytes) = previous_last_good {
-                    let _ = fs::write(&self.paths.last_good_config, bytes);
+                    let _ = write_private_bytes_atomic(&self.paths.last_good_config, &bytes);
                 }
                 let _ = crate::tun::protect_private_file(&profile_path);
                 let _ = crate::tun::protect_private_file(&self.paths.last_good_config);
@@ -4105,7 +4280,7 @@ impl Supervisor {
     }
 
     fn harvest_subscription(&mut self) {
-        if self.profile_apply_inflight {
+        if self.apply_inflight() {
             return;
         }
         let Some(outcome) = self.subscriptions.poll() else {
@@ -5312,6 +5487,244 @@ mod tests {
         assert!(!sup.healthy);
         assert_eq!(sup.core_restart_attempts, 1);
         assert!(sup.next_core_restart_at.is_some());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    fn unique_test_home(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "weir-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn desired_control_port_defaults_to_ephemeral_and_honors_override() {
+        assert_eq!(desired_control_port(None), 0);
+        assert_eq!(desired_control_port(Some("")), 0);
+        assert_eq!(desired_control_port(Some("   ")), 0);
+        assert_eq!(desired_control_port(Some("0")), 0);
+        assert_eq!(desired_control_port(Some("not-a-port")), 0);
+        assert_eq!(desired_control_port(Some(" 54321 ")), 54321);
+    }
+
+    #[test]
+    fn control_listener_binds_ephemeral_loopback_port_and_persists_owner_metadata() {
+        let (listener, port) = bind_control_listener(desired_control_port(None)).expect("bind");
+        assert_ne!(port, 0);
+        let addr = listener.local_addr().expect("listener addr");
+        assert!(addr.ip().is_loopback());
+        drop(listener);
+
+        let home = unique_test_home("control-meta");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let info = ControlInfo {
+            contract: CONTRACT_VERSION,
+            port,
+            token: "a".repeat(64),
+            pid: std::process::id(),
+            exe_path: r"C:\Apps\Weir\bin\weir.exe".to_string(),
+        };
+        write_private_control_info(&paths.control_file, &info).unwrap();
+        let parsed = weir_contract::read_control_info(&paths.control_file).expect("control reads");
+        assert_eq!(parsed.port, port);
+        assert_eq!(parsed.pid, std::process::id());
+        assert_eq!(parsed.exe_path, info.exe_path);
+        assert!(info.has_owner_metadata());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stale_control_file_is_cleaned_before_start_and_owned_file_removal_is_safe() {
+        let home = unique_test_home("control-stale");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+
+        fs::write(&paths.control_file, b"not json").unwrap();
+        assert!(cleanup_stale_control_file(&paths.control_file));
+        assert!(!paths.control_file.exists());
+
+        fs::write(
+            &paths.control_file,
+            br#"{"contract":1,"port":47811,"token":"legacy"}"#,
+        )
+        .unwrap();
+        assert!(cleanup_stale_control_file(&paths.control_file));
+        assert!(!paths.control_file.exists());
+
+        let dead = ControlInfo {
+            contract: CONTRACT_VERSION,
+            port: 50000,
+            token: "b".repeat(64),
+            pid: u32::MAX,
+            exe_path: r"C:\Apps\Weir\bin\weir.exe".to_string(),
+        };
+        write_private_control_info(&paths.control_file, &dead).unwrap();
+        assert!(cleanup_stale_control_file(&paths.control_file));
+        assert!(!paths.control_file.exists());
+
+        assert!(control_record_is_stale(&dead, None));
+        let live = ControlInfo {
+            pid: 42,
+            ..dead.clone()
+        };
+        assert!(!control_record_is_stale(
+            &live,
+            Some(r"c:/apps/weir/bin/WEIR.EXE")
+        ));
+        assert!(control_record_is_stale(&live, Some(r"C:\Other\weir.exe")));
+        assert!(control_record_is_stale(
+            &ControlInfo {
+                port: 0,
+                ..live.clone()
+            },
+            Some(r"C:\Apps\Weir\bin\weir.exe")
+        ));
+
+        let owned = ControlInfo {
+            contract: CONTRACT_VERSION,
+            port: 50001,
+            token: "c".repeat(64),
+            pid: std::process::id(),
+            exe_path: r"C:\Apps\Weir\bin\weir.exe".to_string(),
+        };
+        write_private_control_info(&paths.control_file, &owned).unwrap();
+        assert!(!remove_control_file_if_owned(
+            &paths.control_file,
+            std::process::id(),
+            "wrong-token"
+        ));
+        assert!(paths.control_file.exists());
+        assert!(remove_control_file_if_owned(
+            &paths.control_file,
+            std::process::id(),
+            &owned.token
+        ));
+        assert!(!paths.control_file.exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_supervisor_control_record_is_not_treated_as_stale() {
+        let home = unique_test_home("control-live");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let image = weir_contract::instance::process_image_path(std::process::id())
+            .expect("current process image");
+        let info = ControlInfo {
+            contract: CONTRACT_VERSION,
+            port: 50002,
+            token: "d".repeat(64),
+            pid: std::process::id(),
+            exe_path: image,
+        };
+        write_private_control_info(&paths.control_file, &info).unwrap();
+        assert!(!cleanup_stale_control_file(&paths.control_file));
+        assert!(paths.control_file.exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn apply_inflight_blocks_concurrent_profile_and_config_mutations() {
+        let home = unique_test_home("apply-inflight");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        assert!(!sup.apply_inflight());
+        let request = |id: u64, op: &str, params: Value| RpcRequest {
+            v: CONTRACT_VERSION,
+            id,
+            auth: "stress-token".to_string(),
+            op: op.to_string(),
+            params,
+            source: "ui".to_string(),
+        };
+
+        sup.profile_apply_inflight = true;
+        assert!(sup.apply_inflight());
+        let blocked = [
+            ("local_nodes_import", json!({ "text": "proxies: []" })),
+            ("subscription_import_yaml", json!({ "yaml": "proxies: []" })),
+            ("subscription_select", json!({ "id": "sub-1" })),
+            ("revalidate_config", json!({})),
+            ("config_patch", json!({ "partial": {} })),
+            ("app_whitelist_set", json!({ "enabled": false, "apps": [] })),
+            ("set_tun_enabled", json!({ "enabled": true })),
+            ("set_core_enabled", json!({ "enabled": false })),
+            ("switch_slot", json!({ "slot": "slot-a" })),
+        ];
+        for (index, (op, params)) in blocked.into_iter().enumerate() {
+            let response = sup.execute_request(request(index as u64 + 1, op, params));
+            assert!(
+                !response.ok,
+                "{op} must be rejected while an apply is inflight"
+            );
+            assert_eq!(
+                response.error.as_ref().map(|error| error.code.as_str()),
+                Some("SUBSCRIPTION_BUSY"),
+                "{op}"
+            );
+        }
+
+        sup.profile_apply_inflight = false;
+        sup.config_apply_inflight = true;
+        assert!(sup.apply_inflight());
+        let response = sup.execute_request(request(50, "revalidate_config", json!({})));
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code.as_str()),
+            Some("SUBSCRIPTION_BUSY")
+        );
+        sup.spawn_active_config_worker(ConfigJobKind::Watch);
+        assert!(sup.config_apply_inflight);
+        sup.config_apply_inflight = false;
+        assert!(!sup.apply_inflight());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn update_tun_service_is_rejected_for_cli_and_mcp_but_allowed_for_ui() {
+        let home = unique_test_home("tun-ui-only");
+        let sup = build_stress_supervisor(&home, 1, 1);
+        for op in [
+            "install_tun_service",
+            "uninstall_tun_service",
+            "update_tun_service",
+        ] {
+            for source in ["cli", "mcp"] {
+                let req = RpcRequest {
+                    v: CONTRACT_VERSION,
+                    id: 1,
+                    auth: "stress-cli-token".to_string(),
+                    op: op.to_string(),
+                    params: json!({}),
+                    source: source.to_string(),
+                };
+                let access = classify_op(&req.op, &req.params);
+                let denied = sup
+                    .authorize(&req, access)
+                    .unwrap_or_else(|| panic!("{op} from {source} must be rejected"));
+                assert!(!denied.ok);
+                let error = denied.error.expect("error");
+                assert_eq!(error.code, "UNAUTHORIZED");
+                assert!(error.message.contains("UI-only"), "{}", error.message);
+            }
+        }
+        let ui = RpcRequest {
+            v: CONTRACT_VERSION,
+            id: 2,
+            auth: "stress-token".to_string(),
+            op: "update_tun_service".to_string(),
+            params: json!({}),
+            source: "ui".to_string(),
+        };
+        let access = classify_op(&ui.op, &ui.params);
+        assert!(
+            sup.authorize(&ui, access).is_none(),
+            "UI caller must pass the permission gate"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 }

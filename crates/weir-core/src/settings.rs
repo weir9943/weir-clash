@@ -88,6 +88,17 @@ pub fn atomic_write_json(path: &Path, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn build_default_update_channel() -> &'static str {
+    if weir_contract::build_info::BUILD_CHANNEL
+        .trim()
+        .eq_ignore_ascii_case("preview")
+    {
+        "preview"
+    } else {
+        "stable"
+    }
+}
+
 /// Effective value for a key, applying the v0.2.0 legacy migrations
 /// (`launch_at_login` -> `autostart_mode`, `update_track` -> `update_channel`).
 pub fn effective_value(map: &Map<String, Value>, spec: &SettingSpec) -> Value {
@@ -105,19 +116,34 @@ pub fn effective_value(map: &Map<String, Value>, spec: &SettingSpec) -> Value {
             default_json(spec)
         }
         "update_channel" => {
+            let explicit = map
+                .get("update_channel_explicit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(raw) = map.get("update_channel").and_then(Value::as_str)
                 && let Some(normalized) = config_schema::normalize_enum(raw, &["stable", "preview"])
             {
-                return Value::String(normalized);
+                if normalized == "preview" || explicit {
+                    return Value::String(normalized);
+                }
+                return Value::String(build_default_update_channel().into());
+            }
+            if explicit {
+                return Value::String(build_default_update_channel().into());
             }
             if map
                 .get("update_track")
                 .and_then(Value::as_str)
-                .is_some_and(|track| track.trim().eq_ignore_ascii_case("nightly"))
+                .is_some_and(|track| {
+                    matches!(
+                        track.trim().to_ascii_lowercase().as_str(),
+                        "nightly" | "preview"
+                    )
+                })
             {
                 return Value::String("preview".into());
             }
-            default_json(spec)
+            Value::String(build_default_update_channel().into())
         }
         _ => {
             if let Some(value) = map.get(spec.key)
@@ -204,6 +230,7 @@ pub fn set_value(home: &Path, key: &str, value: Value) -> Result<(Value, Value),
                 "stable"
             };
             map.insert("update_track".into(), Value::String(track.to_string()));
+            map.insert("update_channel_explicit".into(), Value::Bool(true));
         }
         _ => {}
     }
@@ -343,7 +370,7 @@ mod tests {
         )
         .unwrap();
         let (previous, value) = set_cli(&home, "update_channel", "preview").unwrap();
-        assert_eq!(previous, "stable");
+        assert_eq!(previous, build_default_update_channel());
         assert_eq!(value, "preview");
         let (_, level) = set_cli(&home, "log_level", "info").unwrap();
         assert_eq!(level, "info");
@@ -354,6 +381,7 @@ mod tests {
         assert_eq!(map["future_key"], json!({"keep": 1}));
         assert_eq!(map["update_channel"], "preview");
         assert_eq!(map["update_track"], "nightly");
+        assert_eq!(map["update_channel_explicit"], true);
         assert_eq!(map["log_level"], "info");
         assert_eq!(map["speed_test_concurrency"], 16);
         let (_, _) = set_cli(&home, "autostart_mode", "user").unwrap();
@@ -386,6 +414,42 @@ mod tests {
         assert_eq!(speed.concurrency, 10);
         assert_eq!(speed.timeout_ms, 4_500);
         assert_eq!(speed.url, None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn update_channel_cli_choice_sets_explicit_marker_and_survives_preview_migration() {
+        let home = temp_home("channel-explicit");
+        fs::write(
+            settings_path(&home),
+            br#"{"update_channel":"stable","update_track":"stable"}"#,
+        )
+        .unwrap();
+        // Legacy auto-written stable without the marker follows the build default.
+        assert_eq!(
+            get(&home, "update_channel").unwrap()["value"],
+            build_default_update_channel()
+        );
+        fs::write(
+            settings_path(&home),
+            br#"{"update_channel":"stable","update_track":"stable","update_channel_explicit":true}"#,
+        )
+        .unwrap();
+        assert_eq!(get(&home, "update_channel").unwrap()["value"], "stable");
+
+        let (_, selected) = set_cli(&home, "update_channel", "stable").unwrap();
+        assert_eq!(selected, "stable");
+        let map = read_map(&home).unwrap();
+        assert_eq!(map["update_channel"], "stable");
+        assert_eq!(map["update_track"], "stable");
+        assert_eq!(map["update_channel_explicit"], true);
+        assert_eq!(get(&home, "update_channel").unwrap()["value"], "stable");
+
+        // Unrelated writes keep the explicit marker intact.
+        set_cli(&home, "log_level", "debug").unwrap();
+        let map = read_map(&home).unwrap();
+        assert_eq!(map["update_channel_explicit"], true);
+        assert_eq!(get(&home, "update_channel").unwrap()["value"], "stable");
         let _ = fs::remove_dir_all(&home);
     }
 

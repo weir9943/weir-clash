@@ -7,17 +7,21 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel
+        description: "Manual test build channel. Only nightly is available; stable and preview releases are published from vX.Y.Z and vX.Y.Z-preview.N tags."
         required: true
         default: nightly
         type: choice
-        options: [stable, nightly]
+        options: [nightly]
 
 permissions:
   contents: write
 
+# Serialize every Release run (stable tags, preview tags, and manual nightly
+# builds) in one repository-level group so the rolling nightly preview feed and
+# the stable gh-pages manifest can never be updated concurrently. In-flight
+# releases are never canceled.
 concurrency:
-  group: release-${{ github.ref }}
+  group: weir-release-feed
   cancel-in-progress: false
 
 jobs:
@@ -100,27 +104,49 @@ jobs:
       - name: Resolve release channel
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_CHANNEL: ${{ github.event.inputs.channel }}
         run: |
-          # Tag contract: vX.Y.Z -> stable; vX.Y.Z-(preview|dev|rc).N -> preview (prerelease).
+          # Tag pushes are the only way to publish stable or preview releases:
+          #   vX.Y.Z -> stable; vX.Y.Z-(preview|dev|rc).N -> preview (prerelease).
+          # Manual workflow_dispatch runs are restricted to nightly test builds
+          # from a branch and can never publish stable or update gh-pages.
           tag_name=""
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+              echo "release push must target a tag ref, got ${GITHUB_REF}" >&2
+              exit 1
+            fi
             tag_name="${GITHUB_REF_NAME}"
-          fi
-          if [[ -n "$tag_name" && "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "channel=stable" >> "$GITHUB_OUTPUT"
-            echo "build_channel=stable" >> "$GITHUB_OUTPUT"
-            echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
-          elif [[ -n "$tag_name" && "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$ ]]; then
-            echo "channel=preview" >> "$GITHUB_OUTPUT"
-            echo "build_channel=preview" >> "$GITHUB_OUTPUT"
-            echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
-          elif [[ -n "$tag_name" ]]; then
-            echo "unsupported release tag: ${tag_name} (expected vX.Y.Z or vX.Y.Z-(preview|dev|rc).N)" >&2
-            exit 1
-          else
+            if [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "channel=stable" >> "$GITHUB_OUTPUT"
+              echo "build_channel=stable" >> "$GITHUB_OUTPUT"
+              echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
+            elif [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$ ]]; then
+              echo "channel=preview" >> "$GITHUB_OUTPUT"
+              echo "build_channel=preview" >> "$GITHUB_OUTPUT"
+              echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
+            else
+              echo "unsupported release tag: ${tag_name} (expected vX.Y.Z or vX.Y.Z-(preview|dev|rc).N)" >&2
+              exit 1
+            fi
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "${GITHUB_REF}" != refs/heads/* ]]; then
+              echo "manual release dispatch must run on a branch, got ${GITHUB_REF}; push a tag to publish stable or preview releases" >&2
+              exit 1
+            fi
+            dispatch_channel="${DISPATCH_CHANNEL:-nightly}"
+            if [[ "$dispatch_channel" != "nightly" ]]; then
+              echo "manual release dispatch only supports the nightly test-build channel, got '${dispatch_channel}'; stable and preview releases are published from tags" >&2
+              exit 1
+            fi
             echo "channel=nightly" >> "$GITHUB_OUTPUT"
             echo "build_channel=dev" >> "$GITHUB_OUTPUT"
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
+          else
+            echo "unsupported release trigger event: ${EVENT_NAME}" >&2
+            exit 1
           fi
 
       - name: Verify both languages and repository hygiene
@@ -397,6 +423,38 @@ jobs:
           printf '%s\n' "$MINISIGN_SECRET_KEY" | tr -d '\r' > "$RUNNER_TEMP/minisign.key"
           target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "dist/SHA256SUMS.txt"
 
+      - name: Guard rolling nightly feed against version regression
+        if: ${{ success() && steps.meta.outputs.channel == 'nightly' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
+        run: |
+          set -euo pipefail
+          # A manual nightly build publishes through the rolling nightly tag, so
+          # it must obey the same non-regression guard as preview feed refreshes.
+          guard_dir="$RUNNER_TEMP/weir-nightly-guard"
+          rm -rf "$guard_dir"
+          mkdir -p "$guard_dir"
+          existing_assets_file="$RUNNER_TEMP/weir-nightly-existing-assets.txt"
+          view_error_file="$RUNNER_TEMP/weir-nightly-view-error.txt"
+          if gh release view nightly --repo "$GH_REPO" --json assets --jq '.assets[].name' 2> "$view_error_file" | tr -d '\r' > "$existing_assets_file"; then
+            for feed_name in update-manifest-zh.json update-manifest-en.json; do
+              if grep -Fxq -- "$feed_name" "$existing_assets_file"; then
+                gh release download nightly --repo "$GH_REPO" --pattern "$feed_name" --dir "$guard_dir"
+              else
+                echo "No published ${feed_name} in the rolling nightly feed yet; bootstrap is allowed."
+              fi
+            done
+          elif grep -qi "not found" "$view_error_file"; then
+            echo "Rolling nightly feed release does not exist yet; first publish is allowed."
+          else
+            echo "Unable to inspect the rolling nightly feed: $(cat "$view_error_file")" >&2
+            exit 1
+          fi
+          python .github/scripts/verify-hygiene.py nightly-guard --new-dir dist --current-dir "$guard_dir" --expected-version "$WEIR_VERSION"
+
       - name: Publish GitHub Release
         shell: bash
         env:
@@ -618,12 +676,15 @@ jobs:
           # The preview track reads the rolling nightly tag manifests
           # (update-manifest-{zh,en}.json). Refresh only those feed files so
           # /releases/latest/download/... keeps pointing at the newest stable.
-          feed_files=(
-            dist/update-manifest-zh.json
+          feed_signatures=(
             dist/update-manifest-zh.json.minisig
-            dist/update-manifest-en.json
             dist/update-manifest-en.json.minisig
           )
+          feed_manifests=(
+            dist/update-manifest-zh.json
+            dist/update-manifest-en.json
+          )
+          feed_files=("${feed_signatures[@]}" "${feed_manifests[@]}")
           for feed_file in "${feed_files[@]}"; do
             if [[ ! -s "$feed_file" ]]; then
               echo "Missing preview feed artifact: ${feed_file}" >&2
@@ -647,7 +708,25 @@ jobs:
             fi
           fi
           gh release edit nightly --repo "$GH_REPO" --prerelease
-          gh release upload nightly --repo "$GH_REPO" --clobber "${feed_files[@]}"
+          # Non-regression guard: download the currently published nightly
+          # manifests before overwriting them and reject any version downgrade.
+          guard_dir="$RUNNER_TEMP/weir-nightly-guard"
+          rm -rf "$guard_dir"
+          mkdir -p "$guard_dir"
+          existing_assets_file="$RUNNER_TEMP/weir-nightly-existing-assets.txt"
+          gh release view nightly --repo "$GH_REPO" --json assets --jq '.assets[].name' | tr -d '\r' > "$existing_assets_file"
+          for feed_name in update-manifest-zh.json update-manifest-en.json; do
+            if grep -Fxq -- "$feed_name" "$existing_assets_file"; then
+              gh release download nightly --repo "$GH_REPO" --pattern "$feed_name" --dir "$guard_dir"
+            else
+              echo "No published ${feed_name} in the rolling nightly feed yet; bootstrap is allowed."
+            fi
+          done
+          python .github/scripts/verify-hygiene.py nightly-guard --new-dir dist --current-dir "$guard_dir" --expected-version "$WEIR_VERSION"
+          # Upload signatures before manifests so the rolling feed never points
+          # at a manifest whose matching .minisig is missing or stale.
+          gh release upload nightly --repo "$GH_REPO" --clobber "${feed_signatures[@]}"
+          gh release upload nightly --repo "$GH_REPO" --clobber "${feed_manifests[@]}"
           # Verify the rolling feed now carries all four refreshed manifest files.
           nightly_assets_file="$RUNNER_TEMP/weir-nightly-assets.txt"
           gh release view nightly --repo "$GH_REPO" --json assets --jq '.assets[].name' | tr -d '\r' > "$nightly_assets_file"

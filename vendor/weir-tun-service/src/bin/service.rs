@@ -45,7 +45,7 @@ fn set_secure_process_umask() {
 /// Runs as a Windows service when possible, otherwise standalone.
 #[cfg(windows)]
 fn main() -> Result<()> {
-    harden_dll_search_path();
+    harden_dll_search_path()?;
     init_service_logging();
     if service_dispatcher::start(weir_tun_service_ipc::WINDOWS_SERVICE_NAME, ffi_service_main)
         .is_err()
@@ -67,15 +67,21 @@ fn main() -> Result<()> {
 define_windows_service!(ffi_service_main, my_service_main);
 
 #[cfg(windows)]
-fn harden_dll_search_path() {
+fn harden_dll_search_path() -> Result<()> {
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
     }
-    unsafe {
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    let hardened = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if hardened == 0 {
+        let error = std::io::Error::last_os_error();
+        eprintln!("Failed to restrict DLL search path with SetDefaultDllDirectories: {error}");
+        anyhow::bail!(
+            "SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) failed: {error}; refusing to run the service without DLL search hardening"
+        );
     }
+    Ok(())
 }
 
 #[cfg(windows)]

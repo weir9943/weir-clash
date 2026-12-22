@@ -696,6 +696,18 @@ pub fn parse_document(root: &Map<String, Value>) -> Result<OverrideDocument, Ove
                         "Contract v1 schema checked before temp compose and mihomo -t.".to_string(),
                     ));
                 }
+                if (other == "rule-providers" || other == "proxy-providers")
+                    && let Err(detail) =
+                        crate::subscription::validate_provider_section_json(other, value)
+                {
+                    return Err(OverrideError::new(
+                        "INVALID_VALUE",
+                        Some(other),
+                        Some(other.to_string()),
+                        format!("unsafe provider configuration: {detail}"),
+                        "Provider entries must use type: http with a public http(s) URL; local, private and reserved hosts are rejected.".to_string(),
+                    ));
+                }
                 doc.legacy.insert(key.clone(), value.clone());
             }
         }

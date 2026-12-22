@@ -173,6 +173,12 @@ fn parse_args() -> LaunchOptions {
 }
 
 fn main() {
+    // Controlled elevated autostart helper: must run before single-instance
+    // acquisition, logging and UI initialization so it also works while the
+    // normal shell instance is already running.
+    if let Some(code) = weir_contract::autostart::try_run_helper_from_env() {
+        std::process::exit(code);
+    }
     PROCESS_START.get_or_init(std::time::Instant::now);
     let home = weir_contract::resolve_home();
     let exe = std::env::current_exe().unwrap_or_default();

@@ -104,9 +104,16 @@ impl UpdateManifest {
 pub fn version_is_newer(candidate: &str, current: &str) -> bool {
     fn parse(value: &str) -> (Vec<u64>, Option<(String, Option<u64>)>) {
         let trimmed = value.trim().trim_start_matches('v');
-        let (core, pre) = match trimmed.split_once(['-', '+']) {
+        // Build metadata (`+...`) never participates in precedence: strip it
+        // before looking for the prerelease suffix so `1.0.0+build` stays
+        // stable and `1.0.0-preview.1+sha` keeps its prerelease identifiers.
+        let without_build = match trimmed.split_once('+') {
+            Some((core, _build)) => core,
+            None => trimmed,
+        };
+        let (core, pre) = match without_build.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
-            None => (trimmed, None),
+            None => (without_build, None),
         };
         let numbers = core
             .split('.')
@@ -187,6 +194,52 @@ mod tests {
         assert!(version_is_newer("0.2.1-preview.1", "0.2.0"));
         assert!(!version_is_newer("0.2.0", "0.2.1-preview.1"));
         assert!(version_is_newer("v0.2.1-dev.3", "0.2.1-dev.2"));
+    }
+
+    #[test]
+    fn version_compare_ignores_semver_build_metadata() {
+        // Build metadata never creates or affects a prerelease ordering.
+        assert!(!version_is_newer("1.0.0+build1", "1.0.0"));
+        assert!(!version_is_newer("1.0.0", "1.0.0+build1"));
+        assert!(!version_is_newer("1.0.0+build2", "1.0.0+build1"));
+        assert!(version_is_newer("1.0.1+build1", "1.0.0+build2"));
+        assert!(version_is_newer("1.0.0+build1", "0.9.9+build2"));
+        assert!(version_is_newer("0.3.0+abc", "0.3.0-preview.1"));
+
+        // Prerelease plus build metadata compares as the same prerelease.
+        assert!(version_is_newer(
+            "1.0.0-preview.2+abc",
+            "1.0.0-preview.1+xyz"
+        ));
+        assert!(!version_is_newer("1.0.0-preview.1+abc", "1.0.0-preview.1"));
+        assert!(!version_is_newer("1.0.0-preview.1", "1.0.0-preview.1+abc"));
+        assert!(!version_is_newer("1.0.0-preview.1+abc", "1.0.0-preview.2"));
+        assert!(version_is_newer("1.0.0-preview.10+abc", "1.0.0-preview.2"));
+        assert!(version_is_newer("1.0.0", "1.0.0-preview.1+abc"));
+        assert!(!version_is_newer("1.0.0-preview.1+abc", "1.0.0"));
+        assert!(version_is_newer("1.0.0+build", "1.0.0-preview.1+build"));
+
+        // Multiple `+` and `-` separators keep build metadata out of parsing.
+        assert!(!version_is_newer("1.0.0+build-1+2", "1.0.0"));
+        assert!(!version_is_newer("1.0.0+preview.2", "1.0.0+preview.1"));
+        assert!(version_is_newer(
+            "1.0.0-alpha-2+build+meta",
+            "1.0.0-alpha-1+build"
+        ));
+        assert!(!version_is_newer(
+            "1.0.0-preview.1+build-2",
+            "1.0.0-preview.1"
+        ));
+        assert!(!version_is_newer(
+            "1.0.0-preview.1",
+            "1.0.0-preview.1+build-2"
+        ));
+        assert!(!version_is_newer("v1.0.0+meta", "v1.0.0"));
+        // `+` before `-` means everything after `+` is build metadata.
+        assert!(!version_is_newer("1.0.0+build-preview.9", "1.0.0"));
+        // Leading zeros in numeric identifiers keep numeric ordering.
+        assert!(version_is_newer("1.0.0-preview.010", "1.0.0-preview.9"));
+        assert!(!version_is_newer("1.0.0+001", "1.0.0+0001"));
     }
 
     #[test]

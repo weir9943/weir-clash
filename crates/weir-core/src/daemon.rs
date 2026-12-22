@@ -5,8 +5,7 @@ use std::time::Duration;
 use chrono::Local;
 use serde_json::{Value, json};
 use weir_contract::{
-    CONTRACT_VERSION, DEFAULT_CONTROL_PORT, RuntimePaths, normalize_slot, read_control_info,
-    rpc_call_from,
+    CONTRACT_VERSION, RuntimePaths, normalize_slot, read_control_info, rpc_call_from,
 };
 
 use crate::supervisor::Supervisor;
@@ -130,11 +129,9 @@ fn run_rpc(args: &[String]) -> i32 {
         );
         return 1;
     };
-    let port = if control.port == 0 {
-        DEFAULT_CONTROL_PORT
-    } else {
-        control.port
-    };
+    // read_control_info rejects missing or zero ports; the supervisor binds a
+    // random loopback port and records the actual endpoint in run/control.json.
+    let port = control.port;
     match rpc_call_from(
         port,
         &control.token,
