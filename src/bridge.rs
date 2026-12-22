@@ -105,6 +105,14 @@ fn classify_transport_failure(err: &str, port: u16) -> TransportFailure {
     {
         return TransportFailure::Slow;
     }
+    // Explicit refusal is conclusive; probing afterwards can race with
+    // ephemeral port reuse and misclassify a dead endpoint as slow.
+    if lower.contains("connection refused")
+        || lower.contains("actively refused")
+        || lower.contains("10061")
+    {
+        return TransportFailure::Dead;
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
         return TransportFailure::Slow;
@@ -943,6 +951,18 @@ mod tests {
         );
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            classify_transport_failure("connection refused", port),
+            TransportFailure::Dead,
+            "explicit refusal must win even while a probe could connect"
+        );
+        assert_eq!(
+            classify_transport_failure(
+                "No connection could be made because the target machine actively refused it. (os error 10061)",
+                port
+            ),
+            TransportFailure::Dead
+        );
         drop(listener);
         assert_eq!(
             classify_transport_failure("connection refused", port),
