@@ -24,27 +24,273 @@ from pathlib import Path
 
 CJK_RE = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
+# Exact CJK matching terms retained in English binaries only for parsing
+# external subscription metadata rows and free-form Chinese node names.
+# Do not add UI, CLI, error, or log copy; keep this script ASCII-only.
 ALLOWED_PARSER_TERMS = [
-    "\u9999\u6e2f",        # HK
-    "\u4e1c\u4eac",        # Tokyo
-    "\u5927\u962a",        # Osaka
-    "\u65e5\u672c",        # Japan
-    "\u65b0\u52a0\u5761",  # Singapore
-    "\u53f0\u6e7e",        # Taiwan
-    "\u53f0\u5317",        # Taipei
-    "\u82f1\u56fd",        # United Kingdom
-    "\u4f26\u6566",        # London
-    "\u7f8e\u56fd",        # United States
-    "\u6d1b\u6749\u77f6",  # Los Angeles
-    "\u97e9\u56fd",        # South Korea
-    "\u9996\u5c14",        # Seoul
-    "\u5fb7\u56fd",        # Germany
-    "\u6cd5\u5170\u514b\u798f",  # Frankfurt
+    # Proxy selector-group aliases parsed by crates/weir-core/src/data_plane.rs
     "\u8282\u70b9\u9009\u62e9",  # primary selector group
-    "\u4ee3\u7406",        # proxy alias
+    "\u4ee3\u7406",  # proxy alias
+
+    # Region inference keywords from crates/weir-contract/src/region.rs
+    # HK (Hong Kong)
+    "\u9999\u6e2f",
+    "\u6e2f\u5c9b",
+    "\u4e5d\u9f99",
+    "\u65b0\u754c",
+    # TW (Taiwan)
+    "\u53f0\u6e7e",
+    "\u53f0\u7063",
+    "\u53f0\u5317",
+    "\u81fa\u5317",
+    "\u65b0\u5317",
+    "\u6843\u56ed",
+    "\u53f0\u4e2d",
+    "\u53f0\u5357",
+    "\u9ad8\u96c4",
+    "\u82b1\u83b2",
+    # JP (Japan)
+    "\u65e5\u672c",
+    "\u4e1c\u4eac",
+    "\u6771\u4eac",
+    "\u5927\u962a",
+    "\u540d\u53e4\u5c4b",
+    "\u6a2a\u6ee8",
+    "\u57fc\u7389",
+    "\u672d\u5e4c",
+    "\u798f\u5188",
+    "\u51b2\u7ef3",
+    # SG (Singapore)
+    "\u65b0\u52a0\u5761",
+    "\u72ee\u57ce",
+    # KR (South Korea)
+    "\u97e9\u56fd",
+    "\u97d3\u570b",
+    "\u9996\u5c14",
+    "\u9996\u723e",
+    "\u91dc\u5c71",
+    "\u4ec1\u5ddd",
+    # MY (Malaysia)
+    "\u9a6c\u6765\u897f\u4e9a",
+    "\u99ac\u4f86\u897f\u4e9e",
+    "\u5409\u9686\u5761",
+    "\u65b0\u5c71",
+    "\u69df\u57ce",
+    # IN (India)
+    "\u5370\u5ea6",
+    "\u5b5f\u4e70",
+    "\u65b0\u5fb7\u91cc",
+    "\u5fb7\u91cc",
+    "\u73ed\u52a0\u7f57\u5c14",
+    "\u91d1\u5948",
+    # TH (Thailand)
+    "\u6cf0\u56fd",
+    "\u6cf0\u570b",
+    "\u66fc\u8c37",
+    "\u6e05\u8fc8",
+    "\u666e\u5409",
+    # VN (Vietnam)
+    "\u8d8a\u5357",
+    "\u80e1\u5fd7\u660e",
+    "\u6cb3\u5185",
+    "\u5c98\u6e2f",
+    # PH (Philippines)
+    "\u83f2\u5f8b\u5bbe",
+    "\u83f2\u5f8b\u8cd3",
+    "\u9a6c\u5c3c\u62c9",
+    "\u5bbf\u52a1",
+    # ID (Indonesia)
+    "\u5370\u5c3c",
+    "\u5370\u5ea6\u5c3c\u897f\u4e9a",
+    "\u5370\u5ea6\u5c3c\u897f\u4e9e",
+    "\u96c5\u52a0\u8fbe",
+    "\u6cd7\u6c34",
+    "\u5df4\u5398",
+    # AU (Australia)
+    "\u6fb3\u5927\u5229\u4e9a",
+    "\u6fb3\u6d32",
+    "\u6089\u5c3c",
+    "\u58a8\u5c14\u672c",
+    "\u5e03\u91cc\u65af\u73ed",
+    "\u73c0\u65af",
+    # NZ (New Zealand)
+    "\u65b0\u897f\u5170",
+    "\u7d10\u897f\u862d",
+    "\u5965\u514b\u5170",
+    "\u60e0\u7075\u987f",
+    # MO (Macau)
+    "\u6fb3\u95e8",
+    "\u6fb3\u9580",
+    "\u6c39\u4ed4",
+    # UK (United Kingdom)
+    "\u82f1\u56fd",
+    "\u82f1\u570b",
+    "\u4f26\u6566",
+    "\u66fc\u5f7b\u65af\u7279",
+    "\u4f2f\u660e\u7ff0",
+    "\u7231\u4e01\u5821",
+    # DE (Germany)
+    "\u5fb7\u56fd",
+    "\u5fb7\u570b",
+    "\u6cd5\u5170\u514b\u798f",
+    "\u67cf\u6797",
+    "\u6155\u5c3c\u9ed1",
+    "\u6c49\u5821",
+    # FR (France)
+    "\u6cd5\u56fd",
+    "\u6cd5\u570b",
+    "\u5df4\u9ece",
+    "\u9a6c\u8d5b",
+    "\u91cc\u6602",
+    # IT (Italy)
+    "\u610f\u5927\u5229",
+    "\u7fa9\u5927\u5229",
+    "\u7c73\u5170",
+    "\u7f57\u9a6c",
+    "\u90fd\u7075",
+    "\u5a01\u5c3c\u65af",
+    # NL (Netherlands)
+    "\u8377\u5170",
+    "\u8377\u862d",
+    "\u963f\u59c6\u65af\u7279\u4e39",
+    "\u9e7f\u7279\u4e39",
+    # TR (Turkey)
+    "\u571f\u8033\u5176",
+    "\u4f0a\u65af\u5766\u5e03\u5c14",
+    "\u5b89\u5361\u62c9",
+    # RU (Russia)
+    "\u4fc4\u7f57\u65af",
+    "\u4fc4\u7f85\u65af",
+    "\u83ab\u65af\u79d1",
+    "\u5723\u5f7c\u5f97\u5821",
+    "\u7b26\u62c9\u8fea\u6c83\u65af\u6258\u514b",
+    # CH (Switzerland)
+    "\u745e\u58eb",
+    "\u82cf\u9ece\u4e16",
+    "\u65e5\u5185\u74e6",
+    # SE (Sweden)
+    "\u745e\u5178",
+    "\u65af\u5fb7\u54e5\u5c14\u6469",
+    "\u54e5\u5fb7\u5821",
+    # ES (Spain)
+    "\u897f\u73ed\u7259",
+    "\u9a6c\u5fb7\u91cc",
+    "\u5df4\u585e\u7f57\u90a3",
+    "\u74e6\u4f26\u897f\u4e9a",
+    # PL (Poland)
+    "\u6ce2\u5170",
+    "\u6ce2\u862d",
+    "\u534e\u6c99",
+    "\u514b\u62c9\u79d1\u592b",
+    # IE (Ireland)
+    "\u7231\u5c14\u5170",
+    "\u611b\u723e\u862d",
+    "\u90fd\u67cf\u6797",
+    # FI (Finland)
+    "\u82ac\u5170",
+    "\u82ac\u862d",
+    "\u8d6b\u5c14\u8f9b\u57fa",
+    # NO (Norway)
+    "\u632a\u5a01",
+    "\u5965\u65af\u9646",
+    # UA (Ukraine)
+    "\u4e4c\u514b\u5170",
+    "\u70cf\u514b\u862d",
+    "\u57fa\u8f85",
+    "\u54c8\u5c14\u79d1\u592b",
+    "\u6556\u5fb7\u8428",
+    # US (United States)
+    "\u7f8e\u56fd",
+    "\u7f8e\u570b",
+    "\u6d1b\u6749\u77f6",
+    "\u65e7\u91d1\u5c71",
+    "\u7845\u8c37",
+    "\u7ebd\u7ea6",
+    "\u897f\u96c5\u56fe",
+    "\u829d\u52a0\u54e5",
+    "\u8fbe\u62c9\u65af",
+    "\u8fc8\u963f\u5bc6",
+    "\u534e\u76db\u987f",
+    "\u6ce2\u58eb\u987f",
+    "\u51e4\u51f0\u57ce",
+    "\u4e39\u4f5b",
+    "\u62c9\u65af\u7ef4\u52a0\u65af",
+    "\u5723\u4f55\u585e",
+    "\u4f11\u65af\u987f",
+    "\u4e9a\u7279\u5170\u5927",
+    "\u6ce2\u7279\u5170",
+    # CA (Canada)
+    "\u52a0\u62ff\u5927",
+    "\u591a\u4f26\u591a",
+    "\u6e29\u54e5\u534e",
+    "\u8499\u7279\u5229\u5c14",
+    "\u5361\u5c14\u52a0\u91cc",
+    "\u6e25\u592a\u534e",
+    # BR (Brazil)
+    "\u5df4\u897f",
+    "\u5723\u4fdd\u7f57",
+    "\u91cc\u7ea6",
+    "\u91cc\u7ea6\u70ed\u5185\u5362",
+    # AR (Argentina)
+    "\u963f\u6839\u5ef7",
+    "\u5e03\u5b9c\u8bfa\u65af\u827e\u5229\u65af",
+    # MX (Mexico)
+    "\u58a8\u897f\u54e5",
+    "\u58a8\u897f\u54e5\u57ce",
+    # CL (Chile)
+    "\u667a\u5229",
+    "\u5723\u5730\u4e9a\u54e5",
+    "\u74e6\u5c14\u5e15\u83b1\u7d22",
+    # AE (United Arab Emirates)
+    "\u963f\u8054\u914b",
+    "\u963f\u806f\u914b",
+    "\u8fea\u62dc",
+    "\u675c\u62dc",
+    "\u963f\u5e03\u624e\u6bd4",
+    # IL (Israel)
+    "\u4ee5\u8272\u5217",
+    "\u7279\u62c9\u7ef4\u592b",
+    "\u8036\u8def\u6492\u51b7",
+    # ZA (South Africa)
+    "\u5357\u975e",
+    "\u7ea6\u7ff0\u5185\u65af\u5821",
+    "\u5f00\u666e\u6566",
+
+    # Subscription metadata matcher keywords from crates/weir-contract/src/node_filter.rs
+    "\u5b98\u7f51",
+    "\u7f51\u5740",
+    "\u57df\u540d",
+    "\u5269\u4f59\u6d41\u91cf",
+    "\u6c38\u4e45\u6d41\u91cf",
+    "\u603b\u6d41\u91cf",
+    "\u5df2\u7528\u6d41\u91cf",
+    "\u6d41\u91cf\u91cd\u7f6e",
+    "\u6d41\u91cf",
+    "\u8ddd\u79bb\u4e0b\u6b21\u91cd\u7f6e",
+    "\u5957\u9910",
+    "\u5230\u671f",
+    "\u8fc7\u671f",
+    "\u91cd\u7f6e",
+    "\u7eed\u8d39",
+    "\u5931\u8054",
+    "\u901a\u77e5",
+    "\u516c\u544a",
+    "\u5ba2\u670d",
+    "\u7535\u62a5",
+    "\u7fa4",  # fragment of the "tg group" metadata matcher
+    "\u9891\u9053",
+    "\u8ba2\u9605\u5730\u5740",
+    "\u6700\u65b0\u5730\u5740",
+    "\u53d1\u5e03\u9875",
+    "\u8282\u70b9\u8d2d\u4e70",
 ]
+
+# Parser modules may contain raw CJK only when every contiguous run segments
+# into the exact ALLOWED_PARSER_TERMS entries above.
 PARSER_ALLOWED_FILES = {
     "crates/weir-contract/src/lib.rs",
+    "crates/weir-contract/src/node_filter.rs",
+    "crates/weir-contract/src/region.rs",
     "crates/weir-core/src/data_plane.rs",
 }
 
