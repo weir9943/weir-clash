@@ -188,7 +188,8 @@ pub fn read_upstream_rules(paths: &RuntimePaths) -> Vec<String> {
     let Ok(raw) = fs::read_to_string(profile) else {
         return Vec::new();
     };
-    let Ok(value) = serde_yaml::from_str::<Value>(&raw) else {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(value) = serde_yaml::from_str::<Value>(raw) else {
         return Vec::new();
     };
     value

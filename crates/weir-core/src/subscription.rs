@@ -480,7 +480,7 @@ impl SubscriptionManager {
     /// Applies a locally selected YAML file immediately. The caller preflights
     /// and applies the returned YAML first, then calls `commit_local`.
     pub fn prepare_local(&mut self, name: &str, raw_yaml: &str) -> Result<CleanOutcome, String> {
-        let cleaned = clean_subscription(raw_yaml)?;
+        let cleaned = clean_local_import(raw_yaml)?;
         let id = local_id(name, raw_yaml);
         self.pending = None;
         let _ = id;
@@ -728,7 +728,10 @@ fn recovered_saved_entry(home: &Path, id: &str) -> StoredSubscription {
     let saved = saved_path(home, id);
     let total_nodes = fs::read_to_string(&saved)
         .ok()
-        .and_then(|raw| serde_yaml::from_str::<YamlValue>(&raw).ok())
+        .and_then(|raw| {
+            let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            serde_yaml::from_str::<YamlValue>(raw).ok()
+        })
         .and_then(|doc| {
             doc.as_mapping()
                 .and_then(|map| map.get(YamlValue::String("proxies".into())))
@@ -1450,6 +1453,79 @@ fn provider_type_is_http(kind: &str) -> bool {
     kind.trim().eq_ignore_ascii_case("http")
 }
 
+const PROVIDER_PATH_MAX_LEN: usize = 160;
+const PROVIDER_PATH_SEGMENT_MAX_LEN: usize = 64;
+
+/// Normalizes an optional provider cache path into a safe relative path below
+/// the core `-d` directory. Accepts `./ruleset/foo.yaml` and
+/// `ruleset/foo.yaml` (both become `ruleset/foo.yaml`); rejects absolute paths,
+/// drive prefixes, UNC paths, `..` traversal, colons, control characters,
+/// backslashes and overly long or unusual segments.
+pub(crate) fn normalize_provider_relative_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > PROVIDER_PATH_MAX_LEN {
+        return None;
+    }
+    if trimmed.starts_with('/')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch == '\\' || ch == ':')
+    {
+        return None;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.starts_with('.') {
+            return None;
+        }
+        if segment.len() > PROVIDER_PATH_SEGMENT_MAX_LEN
+            || segment.ends_with('.')
+            || !segment
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        {
+            return None;
+        }
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let normalized = segments.join("/");
+    (normalized.len() <= PROVIDER_PATH_MAX_LEN).then_some(normalized)
+}
+
+/// Sanitizes provider cache paths inside a composed JSON provider section:
+/// safe relative paths are normalized in place and unsafe paths are removed
+/// while the provider entry itself stays.
+pub(crate) fn sanitize_composed_provider_paths(root: &mut serde_json::Map<String, JsonValue>) {
+    for section in ["rule-providers", "proxy-providers"] {
+        let Some(providers) = root.get_mut(section).and_then(JsonValue::as_object_mut) else {
+            continue;
+        };
+        for entry in providers.values_mut() {
+            let Some(map) = entry.as_object_mut() else {
+                continue;
+            };
+            let normalized = map
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .and_then(normalize_provider_relative_path);
+            match normalized {
+                Some(path) => {
+                    map.insert("path".to_string(), JsonValue::String(path));
+                }
+                None => {
+                    map.remove("path");
+                }
+            }
+        }
+    }
+}
+
 /// Validates a `rule-providers` or `proxy-providers` object from a local
 /// profile/override document with the same host policy as subscription
 /// cleaning: only `type: http` entries with public URLs are allowed.
@@ -1532,21 +1608,71 @@ fn sanitize_provider_section(
             continue;
         }
         if let Some(map) = providers.get_mut(&name).and_then(YamlValue::as_mapping_mut) {
-            map.remove(yaml_key("path"));
+            let normalized = map
+                .get(yaml_key("path"))
+                .and_then(YamlValue::as_str)
+                .and_then(normalize_provider_relative_path);
+            match normalized {
+                Some(path) => {
+                    map.insert(yaml_key("path"), YamlValue::String(path));
+                }
+                None => {
+                    if map.remove(yaml_key("path")).is_some() {
+                        warnings.push(format!(
+                            "removed unsafe `{key}` provider path (only relative paths inside the core sandbox are allowed)"
+                        ));
+                    }
+                }
+            }
         }
+    }
+}
+
+fn sanitize_dns_yaml_section(root: &mut serde_yaml::Mapping, warnings: &mut Vec<String>) {
+    let is_mapping = root.get(yaml_key("dns")).is_some_and(YamlValue::is_mapping);
+    if !is_mapping {
+        if root.remove(yaml_key("dns")).is_some() {
+            warnings.push("removed non-mapping `dns` section".to_string());
+        }
+        return;
+    }
+    if let Some(map) = root
+        .get_mut(yaml_key("dns"))
+        .and_then(YamlValue::as_mapping_mut)
+        && map.remove(yaml_key("listen")).is_some()
+    {
+        warnings.push("stripped `dns.listen` from local profile".to_string());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CleanMode {
+    Remote,
+    LocalNodes,
+    LocalImport,
+}
+
+impl CleanMode {
+    fn allow_dns(self) -> bool {
+        matches!(self, Self::LocalNodes | Self::LocalImport)
+    }
+
+    fn allow_sniffer(self) -> bool {
+        matches!(self, Self::LocalImport)
     }
 }
 
 fn strip_remote_top_level(
     root: &mut serde_yaml::Mapping,
     warnings: &mut Vec<String>,
-    allow_dns: bool,
+    mode: CleanMode,
 ) {
     let keys: Vec<YamlValue> = root.keys().cloned().collect();
     for key in keys {
         let name = key.as_str().map(str::to_string).unwrap_or_default();
-        let allowed =
-            REMOTE_TOP_LEVEL_KEYS.contains(&name.as_str()) || (allow_dns && name == "dns");
+        let allowed = REMOTE_TOP_LEVEL_KEYS.contains(&name.as_str())
+            || (mode.allow_dns() && name == "dns")
+            || (mode.allow_sniffer() && name == "sniffer");
         if !allowed {
             root.remove(&key);
             if !name.is_empty() {
@@ -1556,6 +1682,8 @@ fn strip_remote_top_level(
         }
         if matches!(name.as_str(), "rule-providers" | "proxy-providers") {
             sanitize_provider_section(root, &name, warnings);
+        } else if name == "dns" {
+            sanitize_dns_yaml_section(root, warnings);
         }
     }
 }
@@ -1563,16 +1691,24 @@ fn strip_remote_top_level(
 /// Tolerant cleaning before `mihomo -t`: strips unsafe remote top-level keys,
 /// sanitizes providers and removes dangling proxy-group references.
 pub fn clean_subscription(raw: &str) -> Result<CleanOutcome, String> {
-    clean_subscription_with(raw, false)
+    clean_subscription_with(raw, CleanMode::Remote)
 }
 
 /// Cleaning for the in-process generated self-built node profile: identical
 /// proxy/group sanitizing, but the clean DNS template is retained.
 pub fn clean_local_nodes_profile(raw: &str) -> Result<CleanOutcome, String> {
-    clean_subscription_with(raw, true)
+    clean_subscription_with(raw, CleanMode::LocalNodes)
 }
 
-fn clean_subscription_with(raw: &str, allow_dns: bool) -> Result<CleanOutcome, String> {
+/// Cleaning for user-imported local YAML profiles: keeps sanitized top-level
+/// `dns` (without `dns.listen`) and `sniffer` alongside proxies, groups,
+/// rules and providers while dropping conflicting listener/control fields.
+pub fn clean_local_import(raw: &str) -> Result<CleanOutcome, String> {
+    clean_subscription_with(raw, CleanMode::LocalImport)
+}
+
+fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, String> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     yaml_precheck(raw)?;
     let mut doc: YamlValue = serde_yaml::from_str(raw).map_err(|_| {
         weir_text!(
@@ -1597,7 +1733,7 @@ fn clean_subscription_with(raw: &str, allow_dns: bool) -> Result<CleanOutcome, S
         )
         .to_string());
     };
-    strip_remote_top_level(root, &mut warnings, allow_dns);
+    strip_remote_top_level(root, &mut warnings, mode);
     let Some(proxies_value) = root.get_mut(yaml_key("proxies")) else {
         return Err(weir_text!(
             "订阅缺少 proxies 节点列表",
@@ -1766,12 +1902,15 @@ fn clean_subscription_with(raw: &str, allow_dns: bool) -> Result<CleanOutcome, S
             else {
                 continue;
             };
+            let mut unique_members: BTreeSet<String> = BTreeSet::new();
             list.retain(|member| {
-                member.as_str().is_some_and(|member| {
-                    valid_names.contains(member)
-                        || builtin(member)
-                        || (group_names.contains(member) && !dropped_groups.contains(member))
-                })
+                let Some(member) = member.as_str() else {
+                    return false;
+                };
+                let allowed = valid_names.contains(member)
+                    || builtin(member)
+                    || (group_names.contains(member) && !dropped_groups.contains(member));
+                allowed && unique_members.insert(member.to_string())
             });
             list.sort_by_key(|member| member.as_str().is_some_and(is_informational_node));
             let first_regular = list.iter().find_map(|member| {
@@ -2546,5 +2685,382 @@ rules:
             Some("香港 01"),
             "a persisted info-row selection falls back to the first real node"
         );
+    }
+
+    #[test]
+    fn normalize_provider_relative_path_accepts_safe_relative_paths_only() {
+        assert_eq!(
+            normalize_provider_relative_path("./ruleset/foo.yaml").as_deref(),
+            Some("ruleset/foo.yaml")
+        );
+        assert_eq!(
+            normalize_provider_relative_path("ruleset/foo.yaml").as_deref(),
+            Some("ruleset/foo.yaml")
+        );
+        assert_eq!(
+            normalize_provider_relative_path("ruleset//nested/./bar.yml").as_deref(),
+            Some("ruleset/nested/bar.yml")
+        );
+        for bad in [
+            "",
+            "   ",
+            "/etc/passwd",
+            "//server/share/x.yaml",
+            "C:/ruleset/foo.yaml",
+            "C:\\ruleset\\foo.yaml",
+            "ruleset\\foo.yaml",
+            "../escape.yaml",
+            "ruleset/../../escape.yaml",
+            "ruleset/./../escape.yaml",
+            "ruleset/foo.yaml:stream",
+            "ruleset/foo\x00.yaml",
+            "ruleset/foo\n.yaml",
+            "ruleset/.hidden.yaml",
+            "ruleset/foo.yaml.",
+            "ruleset/foo bar.yaml",
+            "ruleset\\..\\escape.yaml",
+        ] {
+            assert!(
+                normalize_provider_relative_path(bad).is_none(),
+                "must reject provider path {bad:?}"
+            );
+        }
+        let too_long = format!("ruleset/{}.yaml", "a".repeat(200));
+        assert!(normalize_provider_relative_path(&too_long).is_none());
+    }
+
+    #[test]
+    fn subscription_provider_safe_paths_are_normalized_and_unsafe_paths_removed() {
+        let raw = r#"
+proxies:
+  - { name: "Tokyo-1", type: trojan, server: jp.example.test, port: 443, password: pass }
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Tokyo-1"]
+rule-providers:
+  safe:
+    type: http
+    behavior: domain
+    url: https://rules.example.test/set.yaml
+    path: "./ruleset/safe.yaml"
+  unsafe:
+    type: http
+    behavior: domain
+    url: https://rules.example.test/other.yaml
+    path: "../../escape.yaml"
+proxy-providers:
+  safe-provider:
+    type: http
+    url: https://providers.example.test/a.yaml
+    path: "providers/safe.yaml"
+  unsafe-provider:
+    type: http
+    url: https://providers.example.test/b.yaml
+    path: "C:\\Users\\alice\\provider.yaml"
+rules:
+  - "MATCH,PROXY"
+"#;
+        let cleaned = clean_subscription(raw).expect("sanitized subscription");
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let rule_providers = root
+            .get(yaml_key("rule-providers"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        let safe_path = rule_providers
+            .get(yaml_key("safe"))
+            .and_then(YamlValue::as_mapping)
+            .and_then(|map| map.get(yaml_key("path")))
+            .and_then(YamlValue::as_str);
+        assert_eq!(
+            safe_path,
+            Some("ruleset/safe.yaml"),
+            "safe relative provider path must be preserved and normalized"
+        );
+        let unsafe_entry = rule_providers
+            .get(yaml_key("unsafe"))
+            .and_then(YamlValue::as_mapping)
+            .expect("provider with unsafe path is kept");
+        assert!(unsafe_entry.get(yaml_key("path")).is_none());
+        let proxy_providers = root
+            .get(yaml_key("proxy-providers"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert_eq!(
+            proxy_providers
+                .get(yaml_key("safe-provider"))
+                .and_then(YamlValue::as_mapping)
+                .and_then(|map| map.get(yaml_key("path")))
+                .and_then(YamlValue::as_str),
+            Some("providers/safe.yaml")
+        );
+        assert!(
+            proxy_providers
+                .get(yaml_key("unsafe-provider"))
+                .and_then(YamlValue::as_mapping)
+                .is_some_and(|map| map.get(yaml_key("path")).is_none()),
+            "unsafe provider path is removed while the provider stays"
+        );
+    }
+
+    #[test]
+    fn local_import_keeps_sanitized_dns_and_sniffer_and_drops_conflicting_fields() {
+        let raw = r#"
+mixed-port: 7890
+port: 7891
+socks-port: 7892
+redir-port: 7893
+tproxy-port: 7894
+external-controller: 127.0.0.1:9090
+secret: external-secret-must-go
+allow-lan: true
+bind-address: "*"
+listeners:
+  - { name: evil, type: http, port: 18080 }
+tun:
+  enable: true
+  stack: system
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter: ["*.lan"]
+  nameserver:
+    - 1.1.1.1
+  default-nameserver:
+    - 223.5.5.5
+  nameserver-policy:
+    "geosite:cn":
+      - 223.5.5.5
+    "geosite:private":
+      - 192.168.1.1
+sniffer:
+  enable: true
+  sniff:
+    TLS:
+      ports: [443]
+hosts:
+  "bank.example": "203.0.113.9"
+proxies:
+  - { name: "TUIC v5 Demo", type: tuic, server: 203.0.113.10, port: 8443, uuid: 11111111-2222-3333-4444-555555555555, password: pass }
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["TUIC v5 Demo"]
+rule-providers:
+  safe:
+    type: http
+    behavior: domain
+    url: https://rules.example.test/set.yaml
+    path: "./ruleset/safe.yaml"
+rules:
+  - "MATCH,PROXY"
+"#;
+        let cleaned = clean_local_import(raw).expect("local import cleaned");
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        for key in [
+            "mixed-port",
+            "port",
+            "socks-port",
+            "redir-port",
+            "tproxy-port",
+            "external-controller",
+            "secret",
+            "allow-lan",
+            "bind-address",
+            "listeners",
+            "tun",
+            "hosts",
+        ] {
+            assert!(
+                root.get(yaml_key(key)).is_none(),
+                "{key} must be stripped from local import"
+            );
+        }
+        let dns = root
+            .get(yaml_key("dns"))
+            .and_then(YamlValue::as_mapping)
+            .expect("sanitized dns is preserved for local import");
+        assert!(dns.get(yaml_key("listen")).is_none(), "dns.listen stripped");
+        assert_eq!(
+            dns.get(yaml_key("enhanced-mode"))
+                .and_then(YamlValue::as_str),
+            Some("fake-ip")
+        );
+        let policy = dns
+            .get(yaml_key("nameserver-policy"))
+            .and_then(YamlValue::as_mapping)
+            .expect("nameserver-policy preserved");
+        assert!(policy.contains_key(yaml_key("geosite:cn")));
+        assert!(policy.contains_key(yaml_key("geosite:private")));
+        let sniffer = root
+            .get(yaml_key("sniffer"))
+            .and_then(YamlValue::as_mapping)
+            .expect("sniffer preserved for local import");
+        assert_eq!(
+            sniffer.get(yaml_key("enable")).and_then(YamlValue::as_bool),
+            Some(true)
+        );
+        assert!(root.get(yaml_key("proxies")).is_some());
+        assert!(root.get(yaml_key("proxy-groups")).is_some());
+        assert!(root.get(yaml_key("rules")).is_some());
+        let provider_path = root
+            .get(yaml_key("rule-providers"))
+            .and_then(YamlValue::as_mapping)
+            .and_then(|providers| providers.get(yaml_key("safe")))
+            .and_then(YamlValue::as_mapping)
+            .and_then(|map| map.get(yaml_key("path")))
+            .and_then(YamlValue::as_str);
+        assert_eq!(provider_path, Some("ruleset/safe.yaml"));
+    }
+
+    #[test]
+    fn remote_subscription_still_strips_dns_and_sniffer() {
+        let raw = r#"
+sniffer:
+  enable: true
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+proxies:
+  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }
+"#;
+        let cleaned = clean_subscription(raw).unwrap();
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        assert!(root.get(yaml_key("dns")).is_none());
+        assert!(root.get(yaml_key("sniffer")).is_none());
+    }
+
+    #[test]
+    fn deduplicated_and_skipped_nodes_keep_group_counts_consistent() {
+        let raw = r#"
+proxies:
+  - { name: "A", type: trojan, server: a.example.test, port: 443, password: p }
+  - { name: "B", type: trojan, server: b.example.test, port: 443, password: p }
+  - { name: "A", type: trojan, server: a.example.test, port: 443, password: p }
+  - { name: "Bad-Port", type: ss, server: bad.example.test, port: 99999, cipher: aes-128-gcm, password: p }
+  - { name: "C", type: trojan, server: c.example.test, port: 443, password: p }
+  - { name: "B", type: trojan, server: b.example.test, port: 443, password: p }
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    now: "A"
+    proxies: ["A", "B", "A", "Bad-Port", "C", "B", "DIRECT"]
+rules:
+  - "MATCH,PROXY"
+"#;
+        let cleaned = clean_local_import(raw).expect("duplicate nodes cleaned");
+        assert_eq!(cleaned.total_proxies, 3);
+        assert_eq!(cleaned.skipped_count(), 3);
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let groups = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap();
+        assert_eq!(groups.len(), 1);
+        let members: Vec<&str> = groups[0]
+            .as_mapping()
+            .and_then(|map| map.get(yaml_key("proxies")))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(members, vec!["A", "B", "C", "DIRECT"]);
+        assert_eq!(
+            members.iter().filter(|member| **member != "DIRECT").count(),
+            cleaned.total_proxies
+        );
+        let notice = skipped_notice(cleaned.skipped_count(), cleaned.total_proxies as u32);
+        assert!(notice.contains('3'), "{notice}");
+    }
+
+    #[test]
+    fn local_import_accepts_utf8_bom_for_small_and_multi_node_documents() {
+        let small = format!(
+            "\u{feff}{}",
+            r#"proxies:
+  - { name: "BOM One", type: trojan, server: a.example.test, port: 443, password: p }
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["BOM One"]
+rules:
+  - "MATCH,PROXY"
+"#
+        );
+        let cleaned = clean_local_import(&small).expect("small BOM local YAML");
+        assert_eq!(cleaned.total_proxies, 1);
+        assert_eq!(cleaned.skipped_count(), 0);
+        assert!(!cleaned.yaml.starts_with('\u{feff}'));
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let names: Vec<&str> = doc
+            .as_mapping()
+            .and_then(|root| root.get(yaml_key("proxies")))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(|proxy| proxy.as_mapping().and_then(|map| map_str(map, "name")))
+            .collect();
+        assert_eq!(names, vec!["BOM One"]);
+
+        let multi = format!(
+            "\u{feff}{}",
+            r#"proxies:
+  - { name: "HK BOM 1", type: trojan, server: hk.example.test, port: 443, password: p }
+  - { name: "JP BOM 2", type: trojan, server: jp.example.test, port: 443, password: p }
+  - { name: "SG BOM 3", type: trojan, server: sg.example.test, port: 443, password: p }
+  - { name: "US BOM 4", type: trojan, server: us.example.test, port: 443, password: p }
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["HK BOM 1", "JP BOM 2", "SG BOM 3", "US BOM 4"]
+rules:
+  - "MATCH,PROXY"
+"#
+        );
+        let cleaned = clean_local_import(&multi).expect("multi-node BOM local YAML");
+        assert_eq!(cleaned.total_proxies, 4);
+        assert_eq!(cleaned.skipped_count(), 0);
+        assert!(!cleaned.yaml.starts_with('\u{feff}'));
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let group_members = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .and_then(|groups| groups.first())
+            .and_then(YamlValue::as_mapping)
+            .and_then(|group| group.get(yaml_key("proxies")))
+            .and_then(YamlValue::as_sequence)
+            .map(|members| members.len())
+            .unwrap_or(0);
+        assert_eq!(group_members, 4);
+
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-bom-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let prepared = manager
+            .prepare_local("bom.yaml", &multi)
+            .expect("prepare local BOM file");
+        assert_eq!(prepared.total_proxies, 4);
+        manager
+            .commit_local("bom.yaml", &multi, &prepared)
+            .expect("commit local BOM file");
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].total_nodes, 4);
+        let saved = fs::read_to_string(saved_path(&paths.home, &snapshot.entries[0].id)).unwrap();
+        assert!(!saved.starts_with('\u{feff}'));
+        let _ = fs::remove_dir_all(&root);
     }
 }

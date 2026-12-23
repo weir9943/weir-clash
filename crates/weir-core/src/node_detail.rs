@@ -207,6 +207,9 @@ pub fn lookup_detail(
     group: &str,
     source_file: &str,
 ) -> Result<NodeDetail, String> {
+    let profile_text = profile_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(profile_text);
     let root: Value = serde_yaml::from_str(profile_text)
         .map_err(|_| "active profile is not valid YAML".to_string())?;
     let proxies = root
@@ -313,5 +316,94 @@ proxy-groups:
         assert_eq!(tuic.uuid, "22222222-3333-4444-5555-666666666666");
         assert_eq!(tuic.password, "tuic-pass");
         assert!(lookup_detail(PROFILE, "Missing", "", "profile.yaml").is_err());
+    }
+
+    #[test]
+    fn sanitized_daily_fixture_extracts_nodes_and_masks_credentials() {
+        let fixture = include_str!("../tests/fixtures/daily-sanitized.yaml");
+        let tuic = lookup_detail(fixture, "TUIC v5 Demo", "PROXY", "profile.yaml")
+            .expect("TUIC fixture node");
+        assert_eq!(tuic.protocol, "TUIC v5");
+        assert_eq!(tuic.tls, "TLS 1.3");
+        assert_eq!(tuic.kind, "tuic");
+        assert_eq!(tuic.group, "PROXY");
+        assert_eq!(tuic.server, "203.0.113.10");
+        assert_eq!(tuic.port, "8443");
+        assert_eq!(tuic.uuid, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(tuic.password, "fixture-tuic-password");
+        assert_eq!(tuic.sni, "tuic.example.test");
+        let summary = tuic.redacted_summary("42 ms");
+        assert!(summary.contains("TUIC v5"), "{summary}");
+        assert!(summary.contains("203.0.***.***:8443"), "{summary}");
+        for secret in [
+            tuic.uuid.as_str(),
+            tuic.password.as_str(),
+            tuic.sni.as_str(),
+            "11111111-2222",
+            "fixture-tuic-password",
+            "tuic.example.test",
+            "203.0.113.10",
+        ] {
+            assert!(
+                !summary.contains(secret),
+                "summary leaked {secret}: {summary}"
+            );
+        }
+        assert!(!weir_contract::node_detail::mask_secret(&tuic.uuid).contains("11111111-2222"));
+        assert!(
+            !weir_contract::node_detail::mask_secret(&tuic.password)
+                .contains("fixture-tuic-password")
+        );
+        assert_eq!(
+            weir_contract::node_detail::mask_secret(&tuic.password),
+            "fi••••••rd"
+        );
+
+        let vless = lookup_detail(fixture, "VLESS Reality Demo", "", "profile.yaml")
+            .expect("VLESS fixture node");
+        assert_eq!(vless.protocol, "VLESS · TCP · Reality");
+        assert_eq!(vless.tls, "TLS 1.3 · Reality");
+        assert_eq!(vless.kind, "vless");
+        assert_eq!(vless.group, "PROXY");
+        assert_eq!(vless.server, "203.0.113.20");
+        assert_eq!(vless.port, "443");
+        assert_eq!(vless.uuid, "66666666-7777-8888-9999-aaaaaaaaaaaa");
+        assert_eq!(
+            vless.public_key,
+            "SbV9o0m7dY2t4Gq1Xc8pZ3nR6uKjHfEwLaQiTyUvBxM"
+        );
+        assert_eq!(vless.short_id, "a1b2c3d4");
+        assert_eq!(vless.fingerprint, "chrome");
+        let summary = vless.redacted_summary("88 ms");
+        assert!(summary.contains("VLESS · TCP · Reality"), "{summary}");
+        assert!(summary.contains("203.0.***.***:443"), "{summary}");
+        for secret in [
+            vless.uuid.as_str(),
+            vless.public_key.as_str(),
+            vless.short_id.as_str(),
+            vless.sni.as_str(),
+            "66666666-7777",
+            "SbV9o0m7dY2t",
+            "a1b2c3d4",
+            "reality.example.test",
+            "203.0.113.20",
+        ] {
+            assert!(
+                !summary.contains(secret),
+                "summary leaked {secret}: {summary}"
+            );
+        }
+        assert!(!weir_contract::node_detail::mask_secret(&vless.uuid).contains("66666666-7777"));
+        assert!(!weir_contract::node_detail::mask_secret(&vless.public_key).contains("o0m7dY2t"));
+    }
+
+    #[test]
+    fn lookup_detail_accepts_utf8_bom_profile() {
+        let fixture = include_str!("../tests/fixtures/daily-sanitized.yaml");
+        let with_bom = format!("\u{feff}{fixture}");
+        let tuic = lookup_detail(&with_bom, "TUIC v5 Demo", "PROXY", "profile.yaml")
+            .expect("BOM profile node detail");
+        assert_eq!(tuic.port, "8443");
+        assert_eq!(tuic.uuid, "11111111-2222-3333-4444-555555555555");
     }
 }

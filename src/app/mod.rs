@@ -295,6 +295,7 @@ pub struct WeirApp {
     pub(crate) traffic_filter: Entity<InputState>,
     pub(crate) command_state: Entity<CommandState>,
     pub(crate) config: ConfigUiState,
+    pub(crate) runtime_read_only: bool,
     pub(crate) supervisor: Option<SupervisorSnapshot>,
     pub(crate) validate_base_seq: u64,
     pub(crate) bridge: BridgeHandle,
@@ -311,6 +312,8 @@ pub struct WeirApp {
     pub(crate) tun_notice: Option<String>,
     pub(crate) takeover_notice: Option<String>,
     pub(crate) tun_error: Option<String>,
+    pub(crate) external_notice: Option<String>,
+    external_notice_fp: Option<String>,
     pub(crate) console: Option<crate::console::ConsoleState>,
     pub(crate) console_sandbox: Option<String>,
     pub(crate) about_copied: bool,
@@ -345,6 +348,53 @@ pub struct WeirApp {
 pub(crate) fn is_compact(window: &Window) -> bool {
     let viewport = window.viewport_size();
     viewport.width < px(960.) || viewport.height < px(700.)
+}
+
+/// Builds a gentle, read-only coexistence reminder for external proxies or
+/// third-party TUN adapters. The fingerprint prevents dismissed notices from
+/// reappearing until the external state actually changes.
+fn external_conflict_notice(
+    snapshot: &weir_contract::SupervisorSnapshot,
+) -> Option<(String, String)> {
+    let mut fingerprint = Vec::new();
+    let mut parts = Vec::new();
+    if snapshot.system_proxy.external_proxy_detected {
+        let endpoint = snapshot.system_proxy.external_proxy_endpoint.trim();
+        let detail = if endpoint.is_empty() {
+            String::new()
+        } else {
+            format!(" ({endpoint})")
+        };
+        parts.push(format!(
+            weir_text!(
+                "检测到其他网络代理正在接管系统代理{}。建议先关闭对方代理后再切换到 Weir，避免互相抢占",
+                "Another network proxy is controlling the system proxy{}. Close it before switching to Weir to avoid contention"
+            ),
+            detail
+        ));
+        fingerprint.push(format!("proxy:{endpoint}"));
+    }
+    if snapshot.tun.external_tun_detected {
+        let detail = snapshot.tun.external_tun_detail.trim();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({detail})")
+        };
+        parts.push(format!(
+            weir_text!(
+                "检测到其他代理的虚拟网卡正在运行{}。为避免抢占路由表，请先关闭对方的 TUN/虚拟网卡后再开启 Weir 虚拟网卡",
+                "Another proxy's virtual adapter is active{}. Close its TUN or virtual adapter before enabling Weir TUN so route tables are not contested"
+            ),
+            suffix
+        ));
+        fingerprint.push(format!("tun:{detail}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some((fingerprint.join("|"), parts.join(" · ")))
+    }
 }
 
 fn node_info_from_proxy(ix: usize, proxy: &ProxyNodeSnapshot, group_name: &str) -> NodeInfo {
@@ -618,6 +668,10 @@ impl WeirApp {
         let stats_enabled = std::env::var("WEIR_UI_STATS")
             .map(|value| value.trim() == "1")
             .unwrap_or(false);
+        let runtime_read_only = !launch.mock
+            && crate::config::runtime_access_blocks_takeover(crate::config::runtime_access(
+                &crate::config::runtime_home(),
+            ));
         let mut app = Self {
             focus_handle: focus_handle.clone(),
             page: launch.page,
@@ -684,6 +738,7 @@ impl WeirApp {
             } else {
                 ConfigUiState::offline()
             },
+            runtime_read_only,
             supervisor: None,
             validate_base_seq: 0,
             bridge: spawn_bridge(),
@@ -698,6 +753,8 @@ impl WeirApp {
             tun_notice: None,
             takeover_notice: None,
             tun_error: None,
+            external_notice: None,
+            external_notice_fp: None,
             console: launch
                 .open_console
                 .then(|| crate::console::ConsoleState::new(launch.console_sandbox.clone())),
@@ -805,10 +862,19 @@ impl WeirApp {
                             }
                             UpdaterEvent::Available(version) => {
                                 app.update_available = Some(version);
+                                app.update_ready = None;
                                 cx.notify();
                             }
-                            UpdaterEvent::Status { line, last_check } => {
+                            UpdaterEvent::Status {
+                                line,
+                                last_check,
+                                clear_offers,
+                            } => {
                                 app.update_status = line;
+                                if clear_offers {
+                                    app.update_ready = None;
+                                    app.update_available = None;
+                                }
                                 if !last_check.is_empty() {
                                     app.update_last_check = last_check;
                                 }
@@ -977,6 +1043,7 @@ impl WeirApp {
         self.tun_error = None;
         self.tun_notice = None;
         self.takeover_notice = None;
+        self.external_notice = None;
         cx.notify();
     }
 
@@ -1066,6 +1133,10 @@ impl WeirApp {
     }
 
     pub(crate) fn start_tun_enable(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.runtime_read_only {
+            cx.notify();
+            return;
+        }
         if self.tun_pending || self.core_pending {
             return;
         }
@@ -1201,7 +1272,7 @@ impl WeirApp {
                     self.tun_optimistic = None;
                     if let Some(supervisor) = self.supervisor.as_ref() {
                         self.proxy_on = supervisor.core_running && supervisor.healthy;
-                        self.config.system_proxy_on = supervisor.system_proxy.enabled;
+                        self.config.system_proxy_on = supervisor.system_proxy.owned_by_weir;
                     }
                     self.takeover_notice = None;
                     self.tun_error = Some(message);
@@ -1249,7 +1320,7 @@ impl WeirApp {
                         .or_else(|| {
                             self.supervisor
                                 .as_ref()
-                                .map(|snapshot| snapshot.system_proxy.enabled)
+                                .map(|snapshot| snapshot.system_proxy.owned_by_weir)
                         })
                         .unwrap_or(false);
                     self.config.system_proxy_on = previous;
@@ -1387,12 +1458,12 @@ impl WeirApp {
         // Optimistic values stay visible until the snapshot confirms them or an
         // action result rolls them back.
         if let Some(pending) = self.system_proxy_pending {
-            if !self.core_pending && snapshot.system_proxy.enabled == pending.target {
+            if !self.core_pending && snapshot.system_proxy.owned_by_weir == pending.target {
                 self.system_proxy_pending = None;
                 self.config.system_proxy_on = pending.target;
             }
         } else if !self.core_pending {
-            self.config.system_proxy_on = snapshot.system_proxy.enabled;
+            self.config.system_proxy_on = snapshot.system_proxy.owned_by_weir;
         }
         if let Some(target) = self.tun_optimistic
             && !self.core_pending
@@ -1434,6 +1505,23 @@ impl WeirApp {
                 elapsed_ms = crate::start_elapsed_ms(),
                 "shell connected to L1 supervisor"
             );
+        }
+        let external_conflict = external_conflict_notice(&snapshot);
+        match external_conflict {
+            Some((fingerprint, message)) => {
+                if self.external_notice_fp.as_deref() != Some(fingerprint.as_str()) {
+                    self.external_notice = Some(message);
+                    self.external_notice_fp = Some(fingerprint);
+                    tracing::info!(
+                        target: "weir::conflict",
+                        "external proxy or virtual adapter conflict detected"
+                    );
+                }
+            }
+            None => {
+                self.external_notice = None;
+                self.external_notice_fp = None;
+            }
         }
         self.supervisor = Some(snapshot);
         if let Some(supervisor) = self.supervisor.as_ref() {
@@ -1892,7 +1980,8 @@ impl WeirApp {
     }
 
     pub(crate) fn bottom_capsule_visible(&self) -> bool {
-        self.pending_import.is_some()
+        self.runtime_read_only
+            || self.pending_import.is_some()
             || self.import_notice.is_some()
             || self.config.capsule_visible()
             || self.rollback_notice.is_some()
@@ -1902,6 +1991,7 @@ impl WeirApp {
             || self.core_pending
             || self.takeover_notice.is_some()
             || self.tun_error.is_some()
+            || self.external_notice.is_some()
     }
 
     pub(crate) fn dismiss_rollback_notice(&mut self, cx: &mut Context<Self>) {
@@ -2050,6 +2140,10 @@ impl WeirApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.runtime_read_only {
+            cx.notify();
+            return;
+        }
         if self.core_pending || self.tun_pending {
             return;
         }
@@ -2085,6 +2179,10 @@ impl WeirApp {
     }
 
     pub(crate) fn set_proxy(&mut self, on: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.runtime_read_only {
+            cx.notify();
+            return;
+        }
         if self.proxy_on != on {
             self.proxy_on = on;
             self.config.system_proxy_on = on;
@@ -2098,6 +2196,10 @@ impl WeirApp {
     /// Master switch: pauses/resumes the local core and, via L1 memory,
     /// restores the previous takeover mode in one click.
     pub(crate) fn toggle_core(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runtime_read_only {
+            cx.notify();
+            return;
+        }
         if self.core_pending || self.tun_pending {
             return;
         }
@@ -2304,7 +2406,7 @@ impl WeirApp {
         .detach();
     }
 
-    fn on_open_command_action(
+    pub(crate) fn on_open_command_action(
         &mut self,
         _: &OpenCommandPalette,
         window: &mut Window,
@@ -2320,19 +2422,39 @@ impl WeirApp {
         self.go_to_page(page, window, cx);
     }
 
-    fn on_go_overview(&mut self, _: &GoOverview, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_go_overview(
+        &mut self,
+        _: &GoOverview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.navigate_shortcut(Page::Overview, window, cx);
     }
 
-    fn on_go_proxies(&mut self, _: &GoProxies, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_go_proxies(
+        &mut self,
+        _: &GoProxies,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.navigate_shortcut(Page::Proxies, window, cx);
     }
 
-    fn on_go_traffic(&mut self, _: &GoTraffic, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_go_traffic(
+        &mut self,
+        _: &GoTraffic,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.navigate_shortcut(Page::Traffic, window, cx);
     }
 
-    fn on_go_settings(&mut self, _: &GoSettings, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_go_settings(
+        &mut self,
+        _: &GoSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.navigate_shortcut(Page::Settings, window, cx);
     }
 
@@ -2358,10 +2480,38 @@ pub(crate) fn _assert_theme_is_installed(cx: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        TakeoverMemory, VisibilityEffect, latency_test_allowed, master_command_row,
-        master_pill_text,
+        TakeoverMemory, VisibilityEffect, external_conflict_notice, latency_test_allowed,
+        master_command_row, master_pill_text,
     };
-    use weir_contract::weir_text;
+    use weir_contract::{SupervisorSnapshot, weir_text};
+
+    #[test]
+    fn external_proxy_and_tun_conflicts_produce_gentle_bilingual_notice() {
+        let mut snapshot = SupervisorSnapshot::default();
+        assert!(external_conflict_notice(&snapshot).is_none());
+
+        snapshot.system_proxy.external_proxy_detected = true;
+        snapshot.system_proxy.external_proxy_endpoint = "127.0.0.1:7890".into();
+        let (fingerprint, message) =
+            external_conflict_notice(&snapshot).expect("foreign system proxy notice");
+        assert!(fingerprint.contains("127.0.0.1:7890"));
+        assert!(message.contains("127.0.0.1:7890"));
+        assert!(message.contains(weir_text!("建议先关闭", "Close it before switching")));
+
+        snapshot.tun.external_tun_detected = true;
+        snapshot.tun.external_tun_detail = "Meta".into();
+        let (fingerprint, message) =
+            external_conflict_notice(&snapshot).expect("combined conflict notice");
+        assert!(fingerprint.contains("tun:Meta"));
+        assert!(message.contains("Meta"));
+        assert!(message.contains(weir_text!("虚拟网卡", "virtual adapter")));
+
+        snapshot.system_proxy.external_proxy_detected = false;
+        snapshot.system_proxy.external_proxy_endpoint.clear();
+        snapshot.tun.external_tun_detected = false;
+        snapshot.tun.external_tun_detail.clear();
+        assert!(external_conflict_notice(&snapshot).is_none());
+    }
 
     #[test]
     fn visibility_state_machine_ignores_warmup_and_pauses_resumes_cleanly() {

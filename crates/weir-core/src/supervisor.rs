@@ -899,6 +899,12 @@ impl Supervisor {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+        if let Err(err) = sysproxy_guard::restore_from_receipt_for_port(
+            &self.paths.sysproxy_receipt,
+            Some(self.effective_mixed_port()),
+        ) {
+            self.log(format!("final system proxy reconciliation failed: {err}"));
+        }
         if self.tun_enabled {
             let _ = tun::stop_clash(&self.paths);
             self.tun_enabled = false;
@@ -1915,10 +1921,18 @@ impl Supervisor {
                         }
                     }
                 }
-                let _ = sysproxy_guard::restore_from_receipt_for_port(
+                match sysproxy_guard::restore_from_receipt_for_port(
                     &self.paths.sysproxy_receipt,
                     Some(self.effective_mixed_port()),
-                );
+                ) {
+                    Ok(outcome) => {
+                        self.log(format!(
+                            "shutdown system proxy reconciliation: {}",
+                            outcome.detail
+                        ));
+                    }
+                    Err(err) => self.log(format!("shutdown system proxy restore failed: {err}")),
+                }
                 self.shutdown_requested = true;
                 self.log("shutdown requested over control contract");
                 RpcResponse::ok(id, self.snapshot_value())
@@ -1934,7 +1948,12 @@ impl Supervisor {
             .map(|c| c.snapshot())
             .unwrap_or_default();
         let active = data.proxies.iter().find(|p| p.active);
-        let sys = sysproxy_guard::snapshot(&self.paths.sysproxy_receipt, self.sysproxy_recovered);
+        let sys = sysproxy_guard::snapshot_for_port(
+            &self.paths.sysproxy_receipt,
+            self.sysproxy_recovered,
+            Some(self.effective_mixed_port()),
+        );
+        let external_tun = crate::net_conflict::scan_external_tun().unwrap_or_default();
         let config_error = self.config.error.as_ref().map(issue_json);
         json!({
             "version": weir_contract::build_info::DISPLAY_VERSION,
@@ -1951,9 +1970,12 @@ impl Supervisor {
             "mode": sanitize_text(&self.mode),
             "system_proxy": {
                 "enabled": sys.enabled,
+                "owned_by_weir": sys.owned_by_weir,
                 "endpoint": sanitize_text(&sys.endpoint),
                 "receipt_present": sys.receipt_present,
                 "recovered_on_startup": sys.recovered_on_startup,
+                "external_proxy_detected": sys.external_proxy_detected,
+                "external_proxy_endpoint": sanitize_text(&sys.external_proxy_endpoint),
             },
             "active_node": active.map(|p| sanitize_name(&p.name)),
             "active_group": if data.group.is_empty() {
@@ -1986,6 +2008,10 @@ impl Supervisor {
                 "wintun_ready": self.tun_wintun_ready,
                 "core_pid": self.tun_core_pid,
                 "last_error": sanitize_text(&self.tun_last_error),
+                "external_tun_detected": !external_tun.is_empty(),
+                "external_tun_detail": sanitize_text(
+                    &crate::net_conflict::format_adapter_names(&external_tun)
+                ),
             },
         })
     }
@@ -2598,6 +2624,7 @@ impl Supervisor {
     }
 
     fn tun_snapshot(&self) -> TunSnapshot {
+        let external = crate::net_conflict::scan_external_tun().unwrap_or_default();
         TunSnapshot {
             installed: self.tun_installed,
             service_running: self.tun_service_running,
@@ -2616,6 +2643,8 @@ impl Supervisor {
             wintun_ready: self.tun_wintun_ready,
             wintun_detail: self.tun_wintun_detail.clone(),
             last_error: self.tun_last_error.clone(),
+            external_tun_detected: !external.is_empty(),
+            external_tun_detail: crate::net_conflict::format_adapter_names(&external),
         }
     }
 
@@ -2831,6 +2860,16 @@ impl Supervisor {
             if let Err(conflict) = crate::takeover::guard_enable_system_proxy(self.tun_enabled) {
                 return Err((conflict.code(), conflict.message().to_string()));
             }
+            if let Ok(ownership) = sysproxy_guard::probe_ownership(self.effective_mixed_port())
+                && ownership.external_active
+            {
+                return Err((
+                    "EXTERNAL_PROXY_ACTIVE",
+                    crate::sysproxy_owner::external_proxy_conflict_message(
+                        &ownership.external_endpoints,
+                    ),
+                ));
+            }
             let was_paused = self.paused_takeover.remembered().is_some();
             if !(self.core_running && self.healthy) {
                 if was_paused {
@@ -2892,8 +2931,12 @@ impl Supervisor {
     /// system proxy) so the host immediately returns to direct connectivity,
     /// then stop the core and remember the removed mode for one-click resume.
     fn pause_core_with_memory(&mut self) -> Result<(), (&'static str, String)> {
-        let system_proxy_enabled =
-            sysproxy_guard::snapshot(&self.paths.sysproxy_receipt, self.sysproxy_recovered).enabled;
+        let system_proxy_enabled = sysproxy_guard::snapshot_for_port(
+            &self.paths.sysproxy_receipt,
+            self.sysproxy_recovered,
+            Some(self.effective_mixed_port()),
+        )
+        .owned_by_weir;
         let active = TakeoverMode::from_flags(system_proxy_enabled, self.tun_enabled);
         if active == TakeoverMode::None && !(self.core_running && self.healthy) {
             self.log("core pause requested; already paused, takeover memory preserved");
@@ -3057,9 +3100,12 @@ impl Supervisor {
             return Ok(());
         }
         if enabled {
-            let system_proxy_enabled =
-                sysproxy_guard::snapshot(&self.paths.sysproxy_receipt, self.sysproxy_recovered)
-                    .enabled;
+            let system_proxy_enabled = sysproxy_guard::snapshot_for_port(
+                &self.paths.sysproxy_receipt,
+                self.sysproxy_recovered,
+                Some(self.effective_mixed_port()),
+            )
+            .owned_by_weir;
             if let Err(conflict) = crate::takeover::guard_enable_tun(system_proxy_enabled) {
                 return Err(TunError::new(conflict.code(), conflict.message()));
             }
@@ -3103,10 +3149,37 @@ impl Supervisor {
 
     fn enable_tun(&mut self) -> Result<(), TunError> {
         // Strict mutual exclusion: the system proxy must be turned off first.
-        let system_proxy_enabled =
-            sysproxy_guard::snapshot(&self.paths.sysproxy_receipt, self.sysproxy_recovered).enabled;
+        let system_proxy_enabled = sysproxy_guard::snapshot_for_port(
+            &self.paths.sysproxy_receipt,
+            self.sysproxy_recovered,
+            Some(self.effective_mixed_port()),
+        )
+        .owned_by_weir;
         if let Err(conflict) = crate::takeover::guard_enable_tun(system_proxy_enabled) {
             return Err(TunError::new(conflict.code(), conflict.message()));
+        }
+        if let Ok(ownership) = sysproxy_guard::probe_ownership(self.effective_mixed_port())
+            && ownership.external_active
+        {
+            return Err(TunError::new(
+                "EXTERNAL_PROXY_ACTIVE",
+                crate::sysproxy_owner::external_proxy_conflict_message(
+                    &ownership.external_endpoints,
+                ),
+            ));
+        }
+        match crate::net_conflict::scan_external_tun() {
+            Ok(adapters) if !adapters.is_empty() => {
+                return Err(TunError::new(
+                    "EXTERNAL_TUN_ACTIVE",
+                    crate::net_conflict::external_tun_conflict_message(&adapters),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => self.log(format!(
+                "external TUN adapter scan unavailable: {}",
+                sanitize_text(&err)
+            )),
         }
         let scm = tun::scm_state();
         self.tun_installed = scm.installed;
@@ -4325,9 +4398,10 @@ impl Supervisor {
             override_path: override_path.display().to_string(),
             effective_path: self.paths.effective_config.display().to_string(),
             config: self.config.clone(),
-            system_proxy: sysproxy_guard::snapshot(
+            system_proxy: sysproxy_guard::snapshot_for_port(
                 &self.paths.sysproxy_receipt,
                 self.sysproxy_recovered,
+                Some(self.effective_mixed_port()),
             ),
             last_failover: self.last_failover.clone(),
             started_at: self.started_at.clone(),
@@ -4395,6 +4469,7 @@ impl Drop for Supervisor {
 }
 
 fn profile_text_is_object(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     !text.trim().is_empty()
         && serde_yaml::from_str::<serde_yaml::Value>(text)
             .ok()
@@ -5941,6 +6016,142 @@ mod tests {
             sup.authorize(&ui, access).is_none(),
             "UI caller must pass the permission gate"
         );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn broken_local_yaml_import_is_rejected_without_touching_active_state() {
+        let home = unique_test_home("local-yaml-broken");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        let paths = sup.paths.clone();
+        let active_profile = "proxies:\n  - { name: safe, type: trojan, server: safe.example.test, port: 443, password: p }\n";
+        let active_effective = "{\"mixed-port\":53670,\"rules\":[\"MATCH,DIRECT\"]}";
+        fs::write(&paths.profile_yaml, active_profile).unwrap();
+        fs::write(&paths.effective_config, active_effective).unwrap();
+        let before_profile = fs::read(&paths.profile_yaml).unwrap();
+        let before_effective = fs::read(&paths.effective_config).unwrap();
+        let response = sup.execute_request(RpcRequest {
+            v: CONTRACT_VERSION,
+            id: 1,
+            auth: "stress-token".to_string(),
+            op: "subscription_import_yaml".to_string(),
+            params: json!({
+                "name": "broken",
+                "yaml": "proxies:\n  - { name: [broken"
+            }),
+            source: "ui".to_string(),
+        });
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code.as_str()),
+            Some("CONFIG_REJECTED")
+        );
+        let message = response
+            .error
+            .map(|error| error.message)
+            .unwrap_or_default();
+        assert!(!message.is_empty());
+        assert!(!message.contains("override.json"), "{message}");
+        assert_eq!(fs::read(&paths.profile_yaml).unwrap(), before_profile);
+        assert_eq!(fs::read(&paths.effective_config).unwrap(), before_effective);
+        let snapshot = sup.snapshot();
+        assert!(snapshot.core_running && snapshot.healthy);
+        assert_eq!(snapshot.config.seq, 1);
+        assert!(snapshot.subscriptions.last_notice_error);
+        assert!(!snapshot.subscriptions.last_notice.contains("override.json"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn profile_hot_reload_failure_attributes_profile_and_restores_previous_files() {
+        let home = unique_test_home("profile-reload-failed");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        let paths = sup.paths.clone();
+        let previous_profile = b"proxies:\n  - { name: safe, type: trojan, server: safe.example.test, port: 443, password: p }\n";
+        let previous_effective = b"{\"mixed-port\":53670,\"rules\":[\"MATCH,DIRECT\"]}";
+        let previous_last_good =
+            b"{\"mixed-port\":53670,\"rules\":[\"MATCH,DIRECT\"],\"last_good\":true}";
+        fs::write(&paths.profile_yaml, previous_profile).unwrap();
+        fs::write(&paths.effective_config, previous_effective).unwrap();
+        fs::write(&paths.last_good_config, previous_last_good).unwrap();
+        let candidate_raw = "proxies:\n  - { name: candidate, type: trojan, server: candidate.example.test, port: 443, password: p }\n";
+        let cleaned =
+            crate::subscription::clean_local_import(candidate_raw).expect("clean candidate");
+        let prepared = PreparedConfig {
+            text: "{\"mixed-port\":53670,\"rules\":[\"MATCH,DIRECT\"]}".to_string(),
+            mixed_port: None,
+        };
+        sup.finish_profile_job(
+            ProfileJob::LocalImport {
+                name: "candidate".to_string(),
+                raw_yaml: candidate_raw.to_string(),
+                cleaned,
+            },
+            Ok(prepared),
+        );
+        let issue = sup.config.error.clone().expect("hot reload issue");
+        assert_eq!(issue.file, "profile.yaml");
+        assert_ne!(issue.file, "override.json");
+        assert!(
+            issue
+                .summary
+                .contains(weir_text!("热载失败", "Hot reload failed")),
+            "{}",
+            issue.summary
+        );
+        assert!(issue.detail.contains("PUT /configs"), "{}", issue.detail);
+        assert!(!issue.detail.contains("stress-secret"));
+        assert_eq!(fs::read(&paths.profile_yaml).unwrap(), previous_profile);
+        assert_eq!(
+            fs::read(&paths.effective_config).unwrap(),
+            previous_effective
+        );
+        assert_eq!(
+            fs::read(&paths.last_good_config).unwrap(),
+            previous_last_good
+        );
+        assert!(sup.core_running && sup.healthy);
+        let snapshot = sup.snapshot();
+        assert_eq!(
+            snapshot
+                .config
+                .error
+                .as_ref()
+                .map(|issue| issue.file.as_str()),
+            Some("profile.yaml")
+        );
+        assert!(snapshot.subscriptions.last_notice_error);
+        assert!(!snapshot.subscriptions.last_notice.contains("override.json"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_override_reload_succeeds_without_interrupting_running_core() {
+        let (api_port, _stats, stop_api, api_thread) = spawn_fake_mihomo_api(0);
+        let home = unique_test_home("override-reload-live");
+        let mut sup = build_stress_supervisor(&home, api_port, 1);
+        let paths = sup.paths.clone();
+        let composed = "{\"mixed-port\":53670,\"rules\":[\"DOMAIN-SUFFIX,corp.test,DIRECT\",\"MATCH,DIRECT\"]}";
+        let prepared = PreparedConfig {
+            text: composed.to_string(),
+            mixed_port: None,
+        };
+        sup.finish_config_job(ConfigJobKind::Watch, Ok(prepared));
+        assert!(sup.core_running && sup.healthy);
+        assert!(sup.config.verified);
+        assert!(sup.config.error.is_none());
+        assert_eq!(sup.config.reload_count, 1);
+        assert_eq!(sup.config.seq, 2);
+        assert_eq!(
+            fs::read_to_string(&paths.effective_config).unwrap(),
+            composed
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.last_good_config).unwrap(),
+            composed
+        );
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
         let _ = fs::remove_dir_all(&home);
     }
 }

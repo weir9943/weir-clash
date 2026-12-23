@@ -464,6 +464,7 @@ fn parse_proxies(value: &Value) -> (String, Vec<ProxyNodeSnapshot>, Vec<ProxyGro
     for (group_name, group) in &selector_groups {
         let now = group.get("now").and_then(Value::as_str).unwrap_or("");
         let mut group_nodes = Vec::new();
+        let mut group_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for member in group
             .get("all")
             .and_then(Value::as_array)
@@ -474,6 +475,9 @@ fn parse_proxies(value: &Value) -> (String, Vec<ProxyNodeSnapshot>, Vec<ProxyGro
                 continue;
             };
             if name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT") {
+                continue;
+            }
+            if !group_seen.insert(name.to_string()) {
                 continue;
             }
             let Some(entry) = map.get(name) else {
@@ -636,5 +640,32 @@ mod tests {
         assert_eq!(nodes[5].name, "官网：任意.快车.com");
         assert_eq!(nodes[6].name, "永久流量:20.0G");
         assert_eq!(union.last().unwrap().name, "永久流量:20.0G");
+    }
+
+    #[test]
+    fn duplicate_group_members_are_counted_once() {
+        let value = json!({
+            "proxies": {
+                "GLOBAL": {"type": "Selector", "now": "PROXY", "all": ["PROXY"]},
+                "PROXY": {
+                    "type": "Selector",
+                    "now": "香港 01",
+                    "all": ["香港 01", "香港 01", "东京 01", "香港 01", "DIRECT"]
+                },
+                "香港 01": {"type": "Http", "history": []},
+                "东京 01": {"type": "Http", "history": []},
+                "DIRECT": {"type": "Direct"}
+            }
+        });
+        let (_, union, groups) = parse_proxies(&value);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].nodes.len(), 2);
+        let names: Vec<&str> = groups[0]
+            .nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["香港 01", "东京 01"]);
+        assert_eq!(union.len(), 2);
     }
 }

@@ -21,7 +21,11 @@ use crate::theme::{MONO_FAMILY, palette};
 pub enum UpdaterEvent {
     Ready(String),
     Available(String),
-    Status { line: String, last_check: String },
+    Status {
+        line: String,
+        last_check: String,
+        clear_offers: bool,
+    },
 }
 
 /// Localized, UI-facing result of one update check.
@@ -30,6 +34,41 @@ pub(crate) struct UpdateOutcomeView {
     pub status: String,
     pub ready: Option<String>,
     pub available: Option<String>,
+    pub channel_switch: bool,
+}
+
+/// Localized copy for an available release. Cross-channel switches are marked
+/// explicitly while same-channel copy stays unchanged.
+pub(crate) fn update_available_status(version: &str, channel_switch: bool) -> String {
+    if channel_switch {
+        format!(
+            weir_text!(
+                "发现新版本 v{}（切换通道）",
+                "v{} available (channel switch)"
+            ),
+            version
+        )
+    } else {
+        format!(weir_text!("发现新版本 v{}", "v{} available"), version)
+    }
+}
+
+/// Localized copy for a staged release that is ready to restart.
+pub(crate) fn update_ready_status(version: &str, channel_switch: bool) -> String {
+    if channel_switch {
+        format!(
+            weir_text!(
+                "v{} 已验签 · 可重启（切换通道）",
+                "v{} verified · ready to restart (channel switch)"
+            ),
+            version
+        )
+    } else {
+        format!(
+            weir_text!("v{} 已验签 · 可重启", "v{} verified · ready to restart"),
+            version
+        )
+    }
 }
 
 /// Maps every engine outcome to short localized copy and the matching capsule
@@ -40,36 +79,69 @@ pub(crate) fn update_outcome_view(outcome: &CheckOutcome) -> UpdateOutcomeView {
             status: weir_text!("更新已关闭", "Updates off").to_string(),
             ready: None,
             available: None,
+            channel_switch: false,
         },
         CheckOutcome::NotModified => UpdateOutcomeView {
             status: weir_text!("已是最新 · 304", "Up to date · 304").to_string(),
             ready: None,
             available: None,
+            channel_switch: false,
         },
         CheckOutcome::UpToDate { latest } => UpdateOutcomeView {
             status: format!(weir_text!("已是最新 · v{}", "Up to date · v{}"), latest),
             ready: None,
             available: None,
+            channel_switch: false,
         },
-        CheckOutcome::Available { version } => UpdateOutcomeView {
-            status: format!(weir_text!("发现新版本 v{}", "v{} available"), version),
+        CheckOutcome::Available {
+            version,
+            channel_switch,
+        } => UpdateOutcomeView {
+            status: update_available_status(version, *channel_switch),
             ready: None,
             available: Some(version.clone()),
+            channel_switch: *channel_switch,
         },
-        CheckOutcome::Ready { version } => UpdateOutcomeView {
-            status: format!(
-                weir_text!("v{} 已验签 · 可重启", "v{} verified · ready to restart"),
-                version
-            ),
+        CheckOutcome::Ready {
+            version,
+            channel_switch,
+        } => UpdateOutcomeView {
+            status: update_ready_status(version, *channel_switch),
             ready: Some(version.clone()),
             available: None,
+            channel_switch: *channel_switch,
         },
         CheckOutcome::Error(err) => UpdateOutcomeView {
             status: update_failure_status(err.kind).to_string(),
             ready: None,
             available: None,
+            channel_switch: false,
         },
     }
+}
+
+/// Replaces both capsule slots with the outcome view slots. Outcomes without a
+/// ready/available version (UpToDate, NotModified, Disabled, Error) therefore
+/// clear stale notices left by another channel.
+pub(crate) fn apply_outcome_view_to_slots(
+    ready: &mut Option<String>,
+    available: &mut Option<String>,
+    view: &UpdateOutcomeView,
+) {
+    *ready = view.ready.clone();
+    *available = view.available.clone();
+}
+
+/// Clears stale capsule notices and status text when the user changes the
+/// update channel so notices from the previous channel never linger.
+pub(crate) fn reset_update_state_for_channel_switch(
+    ready: &mut Option<String>,
+    available: &mut Option<String>,
+    status: &mut String,
+) {
+    *ready = None;
+    *available = None;
+    status.clear();
 }
 
 /// Short localized failure copy derived only from the stable error category.
@@ -107,6 +179,7 @@ pub(crate) fn mock_update_outcome_view() -> UpdateOutcomeView {
         status: weir_text!("演示预览 · 未联网检查", "Demo preview · offline check").to_string(),
         ready: None,
         available: None,
+        channel_switch: false,
     }
 }
 
@@ -245,10 +318,13 @@ pub fn spawn_update_loop(
                             line: weir_text!("未配置更新源", "Update feed not configured")
                                 .to_string(),
                             last_check: String::new(),
+                            clear_offers: true,
                         });
                         return;
                     };
-                    engine = Some(created);
+                    let current_track =
+                        current_track_for_build_channel(weir_contract::build_info::BUILD_CHANNEL);
+                    engine = Some(created.with_current_track(current_track));
                 }
                 let Some(engine) = engine.as_ref() else {
                     continue;
@@ -271,38 +347,43 @@ pub fn spawn_update_loop(
                         let _ = tx.try_send(UpdaterEvent::Status {
                             line: weir_text!("更新已关闭", "Updates off").to_string(),
                             last_check: now,
+                            clear_offers: true,
                         });
                     }
                     CheckOutcome::NotModified => {
                         let _ = tx.try_send(UpdaterEvent::Status {
                             line: weir_text!("已是最新 · 304", "Up to date · 304").to_string(),
                             last_check: now,
+                            clear_offers: true,
                         });
                     }
                     CheckOutcome::UpToDate { latest } => {
                         let _ = tx.try_send(UpdaterEvent::Status {
                             line: format!(weir_text!("已是最新 · v{}", "Up to date · v{}"), latest),
                             last_check: now,
+                            clear_offers: true,
                         });
                     }
-                    CheckOutcome::Available { version } => {
+                    CheckOutcome::Available {
+                        version,
+                        channel_switch,
+                    } => {
                         let _ = tx.try_send(UpdaterEvent::Available(version.clone()));
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: format!(weir_text!("发现新版本 v{}", "v{} available"), version),
+                            line: update_available_status(&version, channel_switch),
                             last_check: now,
+                            clear_offers: false,
                         });
                     }
-                    CheckOutcome::Ready { version } => {
+                    CheckOutcome::Ready {
+                        version,
+                        channel_switch,
+                    } => {
                         let _ = tx.try_send(UpdaterEvent::Ready(version.clone()));
                         let _ = tx.try_send(UpdaterEvent::Status {
-                            line: format!(
-                                weir_text!(
-                                    "v{} 已验签 · 可重启",
-                                    "v{} verified · ready to restart"
-                                ),
-                                version
-                            ),
+                            line: update_ready_status(&version, channel_switch),
                             last_check: now,
+                            clear_offers: false,
                         });
                     }
                     CheckOutcome::Error(err) => {
@@ -310,6 +391,7 @@ pub fn spawn_update_loop(
                         let _ = tx.try_send(UpdaterEvent::Status {
                             line: update_failure_status(err.kind).to_string(),
                             last_check: now,
+                            clear_offers: true,
                         });
                     }
                 }
@@ -370,6 +452,17 @@ fn resolve_effective_track(
             prefs.update_channel_explicit,
         )
     })
+}
+
+/// Maps the compiled build channel to the updater track of the running build.
+/// Preview builds live on the nightly track; stable and dev builds live on the
+/// stable track.
+fn current_track_for_build_channel(build_channel: &str) -> UpdateTrack {
+    if build_channel.trim().eq_ignore_ascii_case("preview") {
+        UpdateTrack::Nightly
+    } else {
+        UpdateTrack::Stable
+    }
 }
 
 /// Resolves the update track from `update_channel` (preferred) with a
@@ -571,14 +664,14 @@ impl WeirApp {
 
     fn apply_update_outcome(&mut self, outcome: CheckOutcome) {
         let view = update_outcome_view(&outcome);
-        self.update_status = view.status;
-        if let Some(version) = view.ready {
-            self.update_ready = Some(version);
-            self.update_available = None;
-        } else if let Some(version) = view.available {
-            self.update_available = Some(version);
-            self.update_ready = None;
+        if view.channel_switch {
+            tracing::info!(
+                target: "weir::updater",
+                "cross-channel update switch outcome applied"
+            );
         }
+        apply_outcome_view_to_slots(&mut self.update_ready, &mut self.update_available, &view);
+        self.update_status = view.status;
     }
 
     pub(crate) fn check_updates_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -622,6 +715,9 @@ impl WeirApp {
                         "no update feed configured",
                     ));
                 };
+                let engine = engine.with_current_track(current_track_for_build_channel(
+                    weir_contract::build_info::BUILD_CHANNEL,
+                ));
                 let outcome = engine.check(track, mode, proxy_port);
                 if let CheckOutcome::Error(err) = &outcome {
                     log_update_failure(err.kind);
@@ -641,13 +737,7 @@ impl WeirApp {
     }
 
     fn apply_manual_limits(&mut self, view: &UpdateOutcomeView) {
-        if let Some(version) = &view.ready {
-            self.update_ready = Some(version.clone());
-            self.update_available = None;
-        } else if let Some(version) = &view.available {
-            self.update_available = Some(version.clone());
-            self.update_ready = None;
-        }
+        apply_outcome_view_to_slots(&mut self.update_ready, &mut self.update_available, view);
     }
 
     pub(crate) fn render_update_capsule(
@@ -851,9 +941,11 @@ impl WeirApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        SavedUpdatePrefs, mock_update_outcome_view, read_prefs, resolve_effective_mode,
-        resolve_effective_track, resolve_update_track, resolve_update_track_for_build,
-        secs_from_override, update_outcome_view,
+        SavedUpdatePrefs, apply_outcome_view_to_slots, current_track_for_build_channel,
+        mock_update_outcome_view, read_prefs, reset_update_state_for_channel_switch,
+        resolve_effective_mode, resolve_effective_track, resolve_update_track,
+        resolve_update_track_for_build, secs_from_override, update_available_status,
+        update_outcome_view, update_ready_status,
     };
     use weir_contract::weir_text;
     use weir_updater::{CheckError, CheckErrorKind, CheckOutcome, UpdateMode, UpdateTrack};
@@ -878,17 +970,21 @@ mod tests {
 
         let available = update_outcome_view(&CheckOutcome::Available {
             version: "0.3.0-preview.2".into(),
+            channel_switch: false,
         });
         assert!(available.status.contains("0.3.0-preview.2"));
         assert_eq!(available.available.as_deref(), Some("0.3.0-preview.2"));
         assert!(available.ready.is_none());
+        assert!(!available.channel_switch);
 
         let ready = update_outcome_view(&CheckOutcome::Ready {
             version: "0.3.0".into(),
+            channel_switch: false,
         });
         assert!(ready.status.contains("0.3.0"));
         assert_eq!(ready.ready.as_deref(), Some("0.3.0"));
         assert!(ready.available.is_none());
+        assert!(!ready.channel_switch);
 
         let failed = update_outcome_view(&CheckOutcome::Error(CheckError::new(
             CheckErrorKind::SignatureRejected,
@@ -956,7 +1052,180 @@ mod tests {
             weir_text!("演示预览 · 未联网检查", "Demo preview · offline check")
         );
         assert!(view.ready.is_none() && view.available.is_none());
+        assert!(!view.channel_switch);
         assert!(!view.status.contains("http"));
+    }
+
+    #[test]
+    fn channel_switch_outcomes_are_marked_in_ui_copy() {
+        let same_available = update_outcome_view(&CheckOutcome::Available {
+            version: "0.3.1".into(),
+            channel_switch: false,
+        });
+        assert_eq!(
+            same_available.status,
+            format!(weir_text!("发现新版本 v{}", "v{} available"), "0.3.1")
+        );
+        assert!(!same_available.channel_switch);
+        assert_eq!(same_available.available.as_deref(), Some("0.3.1"));
+        assert!(same_available.ready.is_none());
+
+        let switched_available = update_outcome_view(&CheckOutcome::Available {
+            version: "0.3.1".into(),
+            channel_switch: true,
+        });
+        assert_eq!(
+            switched_available.status,
+            format!(
+                weir_text!(
+                    "发现新版本 v{}（切换通道）",
+                    "v{} available (channel switch)"
+                ),
+                "0.3.1"
+            )
+        );
+        assert!(switched_available.status.contains("0.3.1"));
+        assert!(switched_available.channel_switch);
+        assert_eq!(switched_available.available.as_deref(), Some("0.3.1"));
+        assert!(switched_available.ready.is_none());
+        assert_eq!(
+            update_available_status("0.3.1", false),
+            same_available.status
+        );
+        assert_eq!(
+            update_available_status("0.3.1", true),
+            switched_available.status
+        );
+
+        let same_ready = update_outcome_view(&CheckOutcome::Ready {
+            version: "0.3.1".into(),
+            channel_switch: false,
+        });
+        assert_eq!(
+            same_ready.status,
+            format!(
+                weir_text!("v{} 已验签 · 可重启", "v{} verified · ready to restart"),
+                "0.3.1"
+            )
+        );
+        assert!(!same_ready.channel_switch);
+        assert_eq!(same_ready.ready.as_deref(), Some("0.3.1"));
+        assert!(same_ready.available.is_none());
+
+        let switched_ready = update_outcome_view(&CheckOutcome::Ready {
+            version: "0.3.1".into(),
+            channel_switch: true,
+        });
+        assert_eq!(
+            switched_ready.status,
+            format!(
+                weir_text!(
+                    "v{} 已验签 · 可重启（切换通道）",
+                    "v{} verified · ready to restart (channel switch)"
+                ),
+                "0.3.1"
+            )
+        );
+        assert!(switched_ready.status.contains("0.3.1"));
+        assert!(switched_ready.channel_switch);
+        assert_eq!(switched_ready.ready.as_deref(), Some("0.3.1"));
+        assert!(switched_ready.available.is_none());
+        assert_eq!(update_ready_status("0.3.1", false), same_ready.status);
+        assert_eq!(update_ready_status("0.3.1", true), switched_ready.status);
+
+        for outcome in [
+            CheckOutcome::Disabled,
+            CheckOutcome::NotModified,
+            CheckOutcome::UpToDate {
+                latest: "0.3.1".into(),
+            },
+            CheckOutcome::Error(CheckError::new(CheckErrorKind::Other, "detail")),
+        ] {
+            assert!(!update_outcome_view(&outcome).channel_switch);
+        }
+    }
+
+    #[test]
+    fn non_update_outcomes_clear_stale_capsule_slots() {
+        let mut ready = Some("0.4.0-preview.1".to_string());
+        let mut available = Some("0.3.1".to_string());
+        let seed_stale = |ready: &mut Option<String>, available: &mut Option<String>| {
+            *ready = Some("0.4.0-preview.1".to_string());
+            *available = Some("0.3.1".to_string());
+        };
+
+        for outcome in [
+            CheckOutcome::Disabled,
+            CheckOutcome::NotModified,
+            CheckOutcome::UpToDate {
+                latest: "0.3.1".into(),
+            },
+            CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SignatureRejected,
+                "bad sig",
+            )),
+        ] {
+            seed_stale(&mut ready, &mut available);
+            let view = update_outcome_view(&outcome);
+            apply_outcome_view_to_slots(&mut ready, &mut available, &view);
+            assert!(ready.is_none(), "stale ready must clear for {outcome:?}");
+            assert!(
+                available.is_none(),
+                "stale available must clear for {outcome:?}"
+            );
+        }
+
+        seed_stale(&mut ready, &mut available);
+        let available_view = update_outcome_view(&CheckOutcome::Available {
+            version: "0.3.2".into(),
+            channel_switch: false,
+        });
+        apply_outcome_view_to_slots(&mut ready, &mut available, &available_view);
+        assert!(ready.is_none());
+        assert_eq!(available.as_deref(), Some("0.3.2"));
+
+        seed_stale(&mut ready, &mut available);
+        let ready_view = update_outcome_view(&CheckOutcome::Ready {
+            version: "0.3.2".into(),
+            channel_switch: true,
+        });
+        apply_outcome_view_to_slots(&mut ready, &mut available, &ready_view);
+        assert_eq!(ready.as_deref(), Some("0.3.2"));
+        assert!(available.is_none());
+    }
+
+    #[test]
+    fn channel_switch_resets_stale_ui_state() {
+        let mut ready = Some("0.4.0-preview.1".to_string());
+        let mut available = Some("0.3.1".to_string());
+        let mut status = "stale status".to_string();
+        reset_update_state_for_channel_switch(&mut ready, &mut available, &mut status);
+        assert!(ready.is_none());
+        assert!(available.is_none());
+        assert!(status.is_empty());
+    }
+
+    #[test]
+    fn current_track_for_build_channel_maps_preview_builds_to_nightly() {
+        assert_eq!(
+            current_track_for_build_channel("preview"),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            current_track_for_build_channel(" Preview "),
+            UpdateTrack::Nightly
+        );
+        assert_eq!(
+            current_track_for_build_channel("stable"),
+            UpdateTrack::Stable
+        );
+        assert_eq!(current_track_for_build_channel("dev"), UpdateTrack::Stable);
+        assert_eq!(current_track_for_build_channel(""), UpdateTrack::Stable);
+        assert_eq!(
+            current_track_for_build_channel(weir_contract::build_info::BUILD_CHANNEL),
+            resolve_update_track(None, None, false),
+            "running build track must match the default channel resolution"
+        );
     }
 
     #[test]

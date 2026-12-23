@@ -809,7 +809,9 @@ fn deep_merge_into(base: &mut Map<String, Value>, overlay: &Map<String, Value>) 
     }
 }
 
-/// Merges `overrides.dns` over the composed DNS object.
+/// Merges `overrides.dns` over the composed DNS object. `dns.listen` is never
+/// honored: Weir does not bind a DNS listener, so external listener addresses
+/// are dropped instead of rejected.
 pub fn merge_dns_into_composed(composed: &mut Map<String, Value>, doc: &OverrideDocument) {
     let Some(overlay) = &doc.overrides.dns else {
         return;
@@ -820,6 +822,7 @@ pub fn merge_dns_into_composed(composed: &mut Map<String, Value>, doc: &Override
         .cloned()
         .unwrap_or_default();
     deep_merge_into(&mut base, overlay);
+    base.remove("listen");
     composed.insert("dns".into(), Value::Object(base));
 }
 
@@ -850,7 +853,11 @@ pub fn effective_override_root(doc: &OverrideDocument) -> Map<String, Value> {
             .cloned()
             .unwrap_or_default();
         deep_merge_into(&mut base, overlay);
+        base.remove("listen");
         root.insert("dns".into(), Value::Object(base));
+    }
+    if let Some(dns) = root.get_mut("dns").and_then(Value::as_object_mut) {
+        dns.remove("listen");
     }
     if let Some(overlay) = &doc.overrides.tun {
         let mut base = root
@@ -1375,6 +1382,35 @@ mod tests {
         assert_eq!(composed["tun"]["stack"], "gvisor");
         assert_eq!(composed["tun"]["mtu"], 1400);
         assert_eq!(composed["tun"]["auto-route"], true);
+    }
+
+    #[test]
+    fn dns_listen_is_dropped_from_structured_and_legacy_dns_without_rejecting() {
+        let doc = parse(
+            r#"{
+                "schema_version": 1,
+                "dns": {"enable": true, "listen": "0.0.0.0:53", "nameserver": ["1.1.1.1"]},
+                "overrides": {"dns": {"listen": "127.0.0.1:53", "fake-ip-filter": ["one.test"]}}
+            }"#,
+        )
+        .expect("dns.listen is sanitized, not rejected");
+        let mut composed = Map::new();
+        composed.insert(
+            "dns".into(),
+            json!({"enable": true, "listen": "0.0.0.0:53", "nameserver": ["9.9.9.9"]}),
+        );
+        merge_dns_into_composed(&mut composed, &doc);
+        let dns = composed["dns"].as_object().unwrap();
+        assert!(!dns.contains_key("listen"));
+        assert_eq!(dns["enable"], true);
+        assert_eq!(dns["nameserver"], json!(["9.9.9.9"]));
+        assert_eq!(dns["fake-ip-filter"], json!(["one.test"]));
+
+        let root = effective_override_root(&doc);
+        assert!(
+            !root["dns"].as_object().unwrap().contains_key("listen"),
+            "effective override root must not carry dns.listen"
+        );
     }
 
     #[test]

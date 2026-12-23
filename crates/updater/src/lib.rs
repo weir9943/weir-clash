@@ -10,6 +10,6 @@ pub use boot_guard::{
 pub use engine::{CheckError, CheckErrorKind, CheckOutcome, UpdateEngine};
 pub use model::{
     TrackRelease, UpdateAsset, UpdateChannels, UpdateManifest, UpdateMode, UpdateTrack,
-    version_is_newer,
+    version_differs, version_is_newer,
 };
 pub use verify::{sha256_hex, verify_bytes, verify_manifest_bytes};

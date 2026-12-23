@@ -9,6 +9,17 @@ fn arg(args: &[String], key: &str) -> Option<String> {
         .cloned()
 }
 
+/// Parses `--current-track`: `preview`/`nightly` maps to the preview track,
+/// `none`/`unknown`/empty means the running channel is unknown and keeps the
+/// strict same-channel gate, anything else maps to stable.
+fn parse_current_track(value: &str) -> Option<UpdateTrack> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "none" | "unknown" => None,
+        "nightly" | "preview" => Some(UpdateTrack::Nightly),
+        _ => Some(UpdateTrack::Stable),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let home = PathBuf::from(arg(&args, "--home").expect("--home"));
@@ -22,6 +33,7 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     let proxy_port: Option<u16> = arg(&args, "--proxy-port").and_then(|v| v.parse().ok());
+    let current_track = arg(&args, "--current-track").and_then(|raw| parse_current_track(&raw));
     let public_key = std::fs::read_to_string(&pubkey_path).expect("read public key");
     let engine = UpdateEngine {
         home,
@@ -29,6 +41,7 @@ fn main() {
         feed_stable: None,
         feed_nightly: None,
         current_version,
+        current_track,
         public_key,
         exe,
     };
@@ -40,11 +53,25 @@ fn main() {
             CheckOutcome::UpToDate { latest } => {
                 println!("check {}: UP_TO_DATE latest={latest}", ix + 1)
             }
-            CheckOutcome::Available { version } => {
-                println!("check {}: AVAILABLE version={version}", ix + 1)
+            CheckOutcome::Available {
+                version,
+                channel_switch,
+            } => {
+                if channel_switch {
+                    println!("check {}: AVAILABLE version={version} switch=true", ix + 1)
+                } else {
+                    println!("check {}: AVAILABLE version={version}", ix + 1)
+                }
             }
-            CheckOutcome::Ready { version } => {
-                println!("check {}: READY version={version}", ix + 1)
+            CheckOutcome::Ready {
+                version,
+                channel_switch,
+            } => {
+                if channel_switch {
+                    println!("check {}: READY version={version} switch=true", ix + 1)
+                } else {
+                    println!("check {}: READY version={version}", ix + 1)
+                }
             }
             CheckOutcome::Error(err) => println!("check {}: ERROR {err}", ix + 1),
         }

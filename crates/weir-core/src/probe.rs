@@ -1587,7 +1587,7 @@ pub fn runtime_context(home: &Path) -> RuntimeContext {
     let healthy_core = snapshot.core_running && snapshot.healthy;
     let takeover = if snapshot.tun.enabled {
         "tun"
-    } else if snapshot.system_proxy.enabled {
+    } else if snapshot.system_proxy.owned_by_weir {
         "system_proxy"
     } else {
         "none"
@@ -1598,7 +1598,7 @@ pub fn runtime_context(home: &Path) -> RuntimeContext {
         healthy: snapshot.healthy,
         mode: snapshot.mode.clone(),
         mixed_port: Some(snapshot.mixed_port),
-        system_proxy_enabled: snapshot.system_proxy.enabled,
+        system_proxy_enabled: snapshot.system_proxy.owned_by_weir,
         tun_enabled: snapshot.tun.enabled,
         takeover,
         proxy_url: healthy_core.then(|| format!("http://127.0.0.1:{}", snapshot.mixed_port)),

@@ -139,6 +139,11 @@ impl WeirApp {
         mark_update_channel_selected(&mut self.prefs, channel);
         self.persist_prefs();
         if changed {
+            crate::update::reset_update_state_for_channel_switch(
+                &mut self.update_ready,
+                &mut self.update_available,
+                &mut self.update_status,
+            );
             tracing::info!(
                 target: "weir::settings",
                 channel = channel.as_str(),

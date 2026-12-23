@@ -155,7 +155,48 @@ fn apply_base_defaults(base: &mut Map<String, Value>, cfg: &PipelineConfig) {
     base.insert("rules".into(), json!(["MATCH,DIRECT"]));
 }
 
+/// Top-level listener/control-plane fields that external documents (profile,
+/// legacy override, structured override) must never contribute. They are
+/// structurally removed before Weir's locked fields are written; controlled
+/// overrides may only re-add the explicitly allowed subset afterwards.
+const FIXED_LISTENER_FIELDS: &[&str] = &[
+    "mixed-port",
+    "port",
+    "socks-port",
+    "redir-port",
+    "tproxy-port",
+    "listeners",
+    "external-controller",
+    "external-controller-tls",
+    "external-controller-pipe",
+    "external-controller-unix",
+    "external-controller-cors",
+    "external-doh-server",
+    "external-ui",
+    "external-ui-url",
+    "secret",
+    "bind-address",
+    "allow-lan",
+    "authentication",
+    "tunnels",
+];
+
+fn is_locked_listener_key(key: &str) -> bool {
+    FIXED_LISTENER_FIELDS.contains(&key)
+        || key.starts_with("external-controller-")
+        || key.starts_with("external-ui")
+        || key.starts_with("tun-service")
+        || key.starts_with("tun_service")
+}
+
+fn is_external_protected_field(key: &str) -> bool {
+    PROTECTED_FIELDS.contains(&key)
+        || override_doc::PROTECTED_CONTROL_FIELDS.contains(&key)
+        || is_locked_listener_key(key)
+}
+
 fn apply_locked_fields(base: &mut Map<String, Value>, cfg: &PipelineConfig) {
+    base.retain(|key, _| !is_locked_listener_key(key));
     base.insert("mixed-port".into(), json!(cfg.mixed_port));
     base.insert("bind-address".into(), json!("127.0.0.1"));
     base.insert("allow-lan".into(), json!(false));
@@ -174,6 +215,16 @@ fn apply_locked_fields(base: &mut Map<String, Value>, cfg: &PipelineConfig) {
         json!(format!("127.0.0.1:{}", cfg.api_port)),
     );
     base.insert("secret".into(), json!(cfg.secret));
+}
+
+/// Removes `dns.listen` from the composed DNS object. Weir never binds a DNS
+/// listener, so an externally supplied listen address (commonly
+/// `0.0.0.0:53` or `127.0.0.1:53`) must never reach preflight or live reload,
+/// regardless of the TUN switch state.
+fn strip_dns_listen(composed: &mut Map<String, Value>) {
+    if let Some(dns) = composed.get_mut("dns").and_then(Value::as_object_mut) {
+        dns.remove("listen");
+    }
 }
 
 pub fn ensure_default_override(paths: &RuntimePaths) -> std::io::Result<()> {
@@ -261,6 +312,231 @@ pub fn prepare_profile_text_result(
     )
 }
 
+/// Creates provider cache parent directories below the core `-d` sandbox
+/// (`paths.preflight_data` for `mihomo -t`, `paths.run` for the live core)
+/// for every safe relative provider `path` in the composed config. Normalized
+/// paths never contain `..`, drive prefixes or absolute roots, so directories
+/// are only ever created inside the given sandbox bases.
+fn ensure_provider_dirs(bases: &[&Path], composed: &Map<String, Value>) {
+    for section in ["rule-providers", "proxy-providers"] {
+        let Some(providers) = composed.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for provider in providers.values() {
+            let Some(raw_path) = provider.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(normalized) = crate::subscription::normalize_provider_relative_path(raw_path)
+            else {
+                continue;
+            };
+            for base in bases {
+                let target = base.join(&normalized);
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+        }
+    }
+}
+
+/// Classification of a hot reload rejection used for the localized summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadFailureCategory {
+    Timeout,
+    PortInUse,
+    ProviderDownload,
+    InvalidConfig,
+    ApiUnreachable,
+    HttpStatus(u16),
+}
+
+fn indicates_port_in_use(lower: &str) -> bool {
+    [
+        "address already in use",
+        "only one usage of each socket address",
+        "port is in use",
+        "ports are in use",
+        "failed to bind",
+        "cannot assign requested address",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || (lower.contains("listen tcp") && lower.contains("bind"))
+}
+
+fn indicates_provider_failure(lower: &str) -> bool {
+    let provider_topic = [
+        "rule-provider",
+        "proxy-provider",
+        "rule provider",
+        "proxy provider",
+        "provider",
+        "ruleset",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if !provider_topic {
+        return false;
+    }
+    [
+        "fetch",
+        "download",
+        "pull error",
+        "dial tcp",
+        "connection refused",
+        "connectex",
+        "timeout",
+        "timed out",
+        "deadline exceeded",
+        "eof",
+        "status code",
+        "http 500",
+        "failed",
+        "error",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn indicates_invalid_config(lower: &str) -> bool {
+    [
+        "invalid",
+        "unsupport",
+        "unknown field",
+        "cannot unmarshal",
+        "yaml:",
+        "json:",
+        "did not find expected",
+        "parse",
+        "syntax",
+        "field",
+        "proxy 0:",
+        "missing",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn classify_hot_reload_failure(err: &str) -> ReloadFailureCategory {
+    let kind = mihomo_api::classify_reload_error(err);
+    let lower = err.to_ascii_lowercase();
+    if matches!(kind, mihomo_api::ReloadErrorKind::Timeout) {
+        return ReloadFailureCategory::Timeout;
+    }
+    if matches!(kind, mihomo_api::ReloadErrorKind::Connect) {
+        return ReloadFailureCategory::ApiUnreachable;
+    }
+    if indicates_port_in_use(&lower) {
+        return ReloadFailureCategory::PortInUse;
+    }
+    if indicates_provider_failure(&lower) {
+        return ReloadFailureCategory::ProviderDownload;
+    }
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("deadline exceeded")
+    {
+        return ReloadFailureCategory::Timeout;
+    }
+    if indicates_invalid_config(&lower) {
+        return ReloadFailureCategory::InvalidConfig;
+    }
+    match kind {
+        mihomo_api::ReloadErrorKind::Http(status) if status > 0 => {
+            ReloadFailureCategory::HttpStatus(status)
+        }
+        mihomo_api::ReloadErrorKind::Transport
+        | mihomo_api::ReloadErrorKind::Protocol
+        | mihomo_api::ReloadErrorKind::Http(_) => ReloadFailureCategory::ApiUnreachable,
+        mihomo_api::ReloadErrorKind::Timeout => ReloadFailureCategory::Timeout,
+        mihomo_api::ReloadErrorKind::Connect => ReloadFailureCategory::ApiUnreachable,
+    }
+}
+
+fn hot_reload_failure_summary(category: ReloadFailureCategory, snippet: &str) -> String {
+    let base = match category {
+        ReloadFailureCategory::Timeout => weir_text!(
+            "热载失败：内核重载超时（20 秒）",
+            "Hot reload failed: core reload timed out after 20s"
+        )
+        .to_string(),
+        ReloadFailureCategory::PortInUse => weir_text!(
+            "热载失败：端口已被占用，内核无法监听",
+            "Hot reload failed: a listener port is already in use"
+        )
+        .to_string(),
+        ReloadFailureCategory::ProviderDownload => weir_text!(
+            "热载失败：规则或代理提供者下载失败或超时",
+            "Hot reload failed: rule/proxy provider download failed or timed out"
+        )
+        .to_string(),
+        ReloadFailureCategory::InvalidConfig => weir_text!(
+            "热载失败：配置或字段无效，内核拒绝加载",
+            "Hot reload failed: invalid config or field rejected by the core"
+        )
+        .to_string(),
+        ReloadFailureCategory::ApiUnreachable => weir_text!(
+            "热载失败：无法连接内核控制 API",
+            "Hot reload failed: cannot reach the core control API"
+        )
+        .to_string(),
+        ReloadFailureCategory::HttpStatus(status) => format!(
+            weir_text!(
+                "热载失败：内核返回 HTTP {status}",
+                "Hot reload failed: core returned HTTP {status}"
+            ),
+            status = status
+        ),
+    };
+    if snippet.is_empty() {
+        base
+    } else {
+        format!("{base} · {}", truncate(snippet, 180))
+    }
+}
+
+fn hot_reload_snippet(err: &str) -> String {
+    let without_http = err
+        .split_once("HTTP ")
+        .and_then(|(_, rest)| rest.split_once(": ").map(|(_, tail)| tail))
+        .unwrap_or(err);
+    let raw = without_http
+        .strip_prefix("PUT /configs -> ")
+        .unwrap_or(without_http);
+    let redacted = weir_diagnostics::redact_text(raw);
+    truncate(&collapse_whitespace(&redacted), 180)
+}
+
+fn sanitize_hot_reload_detail(err: &str, secret: &str) -> String {
+    let mut text = weir_diagnostics::redact_text(err);
+    let secret = secret.trim();
+    if secret.len() >= 8 {
+        text = text.replace(secret, "[secret-redacted]");
+    }
+    let collapsed = collapse_whitespace(&text);
+    if collapsed.is_empty() {
+        "hot reload rejected by core API".to_string()
+    } else {
+        truncate(&collapsed, 900)
+    }
+}
+
+/// File attributed when a hot reload fails: the active profile when one
+/// exists (the composed config is driven by it), otherwise the composed
+/// runtime config. The override file is never blamed for a core rejection.
+fn hot_reload_attribution(paths: &RuntimePaths) -> String {
+    paths
+        .active_profile()
+        .and_then(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "config.json".to_string())
+}
+
 fn commit_composed_named(
     paths: &RuntimePaths,
     composed_text: &str,
@@ -268,6 +544,9 @@ fn commit_composed_named(
     file_name: &str,
 ) -> PipelineResult {
     let previous = fs::read(&paths.effective_config).ok();
+    if let Ok(Value::Object(composed)) = serde_json::from_str::<Value>(composed_text) {
+        ensure_provider_dirs(&[paths.run.as_path()], &composed);
+    }
     let staged = paths.run.join(format!(
         "config.json.tmp-{}-{}",
         std::process::id(),
@@ -319,13 +598,12 @@ fn commit_composed_named(
                     }
                 }
                 let _ = crate::tun::protect_private_file(&paths.effective_config);
-                return failed(issue(
-                    file_name,
-                    1,
-                    1,
-                    "hot reload rejected by core API".to_string(),
-                    err,
-                ));
+                let attribution = hot_reload_attribution(paths);
+                let category = classify_hot_reload_failure(&err);
+                let snippet = hot_reload_snippet(&err);
+                let summary = hot_reload_failure_summary(category, &snippet);
+                let detail = sanitize_hot_reload_detail(&err, &cfg.secret);
+                return failed(issue(&attribution, 1, 1, summary, detail));
             }
         }
     }
@@ -632,6 +910,12 @@ fn compose_and_preflight(
             ));
         }
     };
+    // Safe relative provider cache paths resolve below the core `-d` sandbox;
+    // create their parent directories for preflight and runtime data dirs.
+    ensure_provider_dirs(
+        &[paths.preflight_data.as_path(), paths.run.as_path()],
+        &composed,
+    );
     let composed_text = match serde_json::to_string_pretty(&Value::Object(composed)) {
         Ok(text) => text,
         Err(err) => {
@@ -659,8 +943,13 @@ fn compose_and_preflight(
     }
     let _ = crate::tun::protect_private_file(temp_path);
     if !slot_bin.exists() {
+        let core_source = slot_bin
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("mihomo.exe");
         return Err(issue(
-            file_name,
+            core_source,
             1,
             1,
             "core binary missing for preflight".to_string(),
@@ -826,26 +1115,31 @@ fn share_preflight_geodata(paths: &RuntimePaths) {
     }
 }
 
-/// TUN linkage: the Weir switch is the single authority for `tun.enable`.
-/// Override/profile keep authority over TUN details and DNS settings; missing
-/// DNS keys fall back to neutral defaults and the Tailscale CGNAT exclude is
-/// always ensured.
+/// TUN linkage: the Weir switch is the single authority for `tun.enable` and
+/// the adapter `device`; external profile/override values can never enable TUN
+/// or rename the adapter. Override/profile keep authority over allowed TUN
+/// details and DNS settings; missing DNS keys fall back to neutral defaults,
+/// `dns.listen` is always stripped and the Tailscale CGNAT exclude is ensured.
 fn apply_tun_linkage(
     composed: &mut Map<String, Value>,
     override_root: &Map<String, Value>,
     profile_root: Option<&Map<String, Value>>,
     tun_enabled: bool,
 ) {
+    strip_dns_listen(composed);
+    let external_tun_present = composed.contains_key("tun")
+        || override_root.contains_key("tun")
+        || profile_root.is_some_and(|root| root.contains_key("tun"));
     let mut tun_obj = composed
         .get("tun")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     if tun_enabled {
+        // Weir owns these two fields unconditionally; allowed controlled TUN
+        // keys (stack, mtu, ...) still apply on top of the composed object.
         tun_obj.insert("enable".into(), json!(true));
-        tun_obj
-            .entry("device".to_string())
-            .or_insert_with(|| json!("Weir"));
+        tun_obj.insert("device".into(), json!("Weir"));
         tun_obj
             .entry("stack".to_string())
             .or_insert_with(|| json!(DEFAULT_TUN_STACK));
@@ -877,6 +1171,7 @@ fn apply_tun_linkage(
         let explicit_dns_enable =
             dns_flag(profile_root, "enable").or_else(|| dns_flag(Some(override_root), "enable"));
         if explicit_dns_enable == Some(false) {
+            strip_dns_listen(composed);
             return;
         }
         let mut dns = composed
@@ -884,6 +1179,7 @@ fn apply_tun_linkage(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        dns.remove("listen");
         if explicit_dns_enable.is_none() {
             dns.entry("enable".to_string())
                 .or_insert_with(|| json!(true));
@@ -911,7 +1207,10 @@ fn apply_tun_linkage(
             dns.insert("fake-ip-filter".to_string(), json!(DEFAULT_FAKE_IP_FILTER));
         }
         composed.insert("dns".into(), Value::Object(dns));
-    } else if !tun_obj.is_empty() {
+    } else if external_tun_present || !tun_obj.is_empty() {
+        // TUN off: force `enable=false` for any externally supplied TUN object
+        // (including an empty `tun: {}`) so external YAML can never turn TUN on.
+        // No TUN object is synthesized when no source supplied one.
         tun_obj.insert("enable".into(), json!(false));
         composed.insert("tun".into(), Value::Object(tun_obj));
     }
@@ -990,6 +1289,7 @@ fn parse_override_named(
     file: &str,
 ) -> Result<Value, ConfigIssueSnapshot> {
     if is_yaml {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         serde_yaml::from_str::<Value>(raw).map_err(|err| {
             let (line, column) = err
                 .location()
@@ -1081,11 +1381,13 @@ pub(crate) fn compose_config(
             return Err(format!("unsafe provider URL: {detail}"));
         }
         for (key, value) in profile {
-            if PROTECTED_FIELDS.contains(&key.as_str()) {
+            if is_external_protected_field(key) {
                 continue;
             }
             composed.insert(key.clone(), value.clone());
         }
+        // Profile DNS is external input: never let `dns.listen` survive.
+        strip_dns_listen(&mut composed);
     }
     for (key, value) in &doc.legacy {
         if matches!(key.as_str(), "rule-providers" | "proxy-providers") {
@@ -1094,6 +1396,11 @@ pub(crate) fn compose_config(
         }
         composed.insert(key.clone(), value.clone());
     }
+    // Legacy DNS is external input too; structured overlays are merged below
+    // and stripped the same way. Provider cache paths are normalized to safe
+    // relative paths (unsafe paths removed, provider kept).
+    strip_dns_listen(&mut composed);
+    crate::subscription::sanitize_composed_provider_paths(&mut composed);
     // Rules: a legacy flat array replaces the subscription rules; structured
     // slots compose as prepend + (upstream minus exact-match disable) + append.
     if doc.rule_slots.is_some() {
@@ -1126,6 +1433,7 @@ pub(crate) fn compose_config(
     // subscription and legacy override objects.
     override_doc::merge_dns_into_composed(&mut composed, doc);
     override_doc::merge_tun_into_composed(&mut composed, doc);
+    strip_dns_listen(&mut composed);
     let override_root = override_doc::effective_override_root(doc);
     // Whitelist policy owns routing only while explicitly enabled with at
     // least one application; otherwise existing profile/override rules remain
@@ -1194,6 +1502,17 @@ fn map_preflight_issue_with_profile(
 ) -> ConfigIssueSnapshot {
     let summary = extract_preflight_summary(output);
     let detail = truncate(&collapse_whitespace(output), 900);
+    // When the error text points at the override document, keep attributing it
+    // to the override; otherwise a profile-backed preflight belongs to the
+    // profile (active `profile.yaml` or `subscription-candidate.yaml`), never
+    // blindly to override.json.
+    let fallback_file = if summary_mentions_raw(&summary, override_raw)
+        && !summary_mentions_raw(&summary, profile_raw)
+    {
+        override_file.to_string()
+    } else {
+        profile_file.to_string()
+    };
     let mut mapped: Option<(String, u32, u32)> = None;
     if let Some(temp_line) = parse_line_number(output)
         && let Some(line_text) = composed.lines().nth(temp_line.saturating_sub(1))
@@ -1217,14 +1536,24 @@ fn map_preflight_issue_with_profile(
     if mapped.is_none()
         && let Some((line, column)) = parse_line_col_pair(output)
     {
-        mapped = Some((override_file.to_string(), line, column));
+        mapped = Some((fallback_file.clone(), line, column));
     }
     let (file, line, column) = mapped.unwrap_or_else(|| {
-        let (line, column) = locate_key(override_raw, "rules", override_yaml);
-        (override_file.to_string(), line, column)
+        let (line, column) = if fallback_file == override_file {
+            locate_key(override_raw, "rules", override_yaml)
+        } else {
+            locate_key(profile_raw, "rules", profile_yaml)
+        };
+        (fallback_file, line, column)
     });
-    let _ = profile_yaml;
     issue(&file, line, column, format!("mihomo -t: {summary}"), detail)
+}
+
+fn summary_mentions_raw(summary: &str, raw: &str) -> bool {
+    summary
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '`' | '"' | '\''))
+        .find(|token| token.len() >= 3)
+        .is_some_and(|token| raw.contains(token))
 }
 
 fn extract_preflight_summary(output: &str) -> String {
@@ -1886,12 +2215,10 @@ mod tests {
         let report =
             preflight_override_text(&paths, &missing_bin, "{\n}\n", "override.json", false, &cfg);
         assert!(!report.valid);
-        assert!(
-            report
-                .issue
-                .as_ref()
-                .is_some_and(|issue| issue.summary.contains("core binary missing"))
-        );
+        let missing_issue = report.issue.as_ref().expect("missing core issue");
+        assert!(missing_issue.summary.contains("core binary missing"));
+        assert_eq!(missing_issue.file, "missing-core.exe");
+        assert_ne!(missing_issue.file, "override.json");
         assert_no_preflight_temp_files(&paths);
 
         // A binary that fails to spawn after both temp paths were created must
@@ -1911,5 +2238,1524 @@ mod tests {
         }
         assert_no_preflight_temp_files(&paths);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_bom_parses_and_missing_core_attribution_points_at_core() {
+        let root = unique_test_dir("bom-missing-core");
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        fs::write(&paths.override_json, "{\n}\n").unwrap();
+        let profile = "\u{feff}proxies:\n  - { name: \"BOM Node\", type: trojan, server: node.example.test, port: 443, password: p }\nproxy-groups:\n  - name: \"PROXY\"\n    type: select\n    proxies: [\"BOM Node\"]\nrules:\n  - \"MATCH,PROXY\"\n";
+        let missing_bin = root.join("mihomo.exe");
+
+        let report = preflight_profile_text(&paths, &missing_bin, profile, &test_cfg());
+        assert!(!report.valid);
+        let issue = report.issue.expect("missing core issue");
+        assert_eq!(issue.summary, "core binary missing for preflight");
+        assert_eq!(issue.file, "mihomo.exe");
+        assert_eq!((issue.line, issue.column), (1, 1));
+        assert_ne!(issue.file, "override.json");
+        assert!(issue.detail.contains("mihomo.exe"));
+        assert_no_preflight_temp_files(&paths);
+
+        fs::write(&paths.profile_yaml, profile).unwrap();
+        let report = preflight_override_text(
+            &paths,
+            &missing_bin,
+            "{\n}\n",
+            "override.json",
+            false,
+            &test_cfg(),
+        );
+        assert!(!report.valid);
+        let issue = report
+            .issue
+            .expect("missing core issue with active BOM profile");
+        assert_eq!(issue.summary, "core binary missing for preflight");
+        assert_eq!(issue.file, "mihomo.exe");
+        assert_ne!(issue.file, "override.json");
+        assert_no_preflight_temp_files(&paths);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compose_never_leaks_external_listeners_and_keeps_weir_control_fields() {
+        let cfg = test_cfg();
+        let whitelist = app_whitelist::AppWhitelistConfig::default();
+        let profile = json!({
+            "proxies": [{"name": "n1", "type": "ss", "server": "a.test", "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+            "mixed-port": 7890,
+            "port": 7891,
+            "socks-port": 7892,
+            "redir-port": 7893,
+            "tproxy-port": 7894,
+            "listeners": [{"name": "evil", "type": "http", "port": 18080}],
+            "external-controller": "0.0.0.0:9090",
+            "external-controller-tls": "0.0.0.0:9443",
+            "external-controller-pipe": "\\\\.\\pipe\\evil",
+            "external-controller-cors": {"allow-origins": ["*"]},
+            "external-ui": "ui",
+            "external-doh-server": "https://doh.example.test/dns-query",
+            "secret": "external-secret-must-be-stripped",
+            "bind-address": "*",
+            "allow-lan": true,
+            "authentication": ["user:pass"],
+            "tunnels": ["tcp://1.1.1.1:53/8.8.8.8:53"]
+        });
+        let doc = parse_doc(json!({}));
+        let composed =
+            compose_config(profile.as_object(), &doc, &whitelist, &cfg).expect("profile composes");
+        assert_eq!(composed["mixed-port"], cfg.mixed_port);
+        assert_eq!(
+            composed["external-controller"],
+            format!("127.0.0.1:{}", cfg.api_port)
+        );
+        assert_eq!(composed["secret"], cfg.secret);
+        assert_eq!(composed["bind-address"], "127.0.0.1");
+        assert_eq!(composed["allow-lan"], false);
+        for field in [
+            "port",
+            "socks-port",
+            "redir-port",
+            "tproxy-port",
+            "listeners",
+            "external-controller-tls",
+            "external-controller-pipe",
+            "external-controller-cors",
+            "external-ui",
+            "external-doh-server",
+            "authentication",
+            "tunnels",
+        ] {
+            assert!(
+                !composed.contains_key(field),
+                "external field `{field}` leaked into composed config"
+            );
+        }
+
+        // Controlled overrides may still re-add only the allowed listener fields.
+        let controlled = parse_doc(json!({
+            "schema_version": 1,
+            "overrides": {
+                "mixed-port": 7890,
+                "port": 7891,
+                "socks-port": 7892,
+                "allow-lan": true
+            }
+        }));
+        let composed = compose_config(profile.as_object(), &controlled, &whitelist, &cfg)
+            .expect("controlled overrides apply");
+        assert_eq!(composed["mixed-port"], 7890);
+        assert_eq!(composed["port"], 7891);
+        assert_eq!(composed["socks-port"], 7892);
+        assert_eq!(composed["allow-lan"], true);
+        assert_eq!(composed["bind-address"], "*");
+        assert!(!composed.contains_key("redir-port"));
+        assert!(!composed.contains_key("tproxy-port"));
+        assert!(!composed.contains_key("listeners"));
+
+        // Direct/structured overrides cannot sneak redir-port/tproxy-port in.
+        assert_eq!(
+            override_doc::validate_document(&json!({"redir-port": 7893}))
+                .unwrap_err()
+                .code,
+            "PROTECTED_FIELD"
+        );
+        assert_eq!(
+            override_doc::validate_document(
+                &json!({"schema_version": 1, "overrides": {"tproxy-port": 7894}})
+            )
+            .unwrap_err()
+            .code,
+            "UNKNOWN_FIELD"
+        );
+    }
+
+    #[test]
+    fn compose_strips_dns_listen_and_preserves_safe_dns_keys() {
+        let cfg = test_cfg();
+        let whitelist = app_whitelist::AppWhitelistConfig::default();
+        let profile = json!({
+            "proxies": [{"name": "n1", "type": "ss", "server": "a.test", "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+            "dns": {
+                "enable": true,
+                "listen": "0.0.0.0:53",
+                "enhanced-mode": "fake-ip",
+                "fake-ip-range": "198.18.0.1/16",
+                "fake-ip-filter": ["*.lan"],
+                "default-nameserver": ["223.5.5.5"],
+                "nameserver": ["1.1.1.1"],
+                "fallback": ["8.8.8.8"],
+                "nameserver-policy": {
+                    "geosite:cn": ["223.5.5.5"],
+                    "geosite:private": ["192.168.1.1"]
+                }
+            }
+        });
+        let doc = parse_doc(json!({}));
+        // TUN off still strips dns.listen.
+        let composed =
+            compose_config(profile.as_object(), &doc, &whitelist, &cfg).expect("composes");
+        let dns = composed["dns"].as_object().expect("dns object");
+        assert!(!dns.contains_key("listen"), "dns.listen must be stripped");
+        assert_eq!(dns["enable"], true);
+        assert_eq!(dns["enhanced-mode"], "fake-ip");
+        assert_eq!(dns["fake-ip-range"], "198.18.0.1/16");
+        assert_eq!(dns["default-nameserver"], json!(["223.5.5.5"]));
+        assert_eq!(dns["nameserver"], json!(["1.1.1.1"]));
+        assert_eq!(dns["fallback"], json!(["8.8.8.8"]));
+        assert_eq!(dns["nameserver-policy"]["geosite:cn"], json!(["223.5.5.5"]));
+        assert_eq!(
+            dns["nameserver-policy"]["geosite:private"],
+            json!(["192.168.1.1"])
+        );
+
+        // TUN on also strips dns.listen and keeps the safe keys.
+        let mut tun_cfg = cfg.clone();
+        tun_cfg.tun_enabled = true;
+        let composed = compose_config(profile.as_object(), &doc, &whitelist, &tun_cfg)
+            .expect("composes with tun");
+        assert_eq!(composed["tun"]["enable"], true);
+        assert_eq!(composed["tun"]["device"], "Weir");
+        assert!(!composed["dns"].as_object().unwrap().contains_key("listen"));
+        assert!(composed["dns"]["nameserver-policy"]["geosite:cn"].is_array());
+
+        // Legacy + structured override DNS with listen is sanitized, not rejected.
+        let override_doc_parsed = parse_doc(json!({
+            "schema_version": 1,
+            "dns": {"enable": true, "listen": "127.0.0.1:53", "nameserver": ["2.2.2.2"]},
+            "overrides": {
+                "dns": {"listen": "0.0.0.0:53", "nameserver": ["9.9.9.9"]}
+            }
+        }));
+        let composed = compose_config(profile.as_object(), &override_doc_parsed, &whitelist, &cfg)
+            .expect("dns.listen is sanitized, not an apply failure");
+        let dns = composed["dns"].as_object().unwrap();
+        assert!(!dns.contains_key("listen"));
+        assert_eq!(dns["nameserver"], json!(["9.9.9.9"]));
+        assert_eq!(dns["enable"], true);
+
+        // Legacy-only DNS listen is stripped as well.
+        let legacy_only = parse_doc(json!({
+            "dns": {"enable": true, "listen": "127.0.0.1:53"}
+        }));
+        let composed = compose_config(None, &legacy_only, &whitelist, &cfg).expect("composes");
+        let dns = composed["dns"].as_object().unwrap();
+        assert!(!dns.contains_key("listen"));
+        assert_eq!(dns["enable"], true);
+    }
+
+    #[test]
+    fn bound_free_port_in_dns_listen_is_stripped_from_composed_config() {
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bound conflict port");
+        let listen = occupied.local_addr().expect("conflict addr").to_string();
+        let cfg = test_cfg();
+        let whitelist = app_whitelist::AppWhitelistConfig::default();
+        let profile = json!({
+            "proxies": [{"name": "n1", "type": "ss", "server": "a.test", "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+            "dns": {"enable": true, "listen": listen.clone(), "nameserver": ["1.1.1.1"]}
+        });
+        let composed = compose_config(profile.as_object(), &parse_doc(json!({})), &whitelist, &cfg)
+            .expect("composes");
+        assert!(
+            !composed["dns"].as_object().unwrap().contains_key("listen"),
+            "occupied dns.listen must never reach the composed config"
+        );
+        let structured = parse_doc(json!({
+            "schema_version": 1,
+            "overrides": {"dns": {"listen": listen.clone()}}
+        }));
+        let composed =
+            compose_config(None, &structured, &whitelist, &cfg).expect("structured composes");
+        assert!(
+            !composed["dns"].as_object().unwrap().contains_key("listen"),
+            "occupied structured overrides.dns.listen must be stripped"
+        );
+        drop(occupied);
+    }
+
+    #[test]
+    fn tun_linkage_forces_weir_device_and_rejects_external_enable() {
+        let cfg_off = test_cfg();
+        let mut cfg_on = test_cfg();
+        cfg_on.tun_enabled = true;
+        let whitelist = app_whitelist::AppWhitelistConfig::default();
+
+        let external_tun_profile = json!({
+            "proxies": [{"name": "n1", "type": "ss", "server": "a.test", "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+            "tun": {"enable": true, "device": "evil", "stack": "system", "auto-route": true}
+        });
+        let doc = parse_doc(json!({
+            "schema_version": 1,
+            "overrides": {"tun": {"mtu": 1400}}
+        }));
+
+        // TUN switch off: external enable=true is neutralized.
+        let composed = compose_config(external_tun_profile.as_object(), &doc, &whitelist, &cfg_off)
+            .expect("composes with tun off");
+        assert_eq!(composed["tun"]["enable"], false);
+        assert_eq!(composed["tun"]["stack"], "system");
+
+        // Empty external tun object also gets enable=false.
+        let empty_tun_profile = json!({
+            "proxies": [{"name": "n1", "type": "ss", "server": "a.test", "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+            "tun": {}
+        });
+        let composed = compose_config(
+            empty_tun_profile.as_object(),
+            &parse_doc(json!({})),
+            &whitelist,
+            &cfg_off,
+        )
+        .expect("composes with empty tun");
+        assert_eq!(composed["tun"]["enable"], false);
+
+        // No external tun anywhere: no tun object is synthesized.
+        let composed = compose_config(None, &parse_doc(json!({})), &whitelist, &cfg_off)
+            .expect("composes without tun");
+        assert!(composed.get("tun").is_none());
+
+        // TUN switch on: Weir owns enable/device, controlled keys still apply.
+        let composed = compose_config(external_tun_profile.as_object(), &doc, &whitelist, &cfg_on)
+            .expect("composes with tun on");
+        assert_eq!(composed["tun"]["enable"], true);
+        assert_eq!(composed["tun"]["device"], "Weir");
+        assert_eq!(composed["tun"]["stack"], "system");
+        assert_eq!(composed["tun"]["mtu"], 1400);
+        assert_eq!(composed["tun"]["auto-route"], true);
+
+        // Profile trying to disable TUN cannot win while Weir switch is on.
+        let disabling_profile = json!({
+            "proxies": [{"name": "n1", "type": "ss", "server": "a.test", "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+            "tun": {"enable": false, "device": "evil", "stack": "gvisor"}
+        });
+        let composed = compose_config(
+            disabling_profile.as_object(),
+            &parse_doc(json!({})),
+            &whitelist,
+            &cfg_on,
+        )
+        .expect("composes with tun on");
+        assert_eq!(composed["tun"]["enable"], true);
+        assert_eq!(composed["tun"]["device"], "Weir");
+        assert_eq!(composed["tun"]["stack"], "gvisor");
+    }
+
+    #[test]
+    fn compose_sanitizes_json_provider_paths_for_profile_and_legacy() {
+        let cfg = test_cfg();
+        let whitelist = app_whitelist::AppWhitelistConfig::default();
+        let profile = json!({
+            "proxies": [],
+            "rule-providers": {
+                "safe": {"type": "http", "behavior": "domain", "url": "https://rules.example.test/a.yaml", "path": "./ruleset/safe.yaml"},
+                "traversal": {"type": "http", "behavior": "domain", "url": "https://rules.example.test/b.yaml", "path": "../../escape.yaml"},
+                "drive": {"type": "http", "behavior": "domain", "url": "https://rules.example.test/c.yaml", "path": "C:\\ruleset\\x.yaml"},
+                "backslash": {"type": "http", "behavior": "domain", "url": "https://rules.example.test/d.yaml", "path": "ruleset\\x.yaml"}
+            },
+            "proxy-providers": {
+                "safe-provider": {"type": "http", "url": "https://providers.example.test/nodes.yaml", "path": "providers/nodes.yaml"},
+                "unsafe-provider": {"type": "http", "url": "https://providers.example.test/other.yaml", "path": "/etc/passwd"}
+            }
+        });
+        let composed = compose_config(profile.as_object(), &parse_doc(json!({})), &whitelist, &cfg)
+            .expect("profile providers sanitized");
+        assert_eq!(
+            composed["rule-providers"]["safe"]["path"],
+            "ruleset/safe.yaml"
+        );
+        for name in ["traversal", "drive", "backslash"] {
+            assert!(
+                composed["rule-providers"][name].get("path").is_none(),
+                "{name} unsafe path must be removed"
+            );
+            assert_eq!(
+                composed["rule-providers"][name]["url"],
+                json!(profile["rule-providers"][name]["url"]),
+                "provider stays even when path was unsafe"
+            );
+        }
+        assert_eq!(
+            composed["proxy-providers"]["safe-provider"]["path"],
+            "providers/nodes.yaml"
+        );
+        assert!(
+            composed["proxy-providers"]["unsafe-provider"]
+                .get("path")
+                .is_none()
+        );
+
+        // Legacy override provider sections get the same path sanitization.
+        let legacy = parse_doc(json!({
+            "rule-providers": {
+                "ok": {"type": "http", "behavior": "domain", "url": "https://rules.example.test/ok.yaml", "path": "./ruleset/ok.yaml"},
+                "bad": {"type": "http", "behavior": "domain", "url": "https://rules.example.test/bad.yaml", "path": "../escape.yaml"}
+            }
+        }));
+        let composed = compose_config(None, &legacy, &whitelist, &cfg).expect("legacy composes");
+        assert_eq!(composed["rule-providers"]["ok"]["path"], "ruleset/ok.yaml");
+        assert!(composed["rule-providers"]["bad"].get("path").is_none());
+    }
+
+    #[test]
+    fn ensure_provider_dirs_only_creates_safe_sandbox_dirs() {
+        let root = unique_test_dir("provider-dirs");
+        let paths = RuntimePaths::new(&root);
+        let composed = json!({
+            "rule-providers": {
+                "safe": {"type": "http", "url": "https://rules.example.test/a.yaml", "path": "./ruleset/nested/a.yaml"},
+                "unsafe": {"type": "http", "url": "https://rules.example.test/b.yaml", "path": "../../escape.yaml"}
+            }
+        });
+        ensure_provider_dirs(
+            &[paths.preflight_data.as_path(), paths.run.as_path()],
+            composed.as_object().unwrap(),
+        );
+        assert!(paths.preflight_data.join("ruleset/nested").is_dir());
+        assert!(paths.run.join("ruleset/nested").is_dir());
+        assert!(!root.join("escape.yaml").exists());
+        assert!(!root.parent().unwrap().join("escape.yaml").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn fake_cfg(api_port: u16) -> PipelineConfig {
+        let mut cfg = test_cfg();
+        cfg.api_port = api_port;
+        cfg.core_running = true;
+        cfg
+    }
+
+    fn spawn_fake_api(
+        status_line: &'static str,
+        body: String,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake core API");
+        let port = listener.local_addr().expect("fake API addr").port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 8192];
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn hot_reload_port_conflict_issue_blames_profile_and_restores_previous_bytes() {
+        let root = unique_test_dir("hotreload-port");
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        fs::write(&paths.profile_yaml, "proxies: []\n").unwrap();
+        fs::write(&paths.effective_config, b"previous-effective-config-bytes").unwrap();
+        fs::write(&paths.last_good_config, b"previous-last-good-bytes").unwrap();
+        let body =
+            json!({"message": "listen tcp 0.0.0.0:53: bind: address already in use"}).to_string();
+        let (port, server) = spawn_fake_api("400 Bad Request", body);
+        let cfg = fake_cfg(port);
+        let result =
+            commit_composed_named(&paths, r#"{"mixed-port":53670}"#, &cfg, "override.json");
+        server.join().expect("fake API thread");
+        let issue = result.issue.expect("hot reload rejection issue");
+        assert!(!result.hot_reloaded);
+        assert_eq!(issue.file, "profile.yaml");
+        assert_ne!(issue.file, "override.json");
+        assert!(
+            issue
+                .summary
+                .contains(weir_text!("端口已被占用", "port is already in use")),
+            "{}",
+            issue.summary
+        );
+        assert!(
+            issue.summary.contains("address already in use"),
+            "{}",
+            issue.summary
+        );
+        assert!(issue.detail.contains("HTTP 400"), "{}", issue.detail);
+        assert!(
+            issue.detail.contains("address already in use"),
+            "{}",
+            issue.detail
+        );
+        assert!(issue.detail.chars().count() <= 900);
+        assert_eq!(
+            fs::read(&paths.effective_config).unwrap(),
+            b"previous-effective-config-bytes"
+        );
+        assert_eq!(
+            fs::read(&paths.last_good_config).unwrap(),
+            b"previous-last-good-bytes"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hot_reload_without_profile_blames_config_json_not_override_json() {
+        let root = unique_test_dir("hotreload-noprofile");
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        fs::write(&paths.effective_config, b"previous-bytes").unwrap();
+        let body = json!({"message": "invalid mode"}).to_string();
+        let (port, server) = spawn_fake_api("400 Bad Request", body);
+        let cfg = fake_cfg(port);
+        let result =
+            commit_composed_named(&paths, r#"{"mixed-port":53670}"#, &cfg, "override.json");
+        server.join().expect("fake API thread");
+        let issue = result.issue.expect("hot reload rejection issue");
+        assert_eq!(issue.file, "config.json");
+        assert_ne!(issue.file, "override.json");
+        assert!(
+            issue.summary.contains(weir_text!(
+                "配置或字段无效",
+                "invalid config or field rejected"
+            )),
+            "{}",
+            issue.summary
+        );
+        assert!(issue.summary.contains("invalid mode"), "{}", issue.summary);
+        assert_eq!(
+            fs::read(&paths.effective_config).unwrap(),
+            b"previous-bytes"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hot_reload_provider_failure_is_sanitized_bounded_and_keeps_previous_config() {
+        let root = unique_test_dir("hotreload-provider");
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        fs::write(&paths.profile_yaml, "proxies: []\n").unwrap();
+        fs::write(&paths.effective_config, b"previous-effective-bytes").unwrap();
+        fs::write(&paths.last_good_config, b"previous-last-good-bytes").unwrap();
+        let padding = "z".repeat(1200);
+        let message = format!(
+            "initial rule provider ads error: Get \"https://rules.example.test/ads.yaml?token=supersecrettoken\": dial tcp 127.0.0.1:9: connectex refused; secret=topsecretpassword; C:\\Users\\alice\\Desktop\\weir\\run\\config.json {padding}"
+        );
+        let body = json!({ "message": message }).to_string();
+        let (port, server) = spawn_fake_api("400 Bad Request", body);
+        let cfg = fake_cfg(port);
+        let result =
+            commit_composed_named(&paths, r#"{"mixed-port":53670}"#, &cfg, "override.json");
+        server.join().expect("fake API thread");
+        let issue = result.issue.expect("hot reload rejection issue");
+        assert_eq!(issue.file, "profile.yaml");
+        assert_ne!(issue.file, "override.json");
+        assert!(
+            issue
+                .summary
+                .contains(weir_text!("提供者下载失败", "provider download failed")),
+            "{}",
+            issue.summary
+        );
+        assert!(issue.detail.chars().count() <= 900);
+        assert!(issue.detail.contains("HTTP 400"), "{}", issue.detail);
+        let serialized = serde_json::to_string(&issue).unwrap();
+        for leaked in [
+            "supersecrettoken",
+            "rules.example.test",
+            "topsecretpassword",
+            "alice",
+            cfg.secret.as_str(),
+        ] {
+            assert!(
+                !serialized.contains(leaked),
+                "leaked {leaked}: {serialized}"
+            );
+        }
+        assert!(serialized.contains("[redacted-url]"), "{serialized}");
+        assert!(serialized.contains("[secret-redacted]"), "{serialized}");
+        assert_eq!(
+            fs::read(&paths.effective_config).unwrap(),
+            b"previous-effective-bytes"
+        );
+        assert_eq!(
+            fs::read(&paths.last_good_config).unwrap(),
+            b"previous-last-good-bytes"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hot_reload_failure_classification_and_summary_categories() {
+        let timeout_err = "PUT /configs -> timeout after 20s: timeout during response read";
+        assert_eq!(
+            classify_hot_reload_failure(timeout_err),
+            ReloadFailureCategory::Timeout
+        );
+        let summary = hot_reload_failure_summary(
+            classify_hot_reload_failure(timeout_err),
+            &hot_reload_snippet(timeout_err),
+        );
+        assert!(
+            summary.contains(weir_text!("重载超时", "reload timed out")),
+            "{summary}"
+        );
+
+        let connect_err = "PUT /configs -> connect failed: connection refused";
+        assert_eq!(
+            classify_hot_reload_failure(connect_err),
+            ReloadFailureCategory::ApiUnreachable
+        );
+        let summary = hot_reload_failure_summary(
+            classify_hot_reload_failure(connect_err),
+            &hot_reload_snippet(connect_err),
+        );
+        assert!(
+            summary.contains(weir_text!(
+                "无法连接内核控制 API",
+                "cannot reach the core control API"
+            )),
+            "{summary}"
+        );
+
+        let port_err =
+            "PUT /configs -> HTTP 400: listen tcp 0.0.0.0:53: bind: address already in use";
+        assert_eq!(
+            classify_hot_reload_failure(port_err),
+            ReloadFailureCategory::PortInUse
+        );
+
+        let provider_err = "PUT /configs -> HTTP 400: initial rule provider ads error: Get \"https://rules.example.test/ads.yaml?token=abc\": dial tcp 127.0.0.1:9: connectex: connection refused";
+        assert_eq!(
+            classify_hot_reload_failure(provider_err),
+            ReloadFailureCategory::ProviderDownload
+        );
+        let snippet = hot_reload_snippet(provider_err);
+        assert!(!snippet.contains("rules.example.test"), "{snippet}");
+        assert!(!snippet.contains("token=abc"), "{snippet}");
+        assert!(snippet.contains("connection refused"), "{snippet}");
+
+        let invalid_err = "PUT /configs -> HTTP 400: invalid mode";
+        assert_eq!(
+            classify_hot_reload_failure(invalid_err),
+            ReloadFailureCategory::InvalidConfig
+        );
+
+        let generic_err = "PUT /configs -> HTTP 500: internal error";
+        assert_eq!(
+            classify_hot_reload_failure(generic_err),
+            ReloadFailureCategory::HttpStatus(500)
+        );
+        let summary = hot_reload_failure_summary(
+            classify_hot_reload_failure(generic_err),
+            &hot_reload_snippet(generic_err),
+        );
+        assert!(summary.contains("HTTP 500"), "{summary}");
+    }
+
+    const DAILY_FIXTURE: &str = include_str!("../tests/fixtures/daily-sanitized.yaml");
+    static REAL_CORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn test_mihomo_binary() -> Option<PathBuf> {
+        if let Ok(env) = std::env::var("WEIR_TEST_MIHOMO") {
+            let trimmed = env.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+        let candidate =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../_verify_v020/mihomo.exe");
+        candidate.is_file().then_some(candidate)
+    }
+
+    fn free_loopback_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("reserve free loopback port")
+            .local_addr()
+            .expect("free port address")
+            .port()
+    }
+
+    fn real_core_cfg() -> PipelineConfig {
+        let mut cfg = test_cfg();
+        cfg.mixed_port = free_loopback_port();
+        cfg.api_port = free_loopback_port();
+        while cfg.api_port == cfg.mixed_port {
+            cfg.api_port = free_loopback_port();
+        }
+        cfg.tun_enabled = false;
+        cfg.core_running = false;
+        cfg
+    }
+
+    struct TempRootGuard {
+        root: PathBuf,
+    }
+
+    impl Drop for TempRootGuard {
+        fn drop(&mut self) {
+            for _ in 0..20 {
+                if fs::remove_dir_all(&self.root).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn copy_mihomo_to_temp(root: &Path) -> PathBuf {
+        let source = test_mihomo_binary().expect("real-core binary checked");
+        let dir = root.join("core");
+        fs::create_dir_all(&dir).expect("create core copy dir");
+        let target = dir.join("mihomo.exe");
+        fs::copy(&source, &target).expect("copy mihomo into temp dir");
+        target
+    }
+
+    struct RealCore {
+        child: std::process::Child,
+        root: PathBuf,
+    }
+
+    impl RealCore {
+        fn read_log(&self) -> String {
+            fs::read_to_string(self.root.join("mihomo.log")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for RealCore {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            for _ in 0..20 {
+                if fs::remove_dir_all(&self.root).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn spawn_real_core_with_initial(
+        root: &Path,
+        exe: &Path,
+        paths: &RuntimePaths,
+        cfg: &PipelineConfig,
+        initial_config: &str,
+    ) -> RealCore {
+        paths.ensure_dirs().expect("runtime dirs");
+        fs::write(&paths.effective_config, initial_config.as_bytes())
+            .expect("write initial config before spawn");
+        let log_path = root.join("mihomo.log");
+        let log = fs::File::create(&log_path).expect("create mihomo log");
+        let mut cmd = Command::new(exe);
+        cmd.arg("-f")
+            .arg(&paths.effective_config)
+            .arg("-d")
+            .arg(&paths.run)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(
+                log.try_clone().expect("clone mihomo log"),
+            ))
+            .stderr(std::process::Stdio::from(log));
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let child = cmd.spawn().expect("spawn real mihomo");
+        let mut guard = RealCore {
+            child,
+            root: root.to_path_buf(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if mihomo_api::get_version(cfg.api_port, &cfg.secret, Duration::from_millis(300))
+                .is_ok()
+            {
+                break;
+            }
+            if let Ok(Some(status)) = guard.child.try_wait() {
+                let log = guard.read_log();
+                panic!(
+                    "real mihomo exited early ({status}): {}",
+                    truncate(&log, 1200)
+                );
+            }
+            if Instant::now() >= deadline {
+                let log = guard.read_log();
+                panic!(
+                    "real mihomo did not become ready on API port {}: {}",
+                    cfg.api_port,
+                    truncate(&log, 1200)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        guard
+    }
+
+    fn spawn_real_core(
+        root: &Path,
+        exe: &Path,
+        paths: &RuntimePaths,
+        cfg: &PipelineConfig,
+    ) -> RealCore {
+        let initial = String::from_utf8_lossy(&minimal_base_config(cfg)).to_string();
+        spawn_real_core_with_initial(root, exe, paths, cfg, &initial)
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProviderMode {
+        Ok,
+        Slow(u64),
+        Fail500,
+    }
+
+    struct TestProviderServer {
+        port: u16,
+        mode: std::sync::Arc<std::sync::Mutex<ProviderMode>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestProviderServer {
+        fn start() -> Self {
+            use std::io::{Read, Write};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+
+            let listener =
+                std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test provider server");
+            let port = listener.local_addr().expect("provider addr").port();
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking provider");
+            let mode = Arc::new(Mutex::new(ProviderMode::Ok));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mode_thread = mode.clone();
+            let requests_thread = requests.clone();
+            let stop_thread = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mode_conn = mode_thread.clone();
+                            let requests_conn = requests_thread.clone();
+                            std::thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut request = Vec::new();
+                                let mut buf = [0_u8; 2048];
+                                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    match stream.read(&mut buf) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                                    }
+                                }
+                                let text = String::from_utf8_lossy(&request);
+                                let path =
+                                    text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                                requests_conn
+                                    .lock()
+                                    .expect("requests lock")
+                                    .push(path.clone());
+                                let current = *mode_conn.lock().expect("mode lock");
+                                let response = match current {
+                                    ProviderMode::Fail500 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\nprovider error".to_string(),
+                                    ProviderMode::Slow(ms) => {
+                                        std::thread::sleep(Duration::from_millis(ms));
+                                        provider_ok_response(&path)
+                                    }
+                                    ProviderMode::Ok => provider_ok_response(&path),
+                                };
+                                let _ = stream.write_all(response.as_bytes());
+                                let _ = stream.flush();
+                            });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                mode,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn set_mode(&self, mode: ProviderMode) {
+            *self.mode.lock().expect("mode lock") = mode;
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().expect("requests lock").len()
+        }
+    }
+
+    impl Drop for TestProviderServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn provider_ok_response(path: &str) -> String {
+        let body = if path.contains("ads") {
+            "payload:\n  - '+.ads.example.test'\n"
+        } else if path.contains("proxy") {
+            "payload:\n  - '+.proxy.example.test'\n"
+        } else {
+            "payload:\n  - 'DOMAIN-SUFFIX,cn.example.test'\n"
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// Test-only rewrite of fixture provider URLs to the loopback provider
+    /// server (production validation keeps rejecting loopback provider URLs).
+    fn rewrite_provider_endpoints(
+        composed_text: &str,
+        server_port: u16,
+        path_prefix: Option<&str>,
+        url_prefix: &str,
+    ) -> String {
+        let mut value: Value = serde_json::from_str(composed_text).expect("composed json");
+        if let Some(providers) = value
+            .get_mut("rule-providers")
+            .and_then(Value::as_object_mut)
+        {
+            for (name, entry) in providers.iter_mut() {
+                let Some(map) = entry.as_object_mut() else {
+                    continue;
+                };
+                let file = match name.as_str() {
+                    "ads" => "ads.yaml",
+                    "proxy" => "proxy.yaml",
+                    "cn" => "cn.yaml",
+                    other => other,
+                };
+                map.insert(
+                    "url".into(),
+                    json!(format!("http://127.0.0.1:{server_port}/{url_prefix}{file}")),
+                );
+                if let Some(prefix) = path_prefix {
+                    map.insert("path".into(), json!(format!("{prefix}/{name}.yaml")));
+                }
+            }
+        }
+        serde_json::to_string_pretty(&value).expect("serialize rewritten config")
+    }
+
+    fn compose_daily_fixture(cfg: &PipelineConfig) -> Map<String, Value> {
+        let profile: Value = serde_yaml::from_str(DAILY_FIXTURE).expect("fixture YAML");
+        let profile_root = profile.as_object().expect("fixture object");
+        compose_config(
+            Some(profile_root),
+            &parse_doc(json!({})),
+            &app_whitelist::AppWhitelistConfig::default(),
+            cfg,
+        )
+        .expect("daily fixture composes")
+    }
+
+    fn real_core_skip(test: &str) -> bool {
+        if test_mihomo_binary().is_none() {
+            eprintln!(
+                "skipping {test}: real mihomo archive not found (set WEIR_TEST_MIHOMO to run)"
+            );
+            return true;
+        }
+        false
+    }
+
+    #[test]
+    fn real_core_composed_fixture_keeps_weir_control_strips_conflicts_and_reloads() {
+        if real_core_skip(
+            "real_core_composed_fixture_keeps_weir_control_strips_conflicts_and_reloads",
+        ) {
+            return;
+        }
+        let _lock = REAL_CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_test_dir("realcore-fixture");
+        let _root_guard = TempRootGuard { root: root.clone() };
+        let exe = copy_mihomo_to_temp(&root);
+        let paths = RuntimePaths::new(root.join("runtime"));
+        paths.ensure_dirs().expect("runtime dirs");
+        fs::write(&paths.override_json, "{\n}\n").expect("default override");
+        let cfg = real_core_cfg();
+
+        let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
+            .expect("fixture preflight passes with real mihomo");
+        let composed: Value = serde_json::from_str(&prepared.text).expect("composed JSON");
+        assert_eq!(composed["mixed-port"], cfg.mixed_port);
+        assert_ne!(composed["mixed-port"], 7890);
+        assert_eq!(
+            composed["external-controller"],
+            format!("127.0.0.1:{}", cfg.api_port)
+        );
+        assert_eq!(composed["secret"], cfg.secret);
+        assert_eq!(composed["allow-lan"], false);
+        assert_eq!(composed["bind-address"], "127.0.0.1");
+        for absent in [
+            "port",
+            "socks-port",
+            "redir-port",
+            "tproxy-port",
+            "listeners",
+        ] {
+            assert!(composed.get(absent).is_none(), "{absent} must be absent");
+        }
+        let dns = composed["dns"].as_object().expect("composed dns");
+        assert!(!dns.contains_key("listen"), "dns.listen must be stripped");
+        assert_eq!(
+            dns["nameserver-policy"]["geosite:cn"],
+            json!(["223.5.5.5", "119.29.29.29"])
+        );
+        assert_eq!(
+            dns["nameserver-policy"]["geosite:private"],
+            json!(["192.168.1.1"])
+        );
+        assert_eq!(dns["enhanced-mode"], "fake-ip");
+        assert_eq!(composed["sniffer"]["enable"], true);
+        assert_eq!(composed["tun"]["enable"], false);
+        assert_eq!(
+            composed["rule-providers"]["ads"]["path"],
+            "ruleset/ads.yaml"
+        );
+        assert_eq!(
+            composed["rule-providers"]["proxy"]["path"],
+            "ruleset/proxy.yaml"
+        );
+        assert_eq!(composed["rule-providers"]["cn"]["path"], "ruleset/cn.yaml");
+        assert!(
+            paths.run.join("GeoSite.dat").is_file(),
+            "geosite data must be cached under the runtime sandbox after preflight"
+        );
+        assert_no_preflight_temp_files(&paths);
+
+        let guard = spawn_real_core(&root, &exe, &paths, &cfg);
+        let server = TestProviderServer::start();
+        let live_text = rewrite_provider_endpoints(&prepared.text, server.port, None, "");
+        let mut live_cfg = cfg.clone();
+        live_cfg.core_running = true;
+        let result = commit_composed_config(&paths, &live_text, &live_cfg);
+        assert!(result.issue.is_none(), "{:?}", result.issue);
+        assert!(result.hot_reloaded, "live PUT /configs must succeed");
+        for name in ["ads.yaml", "proxy.yaml", "cn.yaml"] {
+            assert!(
+                paths.run.join("ruleset").join(name).is_file(),
+                "provider cache {name} must resolve under the temp sandbox"
+            );
+        }
+        let live = mihomo_api::get_configs(cfg.api_port, &cfg.secret).expect("GET /configs");
+        assert_eq!(live["mixed-port"], cfg.mixed_port);
+        assert_eq!(live["tun"]["enable"], false);
+        assert_eq!(live["allow-lan"], false);
+        for port_key in ["port", "socks-port", "redir-port", "tproxy-port"] {
+            assert_eq!(
+                live.get(port_key).and_then(Value::as_u64).unwrap_or(0),
+                0,
+                "{port_key} must stay inactive: {live}"
+            );
+        }
+        let effective: Value =
+            serde_json::from_str(&fs::read_to_string(&paths.effective_config).unwrap()).unwrap();
+        assert!(effective["dns"].get("listen").is_none());
+        assert_eq!(effective["mixed-port"], cfg.mixed_port);
+        assert_eq!(
+            effective["external-controller"],
+            format!("127.0.0.1:{}", cfg.api_port)
+        );
+        drop(server);
+        drop(guard);
+    }
+
+    #[test]
+    fn real_core_port_conflict_import_still_reloads_with_weir_listeners() {
+        if real_core_skip("real_core_port_conflict_import_still_reloads_with_weir_listeners") {
+            return;
+        }
+        let _lock = REAL_CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Attempt to occupy 0.0.0.0:53 for TCP and UDP; if either bind fails the
+        // port is already unavailable, which is an equally valid conflict.
+        let tcp_conflict = std::net::TcpListener::bind(("0.0.0.0", 53)).ok();
+        let udp_conflict = std::net::UdpSocket::bind(("0.0.0.0", 53)).ok();
+        let root = unique_test_dir("realcore-port-conflict");
+        let _root_guard = TempRootGuard { root: root.clone() };
+        let exe = copy_mihomo_to_temp(&root);
+        let paths = RuntimePaths::new(root.join("runtime"));
+        paths.ensure_dirs().expect("runtime dirs");
+        fs::write(&paths.override_json, "{\n}\n").expect("default override");
+        let cfg = real_core_cfg();
+
+        let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
+            .expect("fixture with dns.listen/tun/mixed-port still preflights");
+        let composed: Value = serde_json::from_str(&prepared.text).expect("composed JSON");
+        assert_eq!(composed["mixed-port"], cfg.mixed_port);
+        assert_ne!(composed["mixed-port"], 7890);
+        assert_eq!(
+            composed["external-controller"],
+            format!("127.0.0.1:{}", cfg.api_port)
+        );
+        assert!(composed["dns"].get("listen").is_none());
+        assert_eq!(composed["tun"]["enable"], false);
+
+        let guard = spawn_real_core(&root, &exe, &paths, &cfg);
+        let server = TestProviderServer::start();
+        let live_text = rewrite_provider_endpoints(&prepared.text, server.port, None, "");
+        let mut live_cfg = cfg.clone();
+        live_cfg.core_running = true;
+        let result = commit_composed_config(&paths, &live_text, &live_cfg);
+        assert!(result.issue.is_none(), "{:?}", result.issue);
+        assert!(
+            result.hot_reloaded,
+            "live PUT must succeed despite port 53 conflict"
+        );
+        let live = mihomo_api::get_configs(cfg.api_port, &cfg.secret).expect("GET /configs");
+        assert_eq!(live["mixed-port"], cfg.mixed_port);
+        assert_eq!(live["tun"]["enable"], false);
+        assert_eq!(live["allow-lan"], false);
+        assert_eq!(live["bind-address"], "127.0.0.1");
+        for port_key in ["port", "socks-port", "redir-port", "tproxy-port"] {
+            assert_eq!(
+                live.get(port_key).and_then(Value::as_u64).unwrap_or(0),
+                0,
+                "{port_key} must stay inactive: {live}"
+            );
+        }
+        let effective_text = fs::read_to_string(&paths.effective_config).unwrap();
+        let effective: Value = serde_json::from_str(&effective_text).unwrap();
+        assert!(effective["dns"].get("listen").is_none());
+        assert_ne!(effective["mixed-port"], 7890);
+        assert_eq!(effective["mixed-port"], cfg.mixed_port);
+        assert_eq!(
+            effective["external-controller"],
+            format!("127.0.0.1:{}", cfg.api_port)
+        );
+        assert_ne!(
+            effective["external-controller"], "127.0.0.1:9090",
+            "fixture external-controller must never survive composition"
+        );
+        let log = guard.read_log().to_ascii_lowercase();
+        assert!(
+            !log.contains("address already in use"),
+            "core must not attempt the conflicting listen address: {log}"
+        );
+        drop(tcp_conflict);
+        drop(udp_conflict);
+        drop(server);
+        drop(guard);
+    }
+
+    #[test]
+    fn real_core_slow_provider_reload_succeeds_and_provider_failure_is_investigated() {
+        if real_core_skip(
+            "real_core_slow_provider_reload_succeeds_and_provider_failure_is_investigated",
+        ) {
+            return;
+        }
+        let _lock = REAL_CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_test_dir("realcore-slow-provider");
+        let _root_guard = TempRootGuard { root: root.clone() };
+        let exe = copy_mihomo_to_temp(&root);
+        let paths = RuntimePaths::new(root.join("runtime"));
+        paths.ensure_dirs().expect("runtime dirs");
+        fs::write(&paths.override_json, "{\n}\n").expect("default override");
+        let cfg = real_core_cfg();
+
+        let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
+            .expect("fixture preflight passes");
+        assert!(paths.run.join("GeoSite.dat").is_file());
+
+        let guard = spawn_real_core(&root, &exe, &paths, &cfg);
+        let server = TestProviderServer::start();
+        server.set_mode(ProviderMode::Slow(3_200));
+        let slow_text = rewrite_provider_endpoints(&prepared.text, server.port, None, "");
+        let mut live_cfg = cfg.clone();
+        live_cfg.core_running = true;
+        let started = Instant::now();
+        let result = commit_composed_config(&paths, &slow_text, &live_cfg);
+        let slow_elapsed = started.elapsed();
+        eprintln!(
+            "real-core slow provider reload elapsed={}ms issue={}",
+            slow_elapsed.as_millis(),
+            result.issue.is_some()
+        );
+        assert!(result.issue.is_none(), "{:?}", result.issue);
+        assert!(result.hot_reloaded, "slow provider reload must succeed");
+        assert!(
+            slow_elapsed.as_millis() >= 2_800,
+            "hot reload must await the 3.2s provider fetch (old 2.5s timeout bug), elapsed={}ms",
+            slow_elapsed.as_millis()
+        );
+        assert!(
+            slow_elapsed.as_millis() < 20_000,
+            "hot reload must finish inside the 20s timeout budget, elapsed={}ms",
+            slow_elapsed.as_millis()
+        );
+        assert!(server.request_count() >= 1);
+        for name in ["ads.yaml", "proxy.yaml", "cn.yaml"] {
+            assert!(paths.run.join("ruleset").join(name).is_file());
+        }
+
+        // Provider failure after a slow success: HTTP 500 first.
+        server.set_mode(ProviderMode::Fail500);
+        let fail_text =
+            rewrite_provider_endpoints(&prepared.text, server.port, Some("ruleset/fail"), "fail/");
+        let before_fail_effective = fs::read(&paths.effective_config).unwrap();
+        let before_fail_last_good = fs::read(&paths.last_good_config).unwrap();
+        let fail_result = commit_composed_config(&paths, &fail_text, &live_cfg);
+        eprintln!(
+            "real-core provider HTTP 500 outcome: rejected={} hot_reloaded={}",
+            fail_result.issue.is_some(),
+            fail_result.hot_reloaded
+        );
+        match fail_result.issue {
+            Some(issue) => {
+                assert_eq!(issue.file, "profile.yaml");
+                assert_ne!(issue.file, "override.json");
+                assert!(!issue.detail.is_empty());
+                assert_eq!(
+                    fs::read(&paths.effective_config).unwrap(),
+                    before_fail_effective
+                );
+                assert_eq!(
+                    fs::read(&paths.last_good_config).unwrap(),
+                    before_fail_last_good
+                );
+            }
+            None => {
+                // Actual mihomo v1.19.35 behavior: PUT /configs returns 204 even
+                // when the initial rule-provider fetch fails. The error is only
+                // logged by the core and no provider cache file is written.
+                assert!(fail_result.hot_reloaded);
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(
+                    !paths.run.join("ruleset/fail/ads.yaml").exists(),
+                    "failed provider must not leave a cache file"
+                );
+                let log = guard.read_log().to_ascii_lowercase();
+                assert!(
+                    log.contains("provider"),
+                    "core log should mention provider failure: {}",
+                    truncate(&log, 600)
+                );
+            }
+        }
+
+        // Provider failure with connection refused (server shut down, fresh paths).
+        let closed_port = server.port;
+        drop(server);
+        let refused_text = rewrite_provider_endpoints(
+            &prepared.text,
+            closed_port,
+            Some("ruleset/refused"),
+            "refused/",
+        );
+        let before_refused_effective = fs::read(&paths.effective_config).unwrap();
+        let before_refused_last_good = fs::read(&paths.last_good_config).unwrap();
+        let started = Instant::now();
+        let refused_result = commit_composed_config(&paths, &refused_text, &live_cfg);
+        eprintln!(
+            "real-core provider connection-refused outcome: rejected={} hot_reloaded={} elapsed={}ms",
+            refused_result.issue.is_some(),
+            refused_result.hot_reloaded,
+            started.elapsed().as_millis()
+        );
+        match refused_result.issue {
+            Some(issue) => {
+                assert_ne!(issue.file, "override.json");
+                assert!(
+                    issue
+                        .summary
+                        .contains(weir_text!("提供者下载失败", "provider download failed"))
+                        || issue.detail.to_ascii_lowercase().contains("provider"),
+                    "{} / {}",
+                    issue.summary,
+                    issue.detail
+                );
+                assert_eq!(
+                    fs::read(&paths.effective_config).unwrap(),
+                    before_refused_effective
+                );
+                assert_eq!(
+                    fs::read(&paths.last_good_config).unwrap(),
+                    before_refused_last_good
+                );
+            }
+            None => {
+                assert!(refused_result.hot_reloaded);
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!paths.run.join("ruleset/refused/ads.yaml").exists());
+                let log = guard.read_log().to_ascii_lowercase();
+                assert!(
+                    log.contains("provider") || log.contains("refused"),
+                    "core log should mention the refused provider fetch: {}",
+                    truncate(&log, 600)
+                );
+            }
+        }
+
+        // Real core rejection path: an invalid reloaded config returns HTTP 400.
+        fs::write(&paths.profile_yaml, DAILY_FIXTURE).expect("write active profile");
+        let before_invalid_effective = fs::read(&paths.effective_config).unwrap();
+        let before_invalid_last_good = fs::read(&paths.last_good_config).unwrap();
+        let invalid_text = json!({ "mode": "bogus" }).to_string();
+        let invalid_result =
+            commit_composed_named(&paths, &invalid_text, &live_cfg, "override.json");
+        let issue = invalid_result
+            .issue
+            .expect("invalid config must be rejected by the real core");
+        assert!(!invalid_result.hot_reloaded);
+        assert_eq!(issue.file, "profile.yaml");
+        assert_ne!(issue.file, "override.json");
+        assert!(
+            issue.summary.contains(weir_text!(
+                "配置或字段无效",
+                "invalid config or field rejected"
+            )),
+            "{}",
+            issue.summary
+        );
+        assert!(issue.detail.contains("invalid mode"), "{}", issue.detail);
+        assert!(!issue.detail.contains(&cfg.secret), "{}", issue.detail);
+        assert!(issue.detail.chars().count() <= 900);
+        assert_eq!(
+            fs::read(&paths.effective_config).unwrap(),
+            before_invalid_effective,
+            "previous effective config bytes must be restored after core rejection"
+        );
+        assert_eq!(
+            fs::read(&paths.last_good_config).unwrap(),
+            before_invalid_last_good,
+            "last-good config must stay untouched after core rejection"
+        );
+        let live = mihomo_api::get_configs(cfg.api_port, &cfg.secret)
+            .expect("running core keeps serving after rejected reload");
+        assert_eq!(live["mixed-port"], cfg.mixed_port);
+        drop(guard);
+    }
+
+    #[test]
+    fn real_core_proxy_group_nodes_switch_and_node_detail() {
+        if real_core_skip("real_core_proxy_group_nodes_switch_and_node_detail") {
+            return;
+        }
+        let _lock = REAL_CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cleaned = crate::subscription::clean_local_import(DAILY_FIXTURE)
+            .expect("local import cleans daily fixture");
+        let cleaned_value: Value = serde_yaml::from_str(&cleaned.yaml).expect("cleaned YAML");
+        let proxy_names: Vec<&str> = cleaned_value["proxies"]
+            .as_array()
+            .expect("cleaned proxies")
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(proxy_names, vec!["TUIC v5 Demo", "VLESS Reality Demo"]);
+        let group = &cleaned_value["proxy-groups"][0];
+        assert_eq!(group["name"], "PROXY");
+        let members: Vec<&str> = group["proxies"]
+            .as_array()
+            .expect("group members")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(members, vec!["TUIC v5 Demo", "VLESS Reality Demo"]);
+        assert!(cleaned_value["dns"].get("listen").is_none());
+        assert_eq!(cleaned_value["sniffer"]["enable"], true);
+
+        let tuic =
+            crate::node_detail::lookup_detail(&cleaned.yaml, "TUIC v5 Demo", "", "profile.yaml")
+                .expect("TUIC node detail");
+        assert_eq!(tuic.protocol, "TUIC v5");
+        assert_eq!(tuic.group, "PROXY");
+        assert_eq!(tuic.uuid, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(tuic.password, "fixture-tuic-password");
+        let tuic_summary = tuic.redacted_summary("42 ms");
+        assert!(
+            !tuic_summary.contains(&tuic.uuid) && !tuic_summary.contains(&tuic.password),
+            "{tuic_summary}"
+        );
+        assert!(
+            !weir_contract::node_detail::mask_secret(&tuic.password)
+                .contains("fixture-tuic-password")
+        );
+        let vless = crate::node_detail::lookup_detail(
+            &cleaned.yaml,
+            "VLESS Reality Demo",
+            "",
+            "profile.yaml",
+        )
+        .expect("VLESS node detail");
+        assert_eq!(vless.protocol, "VLESS · TCP · Reality");
+        assert_eq!(vless.group, "PROXY");
+        assert_eq!(
+            vless.public_key,
+            "SbV9o0m7dY2t4Gq1Xc8pZ3nR6uKjHfEwLaQiTyUvBxM"
+        );
+        assert_eq!(vless.short_id, "a1b2c3d4");
+        let vless_summary = vless.redacted_summary("88 ms");
+        assert!(
+            !vless_summary.contains(&vless.uuid)
+                && !vless_summary.contains(&vless.public_key)
+                && !vless_summary.contains(&vless.short_id),
+            "{vless_summary}"
+        );
+
+        let root = unique_test_dir("realcore-nodes");
+        let _root_guard = TempRootGuard { root: root.clone() };
+        let exe = copy_mihomo_to_temp(&root);
+        let paths = RuntimePaths::new(root.join("runtime"));
+        let cfg = real_core_cfg();
+        let server = TestProviderServer::start();
+        let composed = compose_daily_fixture(&cfg);
+        let composed_text = serde_json::to_string_pretty(&Value::Object(composed)).unwrap();
+        let live_text = rewrite_provider_endpoints(&composed_text, server.port, None, "");
+        assert_eq!(
+            serde_json::from_str::<Value>(&live_text).unwrap()["mixed-port"],
+            cfg.mixed_port
+        );
+        let guard = spawn_real_core_with_initial(&root, &exe, &paths, &cfg, &live_text);
+        let proxies = mihomo_api::get_proxies(cfg.api_port, &cfg.secret).expect("GET /proxies");
+        let listed = proxies
+            .get("proxies")
+            .and_then(Value::as_object)
+            .expect("proxies map");
+        for name in ["PROXY", "TUIC v5 Demo", "VLESS Reality Demo"] {
+            assert!(listed.contains_key(name), "missing node {name} in /proxies");
+        }
+        let (status, body) = mihomo_api::http_request(
+            cfg.api_port,
+            "GET",
+            "/proxies/PROXY",
+            &cfg.secret,
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("GET /proxies/PROXY");
+        assert_eq!(status, 200);
+        let group_value: Value = serde_json::from_str(&body).expect("group JSON");
+        assert_eq!(group_value["name"], "PROXY");
+        assert_eq!(group_value["now"], "TUIC v5 Demo");
+        let all: Vec<&str> = group_value["all"]
+            .as_array()
+            .expect("group all")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(all, vec!["TUIC v5 Demo", "VLESS Reality Demo"]);
+        mihomo_api::put_proxy(cfg.api_port, &cfg.secret, "PROXY", "VLESS Reality Demo")
+            .expect("switch PROXY to second node");
+        let (status, body) = mihomo_api::http_request(
+            cfg.api_port,
+            "GET",
+            "/proxies/PROXY",
+            &cfg.secret,
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("GET /proxies/PROXY after switch");
+        assert_eq!(status, 200);
+        let group_after: Value = serde_json::from_str(&body).expect("group JSON");
+        assert_eq!(group_after["now"], "VLESS Reality Demo");
+        drop(server);
+        drop(guard);
+    }
+
+    #[test]
+    fn real_core_empty_cache_first_import_and_failed_candidate_keeps_last_good() {
+        if real_core_skip("real_core_empty_cache_first_import_and_failed_candidate_keeps_last_good")
+        {
+            return;
+        }
+        let _lock = REAL_CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_test_dir("realcore-empty-cache");
+        let _root_guard = TempRootGuard { root: root.clone() };
+        let exe = copy_mihomo_to_temp(&root);
+        let paths = RuntimePaths::new(root.join("runtime"));
+        paths.ensure_dirs().expect("runtime dirs");
+        fs::write(&paths.override_json, "{\n}\n").expect("default override");
+        let cfg = real_core_cfg();
+        // Fresh runtime: no geodata, no provider cache, no saved profile.
+        assert!(!paths.run.join("GeoSite.dat").exists());
+
+        let started = Instant::now();
+        let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
+            .expect("first import with empty cache succeeds deterministically");
+        let first_elapsed = started.elapsed();
+        assert!(
+            first_elapsed < PREFLIGHT_TIMEOUT,
+            "first import must stay inside the preflight timeout, elapsed={:?}",
+            first_elapsed
+        );
+        let composed: Value = serde_json::from_str(&prepared.text).expect("composed JSON");
+        assert_eq!(composed["mixed-port"], cfg.mixed_port);
+        assert!(composed["dns"].get("listen").is_none());
+        assert_eq!(composed["tun"]["enable"], false);
+        assert!(
+            paths.run.join("GeoSite.dat").is_file(),
+            "geosite cache must be shared into the runtime dir"
+        );
+        assert_no_preflight_temp_files(&paths);
+
+        let result = commit_composed_config(&paths, &prepared.text, &cfg);
+        assert!(result.issue.is_none(), "{:?}", result.issue);
+        assert!(!result.hot_reloaded, "no live core is running");
+        let effective_bytes = fs::read(&paths.effective_config).unwrap();
+        let last_good_bytes = fs::read(&paths.last_good_config).unwrap();
+        assert_eq!(effective_bytes, prepared.text.as_bytes());
+        assert_eq!(last_good_bytes, prepared.text.as_bytes());
+
+        // A failed candidate must not modify effective config or last-good, and
+        // preflight attribution must stay on the candidate profile.
+        let bad_candidate = DAILY_FIXTURE.replace("type: tuic", "type: bogus");
+        assert_ne!(bad_candidate, DAILY_FIXTURE);
+        let started = Instant::now();
+        let failed_result = prepare_profile_text_result(&paths, &exe, &bad_candidate, &cfg);
+        assert!(
+            started.elapsed() < PREFLIGHT_TIMEOUT,
+            "failed candidate preflight must not hang"
+        );
+        let issue = failed_result.expect_err("invalid candidate must be rejected by preflight");
+        assert_eq!(issue.file, "subscription-candidate.yaml");
+        assert!(issue.summary.contains("mihomo -t:"), "{}", issue.summary);
+        assert!(
+            issue.detail.to_ascii_lowercase().contains("unsupport")
+                || issue.detail.to_ascii_lowercase().contains("bogus"),
+            "{}",
+            issue.detail
+        );
+        assert!(issue.detail.chars().count() <= 900);
+        assert_eq!(
+            fs::read(&paths.effective_config).unwrap(),
+            effective_bytes,
+            "failed candidate must preserve previous effective config bytes"
+        );
+        assert_eq!(
+            fs::read(&paths.last_good_config).unwrap(),
+            last_good_bytes,
+            "failed candidate must preserve last-good config bytes"
+        );
+        assert_no_preflight_temp_files(&paths);
+
+        let yaml_error = crate::subscription::clean_local_import("proxies: [").unwrap_err();
+        assert!(yaml_error.contains("YAML"), "{yaml_error}");
     }
 }

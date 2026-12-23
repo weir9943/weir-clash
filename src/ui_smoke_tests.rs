@@ -12,8 +12,12 @@ mod tests {
     use crate::app::{Page, SettingsState};
     use crate::app::{mark_update_channel_selected, sync_prefs_from_settings};
     use crate::command::{command_list_max_height, system_proxy_command_state, tun_command_state};
+    use crate::config::{
+        RuntimeAccess, runtime_access, runtime_access_blocks_takeover, runtime_read_only_message,
+    };
     use crate::console::{
-        CONSOLE_SHORTCUTS, ConsoleState, ShortcutRun, parse_console_command, shortcut_args,
+        CONSOLE_SHORTCUTS, ConsoleKeyAction, ConsoleState, ShortcutRun, apply_console_key,
+        parse_console_command, shortcut_args,
     };
     use crate::local_import::{
         PendingImport, import_shortcut_allowed, is_import_shortcut, pending_from_text,
@@ -445,5 +449,119 @@ mod tests {
         ];
         assert_eq!(filtered_node_ids(&nodes, None, ""), vec![1, 0]);
         assert_eq!(region_breakdown(&nodes), vec![("MY", 1)]);
+    }
+
+    #[test]
+    fn smoke_10_console_keyboard_input_and_enter_execution() {
+        let mut draft = String::new();
+        for ch in "weir settings lis".chars() {
+            let mut buf = [0_u8; 4];
+            let text = ch.encode_utf8(&mut buf);
+            assert_eq!(
+                apply_console_key(&mut draft, false, "", Some(text), false),
+                ConsoleKeyAction::Consumed
+            );
+        }
+        assert_eq!(draft, "weir settings lis");
+        assert_eq!(
+            apply_console_key(&mut draft, false, "backspace", None, false),
+            ConsoleKeyAction::Consumed
+        );
+        assert_eq!(draft, "weir settings li");
+        for ch in "st".chars() {
+            let mut buf = [0_u8; 4];
+            let text = ch.encode_utf8(&mut buf);
+            assert_eq!(
+                apply_console_key(&mut draft, false, "", Some(text), false),
+                ConsoleKeyAction::Consumed
+            );
+        }
+        assert_eq!(draft, "weir settings list");
+        assert_eq!(
+            apply_console_key(&mut draft, false, "enter", None, false),
+            ConsoleKeyAction::Execute
+        );
+        let args = parse_console_command(&draft).expect("typed command parses");
+        assert_eq!(args, vec!["settings", "list", "--json"]);
+        assert_eq!(args, shortcut_args("weir settings list").unwrap());
+
+        // Ctrl+K stays with the window action layer and never enters the draft.
+        assert_eq!(
+            apply_console_key(&mut draft, false, "k", Some("k"), true),
+            ConsoleKeyAction::Ignored
+        );
+        assert_eq!(draft, "weir settings list");
+
+        // Escape clears a non-empty draft, then closes once the draft is empty.
+        assert_eq!(
+            apply_console_key(&mut draft, false, "escape", None, false),
+            ConsoleKeyAction::Consumed
+        );
+        assert!(draft.is_empty());
+        assert_eq!(
+            apply_console_key(&mut draft, false, "escape", None, false),
+            ConsoleKeyAction::Close
+        );
+
+        // Running commands ignore draft input; empty backspace stays harmless.
+        assert_eq!(
+            apply_console_key(&mut draft, true, "", Some("a"), false),
+            ConsoleKeyAction::Ignored
+        );
+        assert!(draft.is_empty());
+        assert_eq!(
+            apply_console_key(&mut draft, false, "backspace", None, false),
+            ConsoleKeyAction::Consumed
+        );
+        assert!(draft.is_empty());
+
+        // Write templates stay draft-only until Enter asks the UI to execute.
+        let mut console = ConsoleState::new(None);
+        let template = "weir settings set log_level info";
+        for ch in template.chars() {
+            let mut buf = [0_u8; 4];
+            let text = ch.encode_utf8(&mut buf);
+            assert_eq!(
+                apply_console_key(&mut console.command_draft, false, "", Some(text), false),
+                ConsoleKeyAction::Consumed
+            );
+        }
+        assert_eq!(console.command_draft, template);
+        assert_eq!(
+            apply_console_key(&mut console.command_draft, false, "enter", None, false),
+            ConsoleKeyAction::Execute
+        );
+        assert!(!console.running);
+    }
+
+    #[test]
+    fn smoke_11_read_only_runtime_hint_and_takeover_guard() {
+        let dir = temp_dir("readonly");
+        let home = dir.join("runtime");
+        assert_eq!(runtime_access(&home), RuntimeAccess::Writable);
+        assert!(home.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "write probe must not leave files behind"
+        );
+
+        let blocker = dir.join("blocked-file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let unavailable = blocker.join("runtime");
+        assert_eq!(runtime_access(&unavailable), RuntimeAccess::ReadOnly);
+        assert!(runtime_access_blocks_takeover(RuntimeAccess::ReadOnly));
+        assert!(!runtime_access_blocks_takeover(RuntimeAccess::Writable));
+
+        let message = runtime_read_only_message();
+        assert!(message.contains("Weir"));
+        assert_eq!(
+            message,
+            weir_text!(
+                "运行目录不可写，Weir 已进入只读离线模式；请将程序移至可写目录后重启",
+                "Runtime folder is read-only; Weir is offline. Move it to a writable folder and relaunch."
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

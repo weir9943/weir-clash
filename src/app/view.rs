@@ -214,12 +214,51 @@ impl WeirApp {
     /// Bottom capsule for core/takeover transitions, warnings and errors.
     fn render_tun_capsule(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = palette(self.dark);
+        if self.runtime_read_only {
+            let text = crate::config::runtime_read_only_message();
+            return Some(
+                h_flex()
+                    .id("runtime-readonly-capsule")
+                    .max_w(px(if compact { 700. } else { 860. }))
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(14.))
+                    .gap(px(10.))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.bg)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(15.))
+                            .text_color(p.amber)
+                            .child(Icon::new(IconName::TriangleAlert)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.fg)
+                            .child(text),
+                    )
+                    .into_any_element(),
+            );
+        }
         let (text, is_error) = if let Some(error) = self.tun_error.as_ref() {
             (error.clone(), true)
         } else if let Some(notice) = self.takeover_notice.as_ref() {
             (notice.clone(), false)
         } else {
-            (self.tun_notice.clone()?, false)
+            let notice = self
+                .tun_notice
+                .clone()
+                .or_else(|| self.external_notice.clone())?;
+            (notice, false)
         };
         let weak_close = cx.weak_entity();
         Some(

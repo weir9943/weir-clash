@@ -2026,6 +2026,7 @@ pub fn snapshot_from(
     last_error: String,
 ) -> TunSnapshot {
     let scm = scm_state();
+    let external = crate::net_conflict::scan_external_tun().unwrap_or_default();
     TunSnapshot {
         installed: scm.installed,
         service_running: scm.running,
@@ -2048,6 +2049,8 @@ pub fn snapshot_from(
         wintun_ready,
         wintun_detail,
         last_error,
+        external_tun_detected: !external.is_empty(),
+        external_tun_detail: crate::net_conflict::format_adapter_names(&external),
     }
 }
 

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Local;
@@ -52,6 +52,53 @@ pub fn timestamp_now() -> String {
 
 pub fn runtime_home() -> PathBuf {
     weir_contract::resolve_home()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeAccess {
+    Writable,
+    ReadOnly,
+}
+
+/// Verifies the runtime folder accepts creates and deletes before the shell
+/// offers core or takeover switches. The probe file is always removed.
+pub(crate) fn runtime_access(home: &Path) -> RuntimeAccess {
+    use std::io::Write as _;
+
+    if std::fs::create_dir_all(home).is_err() {
+        return RuntimeAccess::ReadOnly;
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let probe = home.join(format!(".weir-write-probe-{}-{nonce}", std::process::id()));
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    else {
+        return RuntimeAccess::ReadOnly;
+    };
+    let wrote = file.write_all(b"weir").is_ok();
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    if wrote {
+        RuntimeAccess::Writable
+    } else {
+        RuntimeAccess::ReadOnly
+    }
+}
+
+pub(crate) fn runtime_access_blocks_takeover(access: RuntimeAccess) -> bool {
+    matches!(access, RuntimeAccess::ReadOnly)
+}
+
+pub(crate) fn runtime_read_only_message() -> &'static str {
+    weir_text!(
+        "运行目录不可写，Weir 已进入只读离线模式；请将程序移至可写目录后重启",
+        "Runtime folder is read-only; Weir is offline. Move it to a writable folder and relaunch."
+    )
 }
 
 impl ConfigUiState {

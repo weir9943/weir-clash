@@ -139,7 +139,7 @@ fn run_tray(port: u16, token: String) {
                 open_weir();
             } else if event.id == sysproxy_id {
                 if let Some(snapshot) = fetch_snapshot(port, &token) {
-                    let next = !snapshot.system_proxy.enabled;
+                    let next = !snapshot.system_proxy.owned_by_weir;
                     let outcome = rpc(
                         port,
                         &token,
@@ -196,7 +196,7 @@ fn tray_tooltip_text(snapshot: &SupervisorSnapshot) -> String {
             "Weir · Active (virtual adapter TUN)"
         )
         .to_string()
-    } else if snapshot.system_proxy.enabled {
+    } else if snapshot.system_proxy.owned_by_weir {
         weir_text!(
             "Weir · 正在接管（系统代理）",
             "Weir · Active (system proxy)"
@@ -234,7 +234,7 @@ fn sync_menu_state(
     tun_item: &CheckMenuItem,
     snapshot: &SupervisorSnapshot,
 ) {
-    let system_proxy_on = snapshot.system_proxy.enabled;
+    let system_proxy_on = snapshot.system_proxy.owned_by_weir;
     let tun_on = snapshot.tun.enabled;
     let core_ready = snapshot.core_running && snapshot.healthy;
     sysproxy_item.set_checked(system_proxy_on && !tun_on);
@@ -575,6 +575,7 @@ mod tests {
             ..Default::default()
         };
         snapshot.system_proxy.enabled = sysproxy;
+        snapshot.system_proxy.owned_by_weir = sysproxy;
         snapshot.tun.enabled = tun;
         snapshot
     }

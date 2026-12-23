@@ -242,6 +242,52 @@ pub(crate) fn parse_console_command(input: &str) -> Result<Vec<String>, String> 
     Ok(tokens)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsoleKeyAction {
+    Ignored,
+    Consumed,
+    Execute,
+    Close,
+}
+
+/// Applies one console prompt keystroke to the draft without spawning anything.
+pub(crate) fn apply_console_key(
+    draft: &mut String,
+    running: bool,
+    key: &str,
+    key_char: Option<&str>,
+    has_shortcut_modifier: bool,
+) -> ConsoleKeyAction {
+    if running || has_shortcut_modifier {
+        return ConsoleKeyAction::Ignored;
+    }
+    match key {
+        "backspace" => {
+            draft.pop();
+            ConsoleKeyAction::Consumed
+        }
+        "enter" => ConsoleKeyAction::Execute,
+        "escape" => {
+            if draft.is_empty() {
+                ConsoleKeyAction::Close
+            } else {
+                draft.clear();
+                ConsoleKeyAction::Consumed
+            }
+        }
+        _ => {
+            let Some(ch) = key_char else {
+                return ConsoleKeyAction::Ignored;
+            };
+            if ch.chars().any(|c| c.is_control()) || draft.chars().count() >= 240 {
+                return ConsoleKeyAction::Ignored;
+            }
+            draft.push_str(ch);
+            ConsoleKeyAction::Consumed
+        }
+    }
+}
+
 pub struct ConsoleState {
     pub(crate) module: ConsoleModule,
     pub(crate) audit_checks: [bool; 4],
@@ -1154,47 +1200,33 @@ impl WeirApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(console) = self.console.as_mut() else {
-            return false;
-        };
-        if console.running {
-            return false;
-        }
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
-            return false;
-        }
-        match key {
-            "backspace" => {
-                console.command_draft.pop();
+        let has_shortcut_modifier = modifiers.control || modifiers.alt || modifiers.platform;
+        let action = {
+            let Some(console) = self.console.as_mut() else {
+                return false;
+            };
+            apply_console_key(
+                &mut console.command_draft,
+                console.running,
+                key,
+                event.keystroke.key_char.as_deref(),
+                has_shortcut_modifier,
+            )
+        };
+        match action {
+            ConsoleKeyAction::Ignored => false,
+            ConsoleKeyAction::Consumed => {
                 cx.notify();
                 true
             }
-            "enter" => {
+            ConsoleKeyAction::Execute => {
                 self.execute_console_draft(window, cx);
                 true
             }
-            "escape" => {
-                if console.command_draft.is_empty() {
-                    false
-                } else {
-                    console.command_draft.clear();
-                    cx.notify();
-                    true
-                }
-            }
-            _ => {
-                let Some(ch) = event.keystroke.key_char.as_deref() else {
-                    return false;
-                };
-                if ch.chars().any(|c| c.is_control())
-                    || console.command_draft.chars().count() >= 240
-                {
-                    return false;
-                }
-                console.command_draft.push_str(ch);
-                cx.notify();
+            ConsoleKeyAction::Close => {
+                self.close_console(window, cx);
                 true
             }
         }

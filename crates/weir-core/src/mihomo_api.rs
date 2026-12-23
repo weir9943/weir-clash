@@ -1,10 +1,114 @@
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use serde_json::Value;
 
 pub const MIHOMO_API_MAX_RESPONSE: usize = 8 * 1024 * 1024;
+/// Hot reload can synchronously load geodata, rule providers and proxy
+/// providers in the running core; match the offline preflight timeout budget.
+const CONFIG_RELOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// Upper bound for the sanitized core error body embedded in a reload error.
+const CORE_ERROR_BODY_MAX_CHARS: usize = 400;
+
+/// Classification of a failed hot reload request, derived from the stable
+/// error prefixes produced by [`put_configs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadErrorKind {
+    Timeout,
+    Connect,
+    Transport,
+    Protocol,
+    Http(u16),
+}
+
+fn connect_error_text(err: &std::io::Error, timeout: Duration) -> String {
+    match err.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+            format!("timeout during connect after {}ms", timeout.as_millis())
+        }
+        ErrorKind::ConnectionRefused => "connect failed: connection refused".to_string(),
+        _ => format!("connect failed: {err}"),
+    }
+}
+
+fn transfer_error_text(stage: &str, err: &std::io::Error) -> String {
+    match err.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => format!("timeout during {stage}"),
+        _ => format!("transport error during {stage}: {err}"),
+    }
+}
+
+fn timeout_label(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Redacts credentials, URLs, tokens and local user paths, then collapses
+/// whitespace and bounds the length. Used for both transport errors and core
+/// HTTP error bodies before they reach config issues or logs.
+fn redact_core_text(raw: &str, secret: &str) -> String {
+    let mut text = weir_diagnostics::redact_text(raw);
+    let secret = secret.trim();
+    if secret.len() >= 4 {
+        text = text.replace(secret, "[secret-redacted]");
+    }
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, CORE_ERROR_BODY_MAX_CHARS)
+}
+
+fn extract_core_message(body: &str) -> String {
+    let trimmed = body.trim();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["message", "error"] {
+            if let Some(text) = map.get(key).and_then(Value::as_str) {
+                let text = text.trim();
+                if !text.is_empty() {
+                    return text.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn sanitize_core_body(body: &str, secret: &str) -> String {
+    let message = extract_core_message(body);
+    redact_core_text(&message, secret)
+}
+
+pub(crate) fn classify_reload_error(err: &str) -> ReloadErrorKind {
+    if err.starts_with("PUT /configs -> timeout") {
+        return ReloadErrorKind::Timeout;
+    }
+    if err.starts_with("PUT /configs -> connect") {
+        return ReloadErrorKind::Connect;
+    }
+    if err.starts_with("PUT /configs -> transport") {
+        return ReloadErrorKind::Transport;
+    }
+    if let Some(rest) = err.strip_prefix("PUT /configs -> HTTP ") {
+        let status = rest
+            .split(|ch: char| !ch.is_ascii_digit())
+            .next()
+            .and_then(|digits| digits.parse::<u16>().ok())
+            .unwrap_or(0);
+        return ReloadErrorKind::Http(status);
+    }
+    ReloadErrorKind::Protocol
+}
 
 pub fn http_request(
     port: u16,
@@ -15,7 +119,8 @@ pub fn http_request(
     timeout: Duration,
 ) -> Result<(u16, String), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| connect_error_text(&e, timeout))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let body = body.unwrap_or("");
@@ -30,11 +135,15 @@ pub fn http_request(
     request.push_str(body);
     stream
         .write_all(request.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
+        .map_err(|e| transfer_error_text("request write", &e))?;
+    stream
+        .flush()
+        .map_err(|e| transfer_error_text("request flush", &e))?;
     let mut raw = Vec::new();
     let mut limited = stream.take((MIHOMO_API_MAX_RESPONSE as u64).saturating_add(1));
-    limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| transfer_error_text("response read", &e))?;
     if raw.len() > MIHOMO_API_MAX_RESPONSE {
         return Err("mihomo API response exceeded size limit".to_string());
     }
@@ -223,23 +332,49 @@ pub fn get_version(api_port: u16, secret: &str, timeout: Duration) -> Result<Val
 }
 
 pub fn put_configs(api_port: u16, secret: &str, path: &str) -> Result<u16, String> {
+    put_configs_with_timeout(api_port, secret, path, CONFIG_RELOAD_TIMEOUT)
+}
+
+fn put_configs_with_timeout(
+    api_port: u16,
+    secret: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<u16, String> {
     let normalized = path.replace('\\', "/");
     let body = serde_json::json!({ "path": normalized }).to_string();
-    let (status, response) = http_request(
+    let (status, response) = match http_request(
         api_port,
         "PUT",
         "/configs?force=true",
         secret,
         Some(&body),
-        Duration::from_millis(2500),
-    )?;
+        timeout,
+    ) {
+        Ok(result) => result,
+        Err(err) => {
+            let redacted = redact_core_text(&err, secret);
+            if err.starts_with("timeout") {
+                return Err(format!(
+                    "PUT /configs -> timeout after {}: {redacted}",
+                    timeout_label(timeout)
+                ));
+            }
+            if err.starts_with("connect failed") || err.starts_with("transport error") {
+                return Err(format!("PUT /configs -> {redacted}"));
+            }
+            return Err(format!("PUT /configs -> protocol error: {redacted}"));
+        }
+    };
     if (200..300).contains(&status) {
         Ok(status)
     } else {
-        Err(format!(
-            "PUT /configs -> HTTP {status}: {}",
-            response.trim()
-        ))
+        let snippet = sanitize_core_body(&response, secret);
+        if snippet.is_empty() {
+            Err(format!("PUT /configs -> HTTP {status}"))
+        } else {
+            Err(format!("PUT /configs -> HTTP {status}: {snippet}"))
+        }
     }
 }
 
@@ -407,5 +542,143 @@ mod tests {
         assert!(decode_chunked(overflow.as_bytes()).is_err());
         assert!(decode_chunked(b"5\r\nhello").is_err());
         assert!(decode_chunked(b"2\r\nab\r\n5\r\nab").is_err());
+    }
+
+    #[test]
+    fn put_configs_waits_for_slow_core_reload() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind slow config API");
+        let port = listener.local_addr().expect("slow API address").port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept reload request");
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            thread::sleep(Duration::from_millis(2_700));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .expect("write slow reload response");
+            stream.flush().expect("flush slow reload response");
+        });
+        let status = put_configs(port, "test-secret", "C:/weir/run/config.json")
+            .expect("slow reload should not be rejected by a short client timeout");
+        assert_eq!(status, 204);
+        server.join().expect("slow config API thread");
+    }
+
+    fn serve_once(response: String, delay: Duration) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake config API");
+        let port = listener.local_addr().expect("fake API address").port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn put_configs_keeps_sanitized_core_message_for_http_400() {
+        let body = r#"{"message":"listen tcp 0.0.0.0:53: bind: address already in use"}"#;
+        let (port, server) = serve_once(http_response("400 Bad Request", body), Duration::ZERO);
+        let err = put_configs(port, "test-secret", "C:/weir/run/config.json")
+            .expect_err("HTTP 400 must be reported");
+        server.join().expect("fake API thread");
+        assert_eq!(
+            err,
+            "PUT /configs -> HTTP 400: listen tcp 0.0.0.0:53: bind: address already in use"
+        );
+        assert_eq!(classify_reload_error(&err), ReloadErrorKind::Http(400));
+    }
+
+    #[test]
+    fn put_configs_reports_short_client_timeout_as_timeout() {
+        let (port, server) = serve_once(
+            http_response("204 No Content", ""),
+            Duration::from_millis(500),
+        );
+        let err = put_configs_with_timeout(
+            port,
+            "test-secret",
+            "C:/weir/run/config.json",
+            Duration::from_millis(200),
+        )
+        .expect_err("slow core must hit the client timeout");
+        server.join().expect("fake API thread");
+        assert!(
+            err.starts_with("PUT /configs -> timeout after 200ms"),
+            "{err}"
+        );
+        assert_eq!(classify_reload_error(&err), ReloadErrorKind::Timeout);
+    }
+
+    #[test]
+    fn put_configs_reports_connection_refused_as_connect_failure() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve closed port");
+        let port = listener.local_addr().expect("reserved address").port();
+        drop(listener);
+        let err = put_configs(port, "test-secret", "C:/weir/run/config.json")
+            .expect_err("closed port must fail to connect");
+        assert!(err.starts_with("PUT /configs -> connect failed"), "{err}");
+        assert_eq!(classify_reload_error(&err), ReloadErrorKind::Connect);
+    }
+
+    #[test]
+    fn put_configs_redacts_urls_tokens_secrets_and_user_paths_in_core_body() {
+        let message = "initial rule provider download failed: Get \"https://rules.example.test/rules.yaml?token=supersecrettoken\": dial tcp 127.0.0.1:9: connectex refused; secret=topsecretpassword; local C:\\Users\\alice\\Desktop\\weir\\config.json";
+        let body = serde_json::json!({ "message": message }).to_string();
+        let (port, server) = serve_once(http_response("400 Bad Request", &body), Duration::ZERO);
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let err = put_configs(port, secret, "C:/weir/run/config.json")
+            .expect_err("HTTP 400 must be reported");
+        server.join().expect("fake API thread");
+        assert!(err.starts_with("PUT /configs -> HTTP 400: "), "{err}");
+        assert!(err.contains("[redacted-url]"), "{err}");
+        assert!(err.contains("[secret-redacted]"), "{err}");
+        assert!(err.contains("C:\\Users\\[user]"), "{err}");
+        for leaked in [
+            "supersecrettoken",
+            "rules.example.test",
+            "topsecretpassword",
+            "alice",
+            secret,
+        ] {
+            assert!(!err.contains(leaked), "leaked {leaked}: {err}");
+        }
+        assert_eq!(classify_reload_error(&err), ReloadErrorKind::Http(400));
+    }
+
+    #[test]
+    fn put_configs_bounds_long_core_error_bodies() {
+        let long = "x".repeat(2_000);
+        let body = serde_json::json!({ "message": long }).to_string();
+        let (port, server) = serve_once(http_response("400 Bad Request", &body), Duration::ZERO);
+        let err = put_configs(port, "test-secret", "C:/weir/run/config.json")
+            .expect_err("HTTP 400 must be reported");
+        server.join().expect("fake API thread");
+        assert!(err.chars().count() <= 430, "{}", err.chars().count());
+        assert!(err.ends_with('…'), "{err}");
+        assert_eq!(classify_reload_error(&err), ReloadErrorKind::Http(400));
     }
 }

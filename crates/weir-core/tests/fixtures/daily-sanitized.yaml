@@ -1,0 +1,103 @@
+# Sanitized realistic daily-profile fixture for Weir v0.3.1 regression tests.
+# All endpoints, UUIDs and credentials below are dummy test values.
+mixed-port: 7890
+external-controller: 127.0.0.1:9090
+allow-lan: true
+bind-address: "*"
+mode: global
+log-level: debug
+secret: fixture-external-secret-must-be-stripped
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+  default-nameserver:
+    - 223.5.5.5
+  nameserver:
+    - https://doh.example.test/dns-query
+    - 1.1.1.1
+  fallback:
+    - 8.8.8.8
+  nameserver-policy:
+    "geosite:cn":
+      - 223.5.5.5
+      - 119.29.29.29
+    "geosite:private":
+      - 192.168.1.1
+sniffer:
+  enable: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  skip-domain:
+    - "Mijia Cloud"
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+proxies:
+  - name: "TUIC v5 Demo"
+    type: tuic
+    server: 203.0.113.10
+    port: 8443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: "fixture-tuic-password"
+    sni: tuic.example.test
+    alpn: [h3]
+    congestion-controller: bbr
+    udp-relay-mode: native
+  - name: "VLESS Reality Demo"
+    type: vless
+    server: 203.0.113.20
+    port: 443
+    uuid: 66666666-7777-8888-9999-aaaaaaaaaaaa
+    tls: true
+    servername: reality.example.test
+    client-fingerprint: chrome
+    flow: xtls-rprx-vision
+    network: tcp
+    reality-opts:
+      public-key: SbV9o0m7dY2t4Gq1Xc8pZ3nR6uKjHfEwLaQiTyUvBxM
+      short-id: a1b2c3d4
+    udp: true
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "TUIC v5 Demo"
+      - "VLESS Reality Demo"
+rules:
+  - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
+  - "DOMAIN-SUFFIX,ads.example.test,REJECT"
+  - "MATCH,PROXY"
+rule-providers:
+  ads:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://rules.example.test/ruleset/ads.yaml
+    path: ./ruleset/ads.yaml
+    interval: 86400
+  proxy:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://rules.example.test/ruleset/proxy.yaml
+    path: ruleset/proxy.yaml
+    interval: 86400
+  cn:
+    type: http
+    behavior: classical
+    format: yaml
+    url: https://rules.example.test/ruleset/cn.yaml
+    path: ./ruleset/cn.yaml
+    interval: 86400

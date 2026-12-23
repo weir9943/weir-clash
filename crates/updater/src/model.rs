@@ -161,6 +161,15 @@ pub fn version_is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
+/// Returns true when two version strings differ in release precedence in
+/// either direction. Build metadata and equivalent numeric identifiers compare
+/// as equal, matching [`version_is_newer`]. Used to allow explicit
+/// cross-channel switches to move to any different release while keeping equal
+/// versions up to date.
+pub fn version_differs(candidate: &str, current: &str) -> bool {
+    version_is_newer(candidate, current) || version_is_newer(current, candidate)
+}
+
 fn default_min_contract() -> u32 {
     1
 }
@@ -250,6 +259,20 @@ mod tests {
         assert!(version_is_newer("0.3.0-preview.10", "0.3.0-preview.2"));
         assert!(version_is_newer("0.3.0", "0.3.0-preview.2"));
         assert!(!version_is_newer("0.3.0-preview.2", "0.3.0"));
+    }
+
+    #[test]
+    fn version_differs_detects_cross_channel_moves_but_not_equal_versions() {
+        use super::version_differs;
+        assert!(version_differs("0.3.1", "0.4.0-preview.1"));
+        assert!(version_differs("0.4.0-preview.1", "0.3.1"));
+        assert!(version_differs("0.3.1-preview.2", "0.3.1"));
+        assert!(version_differs("0.3.1", "0.3.1-preview.2"));
+        assert!(version_differs("0.3.0-preview.2", "0.3.0-preview.1"));
+        assert!(!version_differs("0.3.0-preview.2", "0.3.0-preview.2"));
+        assert!(!version_differs("v0.3.1", "0.3.1"));
+        assert!(!version_differs("1.0.0+build1", "1.0.0"));
+        assert!(!version_differs("1.0.0", "1.0.0+build1"));
     }
 
     #[test]

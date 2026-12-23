@@ -518,6 +518,14 @@ pub struct SystemProxySnapshot {
     pub endpoint: String,
     pub receipt_present: bool,
     pub recovered_on_startup: bool,
+    /// True only while the active registry proxy points at Weir's own loopback
+    /// listener. External proxy takeovers are reported separately.
+    #[serde(default)]
+    pub owned_by_weir: bool,
+    #[serde(default)]
+    pub external_proxy_detected: bool,
+    #[serde(default)]
+    pub external_proxy_endpoint: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -578,6 +586,11 @@ pub struct TunSnapshot {
     pub wintun_detail: String,
     #[serde(default)]
     pub last_error: String,
+    /// Read-only detection of active third-party proxy TUN adapters.
+    #[serde(default)]
+    pub external_tun_detected: bool,
+    #[serde(default)]
+    pub external_tun_detail: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]

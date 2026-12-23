@@ -162,7 +162,22 @@ fn run_helper(
     track: &str,
     mode: &str,
 ) -> String {
-    let output = Command::new(app_exe)
+    run_helper_with_current_track(app_exe, home, feed, pubkey, version, track, mode, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_helper_with_current_track(
+    app_exe: &Path,
+    home: &Path,
+    feed: &str,
+    pubkey: &Path,
+    version: &str,
+    track: &str,
+    mode: &str,
+    current_track: Option<&str>,
+) -> String {
+    let mut command = Command::new(app_exe);
+    command
         .arg("--home")
         .arg(home)
         .arg("--exe")
@@ -178,9 +193,11 @@ fn run_helper(
         .arg("--mode")
         .arg(mode)
         .arg("--checks")
-        .arg("1")
-        .output()
-        .expect("run updater helper");
+        .arg("1");
+    if let Some(current_track) = current_track {
+        command.arg("--current-track").arg(current_track);
+    }
+    let output = command.output().expect("run updater helper");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(
@@ -367,5 +384,217 @@ fn preview_update_available_ready_and_up_to_date_with_real_manifest_shape() {
         helper_bytes,
         "stable track must not install the preview payload"
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cross_channel_switch_via_helper_marks_switch_and_installs_target_channel() {
+    let lang = weir_contract::build_info::LANG_CODE;
+    let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+        .expect("generate keypair");
+    let public_key = pair.pk.to_box().expect("public key box").into_string();
+    let helper = PathBuf::from(env!("CARGO_BIN_EXE_weir-update-check"));
+    let helper_bytes = fs::read(&helper).expect("read helper");
+    let helper_hash = sha256_hex(&helper_bytes);
+    let stable_ui = b"MZ-weir-stable-ui-fixture-0.3.1".to_vec();
+    let preview_ui = b"MZ-weir-preview-ui-fixture-0.3.1-preview.2".to_vec();
+    let core_bytes = b"weir-switch-core-fixture".to_vec();
+    let stable_ui_sig = sign_bytes(&pair, &stable_ui);
+    let preview_ui_sig = sign_bytes(&pair, &preview_ui);
+    let core_sig = sign_bytes(&pair, &core_bytes);
+
+    let feed = MockFeed::start(|base| {
+        let asset = |url: &str, bytes: &[u8], signature: &str| {
+            serde_json::json!({
+                "url": url,
+                "sha256": sha256_hex(bytes),
+                "size": bytes.len(),
+                "signature": signature,
+            })
+        };
+        let core_url = format!("{base}/assets/mihomo.exe");
+        let stable_ui_url = format!("{base}/assets/Weir-stable-{lang}.exe");
+        let preview_ui_url = format!("{base}/assets/Weir-preview-{lang}.exe");
+        let stable_manifest = serde_json::json!({
+            "schema": 1,
+            "min_contract": 1,
+            "core_recommended": "v1.19.35",
+            "channels": {
+                "stable": {
+                    "version": "0.3.1",
+                    "published_at": "2026-12-22T08:08:39Z",
+                    "notes": format!("Weir 0.3.1 (stable, {lang})"),
+                    "lang": lang,
+                    "ui": asset(&stable_ui_url, &stable_ui, &stable_ui_sig),
+                    "core": asset(&core_url, &core_bytes, &core_sig),
+                }
+            }
+        });
+        let stable_manifest = serde_json::to_vec(&stable_manifest).expect("serialize stable");
+        let stable_sig = sign_bytes(&pair, &stable_manifest);
+        let preview_manifest = serde_json::json!({
+            "schema": 1,
+            "min_contract": 1,
+            "core_recommended": "v1.19.35",
+            "channels": {
+                "nightly": {
+                    "version": "0.3.1-preview.2",
+                    "published_at": "2026-12-22T08:08:39Z",
+                    "notes": format!("Weir 0.3.1-preview.2 (preview, {lang})"),
+                    "lang": lang,
+                    "ui": asset(&preview_ui_url, &preview_ui, &preview_ui_sig),
+                    "core": asset(&core_url, &core_bytes, &core_sig),
+                }
+            }
+        });
+        let preview_manifest = serde_json::to_vec(&preview_manifest).expect("serialize preview");
+        let preview_sig = sign_bytes(&pair, &preview_manifest);
+        let mut routes = HashMap::new();
+        let stable_path = format!("/stable/update-manifest-{lang}.json");
+        routes.insert(stable_path.clone(), stable_manifest);
+        routes.insert(format!("{stable_path}.minisig"), stable_sig.into_bytes());
+        let preview_path = format!("/nightly/update-manifest-{lang}.json");
+        routes.insert(preview_path.clone(), preview_manifest);
+        routes.insert(format!("{preview_path}.minisig"), preview_sig.into_bytes());
+        routes.insert(format!("/assets/Weir-stable-{lang}.exe"), stable_ui.clone());
+        routes.insert(
+            format!("/assets/Weir-preview-{lang}.exe"),
+            preview_ui.clone(),
+        );
+        routes.insert("/assets/mihomo.exe".into(), core_bytes.clone());
+        routes
+    });
+    let stable_feed = feed.url(&format!("/stable/update-manifest-{lang}.json"));
+    let preview_feed = feed.url(&format!("/nightly/update-manifest-{lang}.json"));
+
+    let root = temp_dir("channel-switch");
+    let pubkey_path = root.join("update-pubkey.txt");
+    fs::write(&pubkey_path, &public_key).expect("write public key");
+
+    // Explicit stable -> preview switch: preview.2 is older than stable 0.3.1
+    // under numeric precedence, yet the signed switch is offered.
+    let notify_dir = root.join("stable-notify");
+    fs::create_dir_all(&notify_dir).unwrap();
+    let notify_exe = notify_dir.join("Weir.exe");
+    fs::copy(&helper, &notify_exe).expect("copy notify helper");
+    let notify_home = root.join("stable-notify-home");
+    let notify_line = run_helper_with_current_track(
+        &notify_exe,
+        &notify_home,
+        &preview_feed,
+        &pubkey_path,
+        "0.3.1",
+        "nightly",
+        "notify",
+        Some("stable"),
+    );
+    assert_eq!(
+        notify_line, "check 1: AVAILABLE version=0.3.1-preview.2 switch=true",
+        "explicit channel switch must be reported with switch=true"
+    );
+    assert_eq!(
+        fs::read(&notify_exe).expect("notify exe remains"),
+        helper_bytes
+    );
+    let status: serde_json::Value = serde_json::from_slice(
+        &fs::read(notify_home.join("updater").join("status.json")).expect("read notify status"),
+    )
+    .expect("parse notify status");
+    assert_eq!(status["track"], "nightly");
+    assert_eq!(status["status"], "available_switch");
+    assert_eq!(status["detail"], "0.3.1-preview.2");
+
+    // Without the explicit current channel marker the same request keeps the
+    // strict same-channel gate and refuses to adopt the preview build.
+    let strict_dir = root.join("no-switch-strict");
+    fs::create_dir_all(&strict_dir).unwrap();
+    let strict_exe = strict_dir.join("Weir.exe");
+    fs::copy(&helper, &strict_exe).expect("copy strict helper");
+    let strict_home = root.join("no-switch-home");
+    let strict_line = run_helper(
+        &strict_exe,
+        &strict_home,
+        &preview_feed,
+        &pubkey_path,
+        "0.3.1",
+        "nightly",
+        "notify",
+    );
+    assert_eq!(
+        strict_line, "check 1: UP_TO_DATE latest=0.3.1-preview.2",
+        "unknown current channel must keep the same-channel anti-downgrade gate"
+    );
+    assert_eq!(
+        fs::read(&strict_exe).expect("strict exe remains"),
+        helper_bytes
+    );
+
+    // Explicit preview -> stable switch: stable 0.3.1 is numerically lower than
+    // preview 0.4.0-preview.1 and Auto installs it.
+    let auto_dir = root.join("preview-auto");
+    fs::create_dir_all(&auto_dir).unwrap();
+    let auto_exe = auto_dir.join("Weir.exe");
+    fs::copy(&helper, &auto_exe).expect("copy auto helper");
+    let auto_home = root.join("preview-auto-home");
+    let auto_line = run_helper_with_current_track(
+        &auto_exe,
+        &auto_home,
+        &stable_feed,
+        &pubkey_path,
+        "0.4.0-preview.1",
+        "stable",
+        "auto",
+        Some("nightly"),
+    );
+    assert_eq!(
+        auto_line, "check 1: READY version=0.3.1 switch=true",
+        "preview build must explicitly switch to the signed stable release"
+    );
+    assert_eq!(fs::read(&auto_exe).expect("auto exe replaced"), stable_ui);
+    assert_eq!(
+        fs::read(auto_dir.join("Weir.exe.prev")).expect("previous exe backup"),
+        helper_bytes
+    );
+    let guard: serde_json::Value = serde_json::from_slice(
+        &fs::read(auto_home.join("boot_guard.json")).expect("read boot guard"),
+    )
+    .expect("parse boot guard");
+    assert_eq!(guard["pending_version"], "0.3.1");
+    assert_eq!(guard["current_version"], "0.4.0-preview.1");
+    assert_eq!(guard["pending_lang"], lang);
+    assert_eq!(guard["pending_prev_sha256"], helper_hash);
+    let status: serde_json::Value = serde_json::from_slice(
+        &fs::read(auto_home.join("updater").join("status.json")).expect("read auto status"),
+    )
+    .expect("parse auto status");
+    assert_eq!(status["track"], "stable");
+    assert_eq!(status["status"], "ready_switch");
+    assert_eq!(status["detail"], "0.3.1");
+
+    // Equal version stays up to date even with an explicit channel mismatch.
+    let equal_dir = root.join("preview-equal");
+    fs::create_dir_all(&equal_dir).unwrap();
+    let equal_exe = equal_dir.join("Weir.exe");
+    fs::copy(&helper, &equal_exe).expect("copy equal helper");
+    let equal_home = root.join("preview-equal-home");
+    let equal_line = run_helper_with_current_track(
+        &equal_exe,
+        &equal_home,
+        &stable_feed,
+        &pubkey_path,
+        "0.3.1",
+        "stable",
+        "notify",
+        Some("nightly"),
+    );
+    assert_eq!(
+        equal_line, "check 1: UP_TO_DATE latest=0.3.1",
+        "equal version must remain up to date across channels"
+    );
+    assert_eq!(
+        fs::read(&equal_exe).expect("equal exe remains"),
+        helper_bytes
+    );
+
     let _ = fs::remove_dir_all(&root);
 }
