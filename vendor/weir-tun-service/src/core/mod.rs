@@ -20,8 +20,11 @@ pub use paths::{
 #[cfg(feature = "standalone")]
 pub use paths::{prepare_core_install_directory, prepare_service_install_directory};
 
-#[cfg(all(feature = "standalone", windows))]
-mod ace_security;
+#[cfg(all(
+    windows,
+    any(feature = "standalone", feature = "client", feature = "test")
+))]
+pub(crate) mod ace_security;
 #[cfg(feature = "standalone")]
 mod atomic_file;
 #[cfg(feature = "standalone")]

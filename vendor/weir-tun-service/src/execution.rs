@@ -481,20 +481,33 @@ fn validate_coordination_directory(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
+fn sid_text_is_trusted_for_coordination(sid: &str, allow_test_owner_or_rights: bool) -> bool {
+    if sid.eq_ignore_ascii_case("S-1-5-18") || sid.eq_ignore_ascii_case("S-1-5-32-544") {
+        return true;
+    }
+    if !allow_test_owner_or_rights {
+        return false;
+    }
+    if sid.eq_ignore_ascii_case("S-1-3-4") {
+        return true;
+    }
+    match current_user_sid_string() {
+        Ok(current) => sid.eq_ignore_ascii_case(&current),
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
 fn validate_coordination_security(handle: *mut std::ffi::c_void, label: &str) -> Result<()> {
-    use std::ffi::c_void;
+    use crate::core::ace_security::{DaclAceMode, dacl_is_valid, inspect_dacl_aces};
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         Security::{
-            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
-            GetSecurityDescriptorControl, IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION,
-            PSECURITY_DESCRIPTOR, PSID,
+            ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
         },
     };
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
-    const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
     const SE_DACL_PRESENT: u16 = 0x0004;
     const SE_DACL_PROTECTED: u16 = 0x1000;
 
@@ -524,7 +537,7 @@ fn validate_coordination_security(handle: *mut std::ffi::c_void, label: &str) ->
         if !sid_is_trusted_for_coordination(owner, allow_test_owner_or_rights) {
             bail!("{label} is owned by an account other than SYSTEM or Administrators");
         }
-        if dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+        if !dacl_is_valid(dacl) {
             bail!("{label} has no valid DACL");
         }
         let mut control = 0u16;
@@ -535,42 +548,22 @@ fn validate_coordination_security(handle: *mut std::ffi::c_void, label: &str) ->
         {
             bail!("{label} does not have a protected DACL");
         }
-        let ace_count = unsafe { (*dacl).AceCount } as u32;
-        for index in 0..ace_count {
-            let mut ace: *mut c_void = std::ptr::null_mut();
-            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-                bail!("{label} has an unreadable DACL");
-            }
-            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-            if header.AceFlags & INHERIT_ONLY_ACE_FLAG != 0 {
+        let aces =
+            inspect_dacl_aces(dacl).map_err(|reason| anyhow::anyhow!("{label} DACL {reason}"))?;
+        for ace in aces {
+            if ace.inherit_only {
                 continue;
             }
-            match header.AceType {
-                ACCESS_DENIED_ACE_TYPE => continue,
-                ACCESS_ALLOWED_ACE_TYPE => {
-                    let ace_size = usize::from(header.AceSize);
-                    let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-                    if ace_size < sid_offset + 8 {
-                        bail!("{label} DACL contains a truncated ACE");
-                    }
-                    let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                    let sid: PSID = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
-                    let sub_authorities = usize::from(unsafe { *sid.cast::<u8>().add(1) });
-                    let required = 8usize
-                        .checked_add(
-                            4usize
-                                .checked_mul(sub_authorities)
-                                .ok_or_else(|| anyhow::anyhow!("{label} DACL SID is too large"))?,
-                        )
-                        .ok_or_else(|| anyhow::anyhow!("{label} DACL SID is too large"))?;
-                    if ace_size - sid_offset < required || unsafe { IsValidSid(sid) } == 0 {
-                        bail!("{label} DACL contains an invalid SID");
-                    }
-                    if !sid_is_trusted_for_coordination(sid, allow_test_owner_or_rights) {
+            match ace.mode {
+                DaclAceMode::Deny => continue,
+                DaclAceMode::Allow => {
+                    if !sid_text_is_trusted_for_coordination(
+                        &ace.trustee_sid,
+                        allow_test_owner_or_rights,
+                    ) {
                         bail!("{label} DACL grants access to an untrusted principal");
                     }
                 }
-                _ => bail!("{label} DACL carries an ACE type that cannot be verified"),
             }
         }
         Ok(())
@@ -733,14 +726,12 @@ fn open_coordination_file(path: &Path) -> Result<File> {
 #[cfg(windows)]
 pub(super) fn coordination_entry_unavailable(error: &anyhow::Error, path: &Path) -> bool {
     let permission_or_missing = error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| {
-                matches!(
-                    io.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                )
-            })
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            )
+        })
     });
     permission_or_missing
         && matches!(
@@ -961,10 +952,8 @@ mod tests {
     -> Result<()> {
         let root = test_coordination_dir("unavailable-probe")?;
         let path = root.join("core.lock");
-        let denied = anyhow::Error::new(std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied,
-        ))
-        .context("could not open coordination directory");
+        let denied = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .context("could not open coordination directory");
         assert!(coordination_entry_unavailable(&denied, &path));
         assert!(std::fs::write(&path, b"").is_ok());
         assert!(!coordination_entry_unavailable(&denied, &path));

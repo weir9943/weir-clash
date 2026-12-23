@@ -11,16 +11,18 @@ use windows_sys::Win32::{
         WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        ACL,
         Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
             SE_KERNEL_OBJECT,
         },
-        DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl, IsValidAcl, IsValidSid,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     },
     System::Threading::{CreateMutexExW, ReleaseMutex, WaitForSingleObject},
 };
+
+use crate::core::ace_security::{DaclAceMode, dacl_is_valid, inspect_dacl_aces};
 
 #[cfg(not(feature = "test"))]
 pub(super) const NAME: &str = r"Global\weir-tun-service.core-execution";
@@ -30,9 +32,6 @@ pub(super) const NAME: &str = r"Global\weir-tun-service.core-execution-test";
 /// SYNCHRONIZE | MUTEX_MODIFY_STATE plus READ_CONTROL for security review of
 /// an existing mutex object.
 const MUTEX_ACCESS: u32 = 0x0010_0001 | 0x0002_0000;
-const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-const ACCESS_DENIED_ACE_TYPE: u8 = 1;
-const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
 const SE_DACL_PRESENT: u16 = 0x0004;
 const SE_DACL_PROTECTED: u16 = 0x1000;
 
@@ -79,9 +78,7 @@ impl Reservation {
                         // service or core is running. An accessible but
                         // invalid lock file still fails closed inside
                         // open_coordination_file.
-                        Err(error) if super::coordination_entry_unavailable(&error, &path) => {
-                            None
-                        }
+                        Err(error) if super::coordination_entry_unavailable(&error, &path) => None,
                         Err(error) => return Err(error),
                     };
                     Ok(Some((owner, legacy)))
@@ -213,7 +210,8 @@ fn mutex_sddl_for(user_sid: &str) -> Result<String> {
 
 fn mutex_sid_is_trusted(sid: PSID, current_user_sid: &str) -> bool {
     use windows_sys::Win32::Security::{
-        IsWellKnownSid, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
+        IsValidSid, IsWellKnownSid, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
+        WinLocalSystemSid,
     };
     if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
         return false;
@@ -234,11 +232,11 @@ fn is_personal_user_sid_text(sid: &str) -> bool {
             let mut parts = body.split('-');
             parts.next() == Some("21")
                 && parts.count() >= 4
-                && sid
-                    .strip_prefix("S-1-5-21-")
-                    .is_some_and(|rest| rest.split('-').all(|part| {
+                && sid.strip_prefix("S-1-5-21-").is_some_and(|rest| {
+                    rest.split('-').all(|part| {
                         !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-                    }))
+                    })
+                })
         })
 }
 
@@ -248,6 +246,14 @@ fn is_personal_user_sid_text(sid: &str) -> bool {
 fn mutex_sid_is_allowed_in_existing(sid: PSID, current_user_sid: &str) -> bool {
     mutex_sid_is_trusted(sid, current_user_sid)
         || super::sid_to_string(sid).is_some_and(|value| is_personal_user_sid_text(&value))
+}
+
+fn mutex_sid_text_is_allowed_in_existing(sid: &str, current_user_sid: &str) -> bool {
+    sid.eq_ignore_ascii_case("S-1-5-18")
+        || sid.eq_ignore_ascii_case("S-1-5-32-544")
+        || sid.eq_ignore_ascii_case("S-1-3-4")
+        || sid.eq_ignore_ascii_case(current_user_sid)
+        || is_personal_user_sid_text(sid)
 }
 
 fn validate_existing_mutex(handle: &OwnedHandle, name: &str, current_user_sid: &str) -> Result<()> {
@@ -272,109 +278,52 @@ fn validate_existing_mutex(handle: &OwnedHandle, name: &str, current_user_sid: &
         }
         bail!("failed to inspect existing core execution mutex {name:?}: Windows error {status}");
     }
-    let outcome = (|| -> Result<()> {
-        if !mutex_sid_is_allowed_in_existing(owner, current_user_sid) {
-            bail!("existing core execution mutex {name:?} is owned by an untrusted account");
+    let outcome =
+        validate_mutex_security_descriptor(descriptor, owner, dacl, name, current_user_sid);
+    unsafe { LocalFree(descriptor) };
+    outcome
+}
+
+fn validate_mutex_security_descriptor(
+    descriptor: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+    dacl: *mut ACL,
+    name: &str,
+    current_user_sid: &str,
+) -> Result<()> {
+    if !mutex_sid_is_allowed_in_existing(owner, current_user_sid) {
+        bail!("existing core execution mutex {name:?} is owned by an untrusted account");
+    }
+    if !dacl_is_valid(dacl) {
+        bail!("existing core execution mutex {name:?} has no valid DACL");
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
+        || control & SE_DACL_PROTECTED == 0
+        || control & SE_DACL_PRESENT == 0
+    {
+        bail!("existing core execution mutex {name:?} does not have a protected DACL");
+    }
+    let aces = inspect_dacl_aces(dacl).map_err(|reason| {
+        anyhow::anyhow!("existing core execution mutex {name:?} DACL {reason}")
+    })?;
+    for ace in aces {
+        if ace.inherit_only {
+            continue;
         }
-        if dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
-            bail!("existing core execution mutex {name:?} has no valid DACL");
-        }
-        let mut control = 0u16;
-        let mut revision = 0u32;
-        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
-            || control & SE_DACL_PROTECTED == 0
-            || control & SE_DACL_PRESENT == 0
-        {
-            bail!("existing core execution mutex {name:?} does not have a protected DACL");
-        }
-        let acl = unsafe { std::ptr::read_unaligned(dacl) };
-        let acl_size = usize::from(acl.AclSize);
-        let acl_start = dacl.addr();
-        let acl_data_start = acl_start
-            .checked_add(std::mem::size_of::<ACL>())
-            .ok_or_else(|| {
-                anyhow::anyhow!("existing core execution mutex DACL bounds are invalid")
-            })?;
-        let acl_end = acl_start.checked_add(acl_size).ok_or_else(|| {
-            anyhow::anyhow!("existing core execution mutex DACL bounds are invalid")
-        })?;
-        if acl_size < std::mem::size_of::<ACL>() || acl_end < acl_data_start {
-            bail!("existing core execution mutex {name:?} has a truncated DACL");
-        }
-        let ace_count = u32::from(acl.AceCount);
-        for index in 0..ace_count {
-            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
-            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-                bail!("existing core execution mutex {name:?} has an unreadable DACL");
-            }
-            let ace_start = ace.addr();
-            let header_end = ace_start
-                .checked_add(std::mem::size_of::<ACE_HEADER>())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("existing core execution mutex DACL ACE bounds are invalid")
-                })?;
-            if ace_start < acl_data_start || header_end > acl_end {
-                bail!(
-                    "existing core execution mutex {name:?} DACL contains an out-of-bounds ACE"
-                );
-            }
-            let header = unsafe { std::ptr::read_unaligned(ace.cast::<ACE_HEADER>()) };
-            let ace_size = usize::from(header.AceSize);
-            let ace_end = ace_start.checked_add(ace_size).ok_or_else(|| {
-                anyhow::anyhow!("existing core execution mutex DACL ACE bounds are invalid")
-            })?;
-            if ace_size < std::mem::size_of::<ACE_HEADER>() || ace_end > acl_end {
-                bail!(
-                    "existing core execution mutex {name:?} DACL contains an ACE with an invalid size"
-                );
-            }
-            if header.AceFlags & INHERIT_ONLY_ACE_FLAG != 0 {
-                continue;
-            }
-            match header.AceType {
-                ACCESS_DENIED_ACE_TYPE => continue,
-                ACCESS_ALLOWED_ACE_TYPE => {
-                    let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-                    if ace_size < sid_offset + 8 {
-                        bail!(
-                            "existing core execution mutex {name:?} DACL contains a truncated ACE"
-                        );
-                    }
-                    // The SID tail extends past the fixed ACCESS_ALLOWED_ACE prefix,
-                    // so derive it from validated raw ACE bytes instead of a Rust reference.
-                    let sid: PSID = unsafe { ace.cast::<u8>().add(sid_offset) }
-                        .cast::<std::ffi::c_void>();
-                    let sub_authorities =
-                        usize::from(unsafe { std::ptr::read(sid.cast::<u8>().add(1)) });
-                    let required = 8usize
-                        .checked_add(4usize.checked_mul(sub_authorities).ok_or_else(|| {
-                            anyhow::anyhow!("existing core execution mutex DACL SID is too large")
-                        })?)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("existing core execution mutex DACL SID is too large")
-                        })?;
-                    if ace_size - sid_offset < required || unsafe { IsValidSid(sid) } == 0 {
-                        bail!(
-                            "existing core execution mutex {name:?} DACL contains an invalid SID"
-                        );
-                    }
-                    if !mutex_sid_is_allowed_in_existing(sid, current_user_sid) {
-                        bail!(
-                            "existing core execution mutex {name:?} DACL grants access to an untrusted principal"
-                        );
-                    }
-                }
-                _ => {
+        match ace.mode {
+            DaclAceMode::Deny => continue,
+            DaclAceMode::Allow => {
+                if !mutex_sid_text_is_allowed_in_existing(&ace.trustee_sid, current_user_sid) {
                     bail!(
-                        "existing core execution mutex {name:?} DACL carries an ACE type that cannot be verified"
+                        "existing core execution mutex {name:?} DACL grants access to an untrusted principal"
                     );
                 }
             }
         }
-        Ok(())
-    })();
-    unsafe { LocalFree(descriptor) };
-    outcome
+    }
+    Ok(())
 }
 
 struct LocalDescriptor(*mut std::ffi::c_void);
@@ -467,5 +416,72 @@ mod tests {
         assert!(!is_personal_user_sid_text("S-1-1-0"));
         assert!(!is_personal_user_sid_text("S-1-5-21-1-2-3-1001;D"));
         assert!(!mutex_sid_is_allowed_in_existing(sid("S-1-1-0").0, current));
+    }
+
+    fn descriptor_parts(sddl: &str) -> (LocalDescriptor, PSID, *mut ACL) {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
+
+        let descriptor = LocalDescriptor::from_sddl(sddl).expect("build descriptor");
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut owner_defaulted = 0;
+        assert_ne!(
+            unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut owner_defaulted) },
+            0
+        );
+        let mut dacl_present = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted = 0;
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(
+                    descriptor.0,
+                    &mut dacl_present,
+                    &mut dacl,
+                    &mut dacl_defaulted,
+                )
+            },
+            0
+        );
+        assert_ne!(dacl_present, 0);
+        assert!(!owner.is_null());
+        assert!(!dacl.is_null());
+        (descriptor, owner, dacl)
+    }
+
+    #[test]
+    fn mutex_descriptor_validation_preserves_owner_protection_and_principal_whitelist() {
+        let current = "S-1-5-21-1-2-3-1001";
+        let accepted = [
+            "O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;RC;;;OW)(A;;0x00100001;;;S-1-5-21-1-2-3-1001)",
+            "O:SYD:P(A;;GA;;;SY)(A;;0x00100001;;;S-1-5-21-9-8-7-1002)",
+            "O:SYD:P(A;IO;FA;;;WD)(D;;FA;;;WD)(A;;FA;;;SY)",
+        ];
+        for sddl in accepted {
+            let (descriptor, owner, dacl) = descriptor_parts(sddl);
+            validate_mutex_security_descriptor(descriptor.0, owner, dacl, "test mutex", current)
+                .unwrap_or_else(|error| panic!("expected accepted DACL {sddl}: {error:#}"));
+        }
+        let rejected = [
+            ("O:SYD:(A;;GA;;;SY)", "protected DACL"),
+            ("O:SYD:P(A;;GA;;;SY)(A;;GA;;;WD)", "untrusted principal"),
+            ("O:SYD:P(A;;GA;;;SY)(A;;GA;;;AU)", "untrusted principal"),
+            ("O:SYD:P(A;;GA;;;SY)(A;;GA;;;BU)", "untrusted principal"),
+            ("O:WDD:P(A;;GA;;;SY)", "untrusted account"),
+        ];
+        for (sddl, expected) in rejected {
+            let (descriptor, owner, dacl) = descriptor_parts(sddl);
+            let error = validate_mutex_security_descriptor(
+                descriptor.0,
+                owner,
+                dacl,
+                "test mutex",
+                current,
+            )
+            .expect_err("expected rejected DACL");
+            assert!(
+                format!("{error:#}").contains(expected),
+                "DACL {sddl} expected {expected:?}, got {error:#}"
+            );
+        }
     }
 }
