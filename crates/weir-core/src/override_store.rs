@@ -388,16 +388,8 @@ fn collect_warnings(
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let staged = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&staged, bytes).map_err(|err| format!("cannot stage {}: {err}", path.display()))?;
-    if let Err(err) = fs::rename(&staged, path) {
-        let _ = fs::remove_file(&staged);
-        return Err(format!(
-            "atomic replace failed for {}: {err}",
-            path.display()
-        ));
-    }
-    Ok(())
+    weir_contract::write_bytes_atomic(path, bytes)
+        .map_err(|err| format!("atomic replace failed for {}: {err}", path.display()))
 }
 
 /// Core transactional apply of a full override document value.

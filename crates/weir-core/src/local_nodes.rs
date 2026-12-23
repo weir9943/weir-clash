@@ -44,10 +44,12 @@ pub fn prepare_import(paths: &RuntimePaths, raw: &str) -> Result<PreparedLocalNo
 }
 
 pub fn load_nodes(home: &Path) -> Vec<Value> {
-    let Ok(bytes) = fs::read(home.join(parser::LOCAL_NODES_STORE_FILE)) else {
+    let path = home.join(parser::LOCAL_NODES_STORE_FILE);
+    let Ok(bytes) = fs::read(&path) else {
         return Vec::new();
     };
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        let _ = weir_contract::backup_corrupt_bytes(&path, &bytes);
         return Vec::new();
     };
     match value {
@@ -61,17 +63,16 @@ pub fn load_nodes(home: &Path) -> Vec<Value> {
 }
 
 pub fn save_nodes(home: &Path, nodes: &[Value]) -> Result<(), String> {
-    fs::create_dir_all(home).map_err(|err| err.to_string())?;
     let path = home.join(parser::LOCAL_NODES_STORE_FILE);
-    let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_vec_pretty(&json!({
         "version": 1,
         "nodes": nodes,
     }))
     .map_err(|err| err.to_string())?;
-    fs::write(&tmp, body).map_err(|err| err.to_string())?;
-    let _ = crate::tun::protect_private_file(&tmp);
-    fs::rename(&tmp, &path).map_err(|err| err.to_string())?;
+    weir_contract::write_bytes_atomic_with(&path, &body, |staged| {
+        let _ = crate::tun::protect_private_file(staged);
+    })
+    .map_err(|err| err.to_string())?;
     let _ = crate::tun::protect_private_file(&path);
     Ok(())
 }

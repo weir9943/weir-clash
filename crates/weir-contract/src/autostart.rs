@@ -946,6 +946,7 @@ mod tests {
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(xml.contains("<Command>C:\\Apps\\Weir\\Weir.exe</Command>"));
         assert!(xml.contains("<Arguments>--autostart</Arguments>"));
+        assert!(xml.contains("<WorkingDirectory>C:\\Apps\\Weir</WorkingDirectory>"));
         assert!(xml.contains("<URI>\\WeirAutoStart</URI>"));
         assert_eq!(
             extract_task_command(&xml).as_deref(),
@@ -957,6 +958,7 @@ mod tests {
     fn task_xml_escapes_xml_metacharacters() {
         let xml = task_xml(&exe(r"C:\A&B\Weir<1>\Weir.exe"), "S-1-5-21-0-0-0-1001").expect("xml");
         assert!(xml.contains("<Command>C:\\A&amp;B\\Weir&lt;1&gt;\\Weir.exe</Command>"));
+        assert!(xml.contains("<WorkingDirectory>C:\\A&amp;B\\Weir&lt;1&gt;</WorkingDirectory>"));
         assert_eq!(
             extract_task_command(&xml).as_deref(),
             Some(r"C:\A&B\Weir<1>\Weir.exe")

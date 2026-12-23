@@ -145,10 +145,8 @@ struct Manifest {
 impl Manifest {
     fn save(&mut self, path: &Path) -> Result<(), String> {
         self.updated_at = now();
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        weir_contract::write_bytes_atomic(path, &bytes).map_err(|e| e.to_string())
     }
 }
 
@@ -527,23 +525,9 @@ fn write_private_control_info(path: &Path, info: &ControlInfo) -> std::io::Resul
 }
 
 fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("file");
-    let tmp = path.with_file_name(format!("{name}.tmp-{}", std::process::id()));
-    if let Err(err) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    let _ = crate::tun::protect_private_file(&tmp);
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
+    weir_contract::write_bytes_atomic_with(path, bytes, |staged| {
+        let _ = crate::tun::protect_private_file(staged);
+    })?;
     let _ = crate::tun::protect_private_file(path);
     Ok(())
 }
@@ -584,6 +568,8 @@ impl Supervisor {
             .filter(|value| is_lower_hex_64(value))
             .unwrap_or_else(random_secret_hex);
         let (worker_tx, worker_rx) = channel();
+        let subscriptions = SubscriptionManager::new(&paths);
+        let profile_recovery = recover_active_profile(&paths, &subscriptions);
         let profile_path = paths
             .active_profile()
             .map(|p| p.display().to_string())
@@ -601,7 +587,6 @@ impl Supervisor {
         let initial_mode = saved_mode_or_rule(saved_mode_text.as_deref()).to_string();
         let scm = tun::scm_state();
         let tun_alignment = tun::probe_alignment(scm.installed, scm.running);
-        let subscriptions = SubscriptionManager::new(&paths);
         let initial_mixed_port =
             crate::override_store::effective_mixed_port(&paths).unwrap_or(runtime.mixed_port);
         let mut sup = Self {
@@ -675,6 +660,9 @@ impl Supervisor {
             child_job: None,
         };
         sup.log("supervisor bootstrap begin");
+        if let Some(detail) = profile_recovery {
+            sup.log(detail);
+        }
         let _ = persist_private_token(&sup.paths.run.join("ui.token"), &sup.ui_token);
 
         // Dead-man self-heal: a previous abnormal exit may have left the OS
@@ -2444,26 +2432,19 @@ impl Supervisor {
         // Rotate override.json.bak before the atomic replace so every applied
         // patch can be rolled back with `weir override rollback`.
         let backup_path = crate::override_store::backup_path(&self.paths);
-        let backup_staged = backup_path.with_extension(format!("bak.tmp-{}", std::process::id()));
-        if fs::write(&backup_staged, current_raw.as_bytes()).is_ok()
-            && fs::rename(&backup_staged, &backup_path).is_err()
+        let _ = weir_contract::write_bytes_atomic(&backup_path, current_raw.as_bytes());
+        if let Err(err) =
+            weir_contract::write_bytes_atomic(&self.paths.override_json, candidate_text.as_bytes())
         {
-            let _ = fs::remove_file(&backup_staged);
-        }
-        let staged = self.paths.override_json.with_extension("json.tmp-agent");
-        if let Err(err) = fs::write(&staged, candidate_text.as_bytes()) {
-            return RpcResponse::err(id, "INTERNAL", format!("cannot stage override: {err}"));
-        }
-        if let Err(err) = fs::rename(&staged, &self.paths.override_json) {
-            let _ = fs::remove_file(&staged);
             return RpcResponse::err(id, "INTERNAL", format!("cannot replace override: {err}"));
         }
         self.revalidate_config(true, true);
         if !self.config.verified {
             let failure = self.config.error.clone();
-            let restore_staged = self.paths.override_json.with_extension("json.tmp-restore");
-            let _ = fs::write(&restore_staged, &current_raw);
-            let _ = fs::rename(&restore_staged, &self.paths.override_json);
+            let _ = weir_contract::write_bytes_atomic(
+                &self.paths.override_json,
+                current_raw.as_bytes(),
+            );
             self.revalidate_config(true, true);
             let message = failure
                 .as_ref()
@@ -3916,23 +3897,9 @@ impl Supervisor {
         let previous = fs::read(&profile_path).ok();
         let previous_last_good = fs::read(&self.paths.last_good_config).ok();
         let stage_profile = |bytes: &[u8], message: &str| -> Result<(), String> {
-            let staged = self
-                .paths
-                .run
-                .join(format!("profile.yaml.tmp-{}", std::process::id()));
-            if let Err(err) = fs::write(&staged, bytes) {
-                let _ = fs::remove_file(&staged);
-                return Err(format!(
-                    weir_text!("无法暂存新配置：{}", "Cannot stage the new profile: {}"),
-                    err
-                ));
-            }
-            let _ = crate::tun::protect_private_file(&staged);
-            if let Err(err) = fs::rename(&staged, &profile_path) {
-                let _ = fs::remove_file(&staged);
+            if let Err(err) = write_private_bytes_atomic(&profile_path, bytes) {
                 return Err(format!("{}{}", message, err));
             }
-            let _ = crate::tun::protect_private_file(&profile_path);
             Ok(())
         };
         let stage_error = weir_text!(
@@ -4427,18 +4394,77 @@ impl Drop for Supervisor {
     }
 }
 
-fn save_runtime_config(paths: &RuntimePaths, cfg: &RuntimeConfig) -> Result<(), String> {
-    let tmp = paths.runtime_file.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+fn profile_text_is_object(text: &str) -> bool {
+    !text.trim().is_empty()
+        && serde_yaml::from_str::<serde_yaml::Value>(text)
+            .ok()
+            .is_some_and(|value| value.is_mapping())
+}
+
+fn recover_active_profile(
+    paths: &RuntimePaths,
+    subscriptions: &SubscriptionManager,
+) -> Option<String> {
+    if let Some(path) = paths.active_profile()
+        && let Ok(text) = fs::read_to_string(&path)
+        && profile_text_is_object(&text)
     {
-        let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+        return None;
     }
-    let _ = crate::tun::protect_private_file(&tmp);
-    fs::rename(&tmp, &paths.runtime_file).map_err(|e| e.to_string())?;
-    let _ = crate::tun::protect_private_file(&paths.runtime_file);
-    Ok(())
+    let source = subscriptions
+        .last_good_for_active()
+        .map(|(_, yaml)| yaml)
+        .or_else(|| subscriptions.any_saved_yaml().map(|(_, yaml)| yaml))
+        .or_else(|| fs::read_to_string(&paths.profile_json).ok())
+        .or_else(|| fs::read_to_string(paths.run.join("last-good-subscription.yaml")).ok());
+    let source = source?;
+    if !profile_text_is_object(&source) {
+        return None;
+    }
+    if let Some(path) = paths.active_profile()
+        && let Ok(bytes) = fs::read(&path)
+    {
+        let _ = weir_contract::backup_corrupt_bytes(&path, &bytes);
+    }
+    match write_private_bytes_atomic(&paths.profile_yaml, source.as_bytes()) {
+        Ok(()) => Some("recovered profile.yaml from persisted subscription data".to_string()),
+        Err(err) => Some(format!("profile recovery failed: {err}")),
+    }
+}
+
+fn save_runtime_config(paths: &RuntimePaths, cfg: &RuntimeConfig) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    write_private_bytes_atomic(&paths.runtime_file, &bytes).map_err(|e| e.to_string())
+}
+
+fn runtime_ports_free(mixed_port: u16, api_port: u16) -> bool {
+    if mixed_port == 0 || api_port == 0 || mixed_port == api_port {
+        return false;
+    }
+    let Ok(mixed) = TcpListener::bind(("127.0.0.1", mixed_port)) else {
+        return false;
+    };
+    let Ok(api) = TcpListener::bind(("127.0.0.1", api_port)) else {
+        return false;
+    };
+    drop(api);
+    drop(mixed);
+    true
+}
+
+fn existing_core_healthy(cfg: &RuntimeConfig) -> bool {
+    let mixed_ok = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], cfg.mixed_port)),
+        Duration::from_millis(150),
+    )
+    .is_ok();
+    if !mixed_ok {
+        return false;
+    }
+    mihomo_api::get_version(cfg.api_port, &cfg.secret, Duration::from_millis(350))
+        .ok()
+        .and_then(|json| json.get("meta").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 fn load_or_create_runtime(paths: &RuntimePaths) -> Result<RuntimeConfig, String> {
@@ -4449,9 +4475,16 @@ fn load_or_create_runtime(paths: &RuntimePaths) -> Result<RuntimeConfig, String>
         && cfg.mixed_port != cfg.api_port
         && is_lower_hex_64(&cfg.secret)
     {
-        cfg.secret = random_secret_hex();
-        save_runtime_config(paths, &cfg)?;
-        return Ok(cfg);
+        if runtime_ports_free(cfg.mixed_port, cfg.api_port) {
+            cfg.secret = random_secret_hex();
+            save_runtime_config(paths, &cfg)?;
+            return Ok(cfg);
+        }
+        // An active service-hosted core keeps its ports and runtime secret so
+        // bootstrap can adopt it; stale ports held by anything else are replaced.
+        if existing_core_healthy(&cfg) {
+            return Ok(cfg);
+        }
     }
     let mixed_port = pick_free_port()?;
     let mut api_port = pick_free_port()?;
@@ -4470,8 +4503,10 @@ fn load_or_create_runtime(paths: &RuntimePaths) -> Result<RuntimeConfig, String>
 }
 
 fn load_or_bootstrap_manifest(paths: &RuntimePaths) -> Result<Manifest, String> {
-    if let Ok(bytes) = fs::read(&paths.manifest)
-        && let Ok(mut manifest) = serde_json::from_slice::<Manifest>(&bytes)
+    let existing_manifest = fs::read(&paths.manifest).ok();
+    if let Some(bytes) = existing_manifest.as_deref()
+        && let Ok(mut manifest) = serde_json::from_slice::<Manifest>(bytes)
+        && manifest.contract == CONTRACT_VERSION
     {
         if manifest.slots.is_empty() {
             for slot in ["slot-a", "slot-b"] {
@@ -4501,6 +4536,14 @@ fn load_or_bootstrap_manifest(paths: &RuntimePaths) -> Result<Manifest, String> 
         }
         return Ok(manifest);
     }
+    if let Some(bytes) = existing_manifest.as_deref() {
+        let valid_contract = serde_json::from_slice::<Manifest>(bytes)
+            .map(|manifest| manifest.contract == CONTRACT_VERSION)
+            .unwrap_or(false);
+        if !valid_contract {
+            let _ = weir_contract::backup_corrupt_bytes(&paths.manifest, bytes);
+        }
+    }
     let active = if paths.slot_binary_resolved("slot-a").exists() {
         "slot-a"
     } else if paths.slot_binary_resolved("slot-b").exists() {
@@ -4529,13 +4572,8 @@ fn load_or_bootstrap_manifest(paths: &RuntimePaths) -> Result<Manifest, String> 
         slots,
         updated_at: now(),
     };
-    let tmp = paths.manifest.with_extension("json.tmp");
-    fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &paths.manifest).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    weir_contract::write_bytes_atomic(&paths.manifest, &bytes).map_err(|e| e.to_string())?;
     Ok(manifest)
 }
 
@@ -5514,17 +5552,24 @@ mod tests {
                 .unwrap_or(0)
         ));
         let mut sup = build_stress_supervisor(&home, 1, 1);
-        let child = Command::new("cmd")
+        let mut child = Command::new("cmd")
             .args(["/C", "exit", "0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn dummy child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().expect("poll dummy child").is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "dummy child did not exit in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         sup.child = Some(child);
         sup.core_running = true;
         sup.healthy = true;
-        std::thread::sleep(Duration::from_millis(150));
         sup.check_core_watchdog();
         assert!(!sup.core_running);
         assert!(!sup.healthy);
@@ -5542,6 +5587,134 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ))
+    }
+
+    #[test]
+    fn stale_runtime_ports_are_replaced_when_occupied_after_reboot() {
+        let home = unique_test_home("runtime-stale-ports");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let occupied_mixed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied_api = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let old_mixed = occupied_mixed.local_addr().unwrap().port();
+        let old_api = occupied_api.local_addr().unwrap().port();
+        let stale = RuntimeConfig {
+            mixed_port: old_mixed,
+            api_port: old_api,
+            secret: "a".repeat(64),
+        };
+        fs::write(&paths.runtime_file, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let fresh = load_or_create_runtime(&paths).expect("runtime recovery");
+        assert_ne!(fresh.mixed_port, old_mixed);
+        assert_ne!(fresh.api_port, old_api);
+        assert_ne!(fresh.mixed_port, fresh.api_port);
+        assert!(runtime_ports_free(fresh.mixed_port, fresh.api_port));
+        let persisted: RuntimeConfig =
+            serde_json::from_slice(&fs::read(&paths.runtime_file).unwrap()).unwrap();
+        assert_eq!(persisted.mixed_port, fresh.mixed_port);
+        assert_eq!(persisted.api_port, fresh.api_port);
+        drop(occupied_mixed);
+        drop(occupied_api);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn profile_recovery_restores_from_saved_subscription_when_profile_is_corrupt() {
+        let home = unique_test_home("profile-recovery");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let saved_dir = home.join("subscriptions");
+        fs::create_dir_all(&saved_dir).unwrap();
+        let yaml = "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        fs::write(saved_dir.join("sub_a.yaml"), yaml).unwrap();
+        fs::write(
+            home.join("subscriptions.json"),
+            br#"{"version":1,"active_id":"sub_a","entries":[{"id":"sub_a","name":"A","url":"https://sub.example.test/a"}]}"#,
+        )
+        .unwrap();
+        fs::write(&paths.profile_yaml, b"{truncated").unwrap();
+        let subscriptions = SubscriptionManager::new(&paths);
+        assert_eq!(subscriptions.active_id(), "sub_a");
+        assert!(recover_active_profile(&paths, &subscriptions).is_some());
+        assert_eq!(fs::read_to_string(&paths.profile_yaml).unwrap(), yaml);
+        assert_eq!(
+            fs::read(home.join("profile.yaml.corrupt")).unwrap(),
+            b"{truncated"
+        );
+        assert!(recover_active_profile(&paths, &subscriptions).is_none());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cold_start_keeps_intact_profile_after_stale_control_runtime_and_metadata_damage() {
+        let home = unique_test_home("cold-start-recovery");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let yaml = "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        fs::write(&paths.profile_yaml, yaml).unwrap();
+        fs::write(
+            home.join("settings.json"),
+            br#"{"dark":true,"onboarding_skipped":true}"#,
+        )
+        .unwrap();
+        let saved_dir = home.join("subscriptions");
+        fs::create_dir_all(&saved_dir).unwrap();
+        fs::write(saved_dir.join("sub_a.yaml"), yaml).unwrap();
+        fs::write(home.join("subscriptions.json"), b"{truncated").unwrap();
+        fs::write(&paths.manifest, b"{truncated").unwrap();
+        let stale_control = ControlInfo {
+            contract: CONTRACT_VERSION,
+            port: 47811,
+            token: "b".repeat(64),
+            pid: std::process::id(),
+            exe_path: r"C:\Old\Weir\bin\weir.exe".to_string(),
+        };
+        fs::write(
+            &paths.control_file,
+            serde_json::to_vec(&stale_control).unwrap(),
+        )
+        .unwrap();
+        assert!(cleanup_stale_control_file(&paths.control_file));
+        assert!(!paths.control_file.exists());
+
+        let occupied_mixed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied_api = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let old_mixed = occupied_mixed.local_addr().unwrap().port();
+        let old_api = occupied_api.local_addr().unwrap().port();
+        fs::write(
+            &paths.runtime_file,
+            serde_json::json!({
+                "mixed_port": old_mixed,
+                "api_port": old_api,
+                "secret": "c".repeat(64),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = load_or_create_runtime(&paths).expect("fresh runtime ports");
+        assert_ne!(runtime.mixed_port, old_mixed);
+        assert_ne!(runtime.api_port, old_api);
+        let manifest = load_or_bootstrap_manifest(&paths).expect("rebuilt manifest");
+        assert_eq!(manifest.contract, CONTRACT_VERSION);
+        assert_eq!(
+            fs::read(home.join("manifest.json.corrupt")).unwrap(),
+            b"{truncated"
+        );
+        let subscriptions = SubscriptionManager::new(&paths);
+        let snapshot = subscriptions.snapshot();
+        assert!(snapshot.has_profile);
+        assert_eq!(subscriptions.active_id(), "sub_a");
+        assert_eq!(snapshot.entries.len(), 1);
+        assert!(snapshot.entries[0].has_saved);
+        assert!(recover_active_profile(&paths, &subscriptions).is_none());
+        assert_eq!(fs::read_to_string(&paths.profile_yaml).unwrap(), yaml);
+        let settings: Value =
+            serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["dark"], true);
+        assert_eq!(settings["onboarding_skipped"], true);
+        drop(occupied_mixed);
+        drop(occupied_api);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

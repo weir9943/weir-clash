@@ -54,7 +54,9 @@ pub fn read_map(home: &Path) -> Result<Map<String, Value>, SettingsError> {
         }
     };
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Map::new());
+        return Err(SettingsError::rejected(
+            "runtime/settings.json is empty or truncated",
+        ));
     }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(map),
@@ -74,18 +76,10 @@ pub fn read_map_or_empty(home: &Path) -> Map<String, Value> {
 }
 
 pub fn atomic_write_json(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("cannot create directory: {err}"))?;
-    }
-    let staged = path.with_extension(format!("json.tmp-{}", std::process::id()));
     let mut text = serde_json::to_string_pretty(value).map_err(|err| err.to_string())?;
     text.push('\n');
-    fs::write(&staged, text.as_bytes()).map_err(|err| format!("cannot stage file: {err}"))?;
-    if let Err(err) = fs::rename(&staged, path) {
-        let _ = fs::remove_file(&staged);
-        return Err(format!("atomic replace failed: {err}"));
-    }
-    Ok(())
+    weir_contract::write_bytes_atomic(path, text.as_bytes())
+        .map_err(|err| format!("atomic replace failed: {err}"))
 }
 
 fn build_default_update_channel() -> &'static str {
@@ -414,6 +408,19 @@ mod tests {
         assert_eq!(speed.concurrency, 10);
         assert_eq!(speed.timeout_ms, 4_500);
         assert_eq!(speed.url, None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn empty_settings_is_treated_as_corrupt_and_left_untouched() {
+        let home = temp_home("empty");
+        fs::write(settings_path(&home), b"  \r\n").unwrap();
+        assert_eq!(
+            get(&home, "log_level").unwrap_err().code,
+            "SETTINGS_REJECTED"
+        );
+        assert!(set_cli(&home, "log_level", "info").is_err());
+        assert_eq!(fs::read(settings_path(&home)).unwrap(), b"  \r\n");
         let _ = fs::remove_dir_all(&home);
     }
 

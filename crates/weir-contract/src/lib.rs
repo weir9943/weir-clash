@@ -207,13 +207,17 @@ pub fn is_portable_root(root: &Path) -> bool {
     root.join(PORTABLE_MARKER).is_file()
 }
 
+fn has_runtime_anchor(root: &Path) -> bool {
+    is_portable_root(root) || root.join(RUNTIME_DIR_NAME).is_dir()
+}
+
 /// Pure resolver used by `resolve_home` and unit tests. A marked portable tree
 /// always resolves to its own sibling `runtime/` and never follows an inherited
 /// environment override or a public user directory.
 pub fn resolve_home_from(exe: Option<&Path>, env_home: Option<&str>) -> PathBuf {
     let portable = exe
         .and_then(app_root_for)
-        .is_some_and(|root| is_portable_root(&root));
+        .is_some_and(|root| has_runtime_anchor(&root));
     resolve_home_from_parts(exe, env_home, portable)
 }
 
@@ -224,7 +228,7 @@ pub fn resolve_home_from_parts(
 ) -> PathBuf {
     if let Some(exe) = exe
         && let Some(root) = app_root_for(exe)
-        && (portable_marker || is_portable_root(&root))
+        && (portable_marker || has_runtime_anchor(&root))
     {
         return root.join(RUNTIME_DIR_NAME);
     }
@@ -259,6 +263,66 @@ pub fn resolve_home() -> PathBuf {
     let exe = std::env::current_exe().ok();
     let env_home = std::env::var("WEIR_HOME").ok();
     resolve_home_from(exe.as_deref(), env_home.as_deref())
+}
+
+fn atomic_temp_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("weir");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    path.with_file_name(format!(".{name}.tmp-{}-{nonce}", std::process::id()))
+}
+
+/// Writes bytes through a sibling temp file, flushes it to disk, then replaces
+/// the destination with a single rename. `before_rename` may tighten ACLs on
+/// the staged file before it becomes visible at the final path.
+pub fn write_bytes_atomic_with<F>(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce(&Path),
+{
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = atomic_temp_path(path);
+    let outcome = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        before_rename(&tmp);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_atomic_with(path, bytes, |_| {})
+}
+
+/// Preserves the first corrupt copy of a metadata file beside it without
+/// replacing an earlier backup. Callers decide when recovery should proceed.
+pub fn backup_corrupt_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<Option<PathBuf>> {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return Ok(None);
+    };
+    let backup = path.with_file_name(format!("{name}.corrupt"));
+    if backup.exists() {
+        return Ok(Some(backup));
+    }
+    write_bytes_atomic(&backup, bytes)?;
+    Ok(Some(backup))
 }
 
 #[derive(Clone, Debug)]
@@ -1233,6 +1297,44 @@ mod tests {
         );
         assert_eq!(super::app_root_for(&bin_exe).unwrap(), root.to_path_buf());
         assert_eq!(super::app_root_for(&ui_exe).unwrap(), root.to_path_buf());
+    }
+
+    #[test]
+    fn existing_sibling_runtime_anchors_unmarked_self_managed_folders() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-home-anchor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = base.join("self-managed-weir");
+        let runtime = root.join("runtime");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let ui_exe = root.join("Weir.exe");
+        let cli_exe = bin.join("weir.exe");
+        let other_home = base.join("other-home");
+        let other_text = other_home.to_string_lossy().to_string();
+        assert!(!root.join(super::PORTABLE_MARKER).exists());
+        for exe in [&ui_exe, &cli_exe] {
+            assert_eq!(
+                super::resolve_home_from(Some(exe), Some(&other_text)),
+                runtime,
+                "an existing sibling runtime/ must win over inherited overrides without .portable"
+            );
+            assert_eq!(
+                super::resolve_home_from_parts(Some(exe), Some(&other_text), false),
+                runtime
+            );
+        }
+        assert_eq!(
+            super::resolve_home_from(Some(&ui_exe), None),
+            super::resolve_home_from(Some(&cli_exe), None)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -178,7 +178,7 @@ fn apply_locked_fields(base: &mut Map<String, Value>, cfg: &PipelineConfig) {
 
 pub fn ensure_default_override(paths: &RuntimePaths) -> std::io::Result<()> {
     if !paths.override_json.exists() && !paths.override_yaml.exists() {
-        fs::write(&paths.override_json, "{\n}\n")?;
+        weir_contract::write_bytes_atomic(&paths.override_json, b"{\n}\n")?;
     }
     Ok(())
 }

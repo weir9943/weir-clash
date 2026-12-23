@@ -171,19 +171,22 @@ impl StoredPrefs {
     }
 
     /// Returns the parsed preferences plus a gentle warning when the file
-    /// exists but cannot be parsed. A broken hand-edited file is never
-    /// overwritten while the warning is present.
+    /// exists but cannot be parsed. A broken hand-edited file is preserved
+    /// before any later save replaces it.
     pub fn load_diag() -> (Self, Option<String>) {
-        let path = prefs_path();
-        match std::fs::read(&path) {
+        Self::load_diag_from(&prefs_path())
+    }
+
+    fn load_diag_from(path: &Path) -> (Self, Option<String>) {
+        match std::fs::read(path) {
             Ok(bytes) => match Self::from_json_bytes(&bytes) {
                 Some(prefs) => (prefs, None),
                 None => (
                     Self::default(),
                     Some(
                         weir_contract::weir_text!(
-                            "runtime\\settings.json 无法解析，当前显示默认值且不会覆盖原文件；修正后重启 Weir 即可生效",
-                            "runtime\\settings.json could not be parsed; defaults are shown and the original file is left untouched until you fix it and restart Weir"
+                            "runtime\\settings.json 无法解析，当前显示默认值；保存前会保留损坏副本，修正后重启 Weir 即可生效",
+                            "runtime\\settings.json could not be parsed; defaults are shown and a corrupt copy is kept before saving; fix it and restart Weir"
                         )
                         .to_string(),
                     ),
@@ -284,28 +287,32 @@ impl StoredPrefs {
     }
 
     /// Atomic save that merges known keys into the existing JSON object so
-    /// unknown or future keys written by other builds are preserved.
+    /// unknown or future keys written by other builds are preserved. A corrupt
+    /// existing file is copied aside before the new settings are staged.
     pub fn save_to(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let mut snapshot = self.clone();
         snapshot.normalize();
-        let mut map = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
+        let existing = std::fs::read(path).ok();
+        let mut map = match existing.as_deref() {
+            Some(bytes) => match serde_json::from_slice::<serde_json::Value>(bytes) {
+                Ok(serde_json::Value::Object(map)) => map,
+                _ => {
+                    let _ = weir_contract::backup_corrupt_bytes(path, bytes);
+                    serde_json::Map::new()
+                }
+            },
+            None => serde_json::Map::new(),
+        };
         if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(&snapshot) {
             for (key, value) in fields {
                 map.insert(key, value);
             }
         }
-        let tmp = path.with_extension("json.tmp");
-        if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(map))
-            && std::fs::write(&tmp, bytes).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, path);
+        let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(map)) else {
+            return;
+        };
+        if let Err(err) = weir_contract::write_bytes_atomic(path, &bytes) {
+            tracing::warn!(target: "weir::prefs", error = %err, "failed to save settings.json");
         }
     }
 }
@@ -583,6 +590,51 @@ mod tests {
         assert_eq!(saved["speed_test_concurrency"], 16);
         assert!(StoredPrefs::from_json_bytes(b"{not json").is_none());
         assert!(StoredPrefs::from_json_bytes(b"[1,2,3]").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_is_reported_preserved_and_backed_up_before_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-prefs-corrupt-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, b"{truncated").unwrap();
+        let (fallback, warning) = super::StoredPrefs::load_diag_from(&path);
+        assert!(warning.is_some(), "corrupt settings must surface a warning");
+        assert!(!fallback.onboarding_skipped);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{truncated",
+            "loading must not rewrite the corrupt file"
+        );
+        let prefs = StoredPrefs {
+            dark: true,
+            onboarding_skipped: true,
+            ..StoredPrefs::default()
+        };
+        prefs.save_to(&path);
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.corrupt")).unwrap(),
+            b"{truncated"
+        );
+        let saved = StoredPrefs::from_json_bytes(&std::fs::read(&path).unwrap())
+            .expect("settings are valid after save");
+        assert!(saved.dark && saved.onboarding_skipped);
+        let (_, warning) = super::StoredPrefs::load_diag_from(&path);
+        assert!(warning.is_none());
+        assert!(
+            !std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|entry| { entry.file_name().to_string_lossy().contains(".tmp-") })
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

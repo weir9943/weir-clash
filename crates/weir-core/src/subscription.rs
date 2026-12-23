@@ -26,6 +26,7 @@ pub const SUBSCRIPTION_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const AUTO_UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const STORE_FILE: &str = "subscriptions.json";
 const SUB_DIR: &str = "subscriptions";
+const RECOVERED_PROFILE_ID: &str = "recovered-profile";
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct StoredSubscription {
@@ -597,6 +598,14 @@ impl SubscriptionManager {
         Some((entry.id.clone(), yaml))
     }
 
+    pub fn any_saved_yaml(&self) -> Option<(String, String)> {
+        self.store.entries.iter().find_map(|entry| {
+            fs::read_to_string(saved_path(&self.paths.home, &entry.id))
+                .ok()
+                .map(|yaml| (entry.id.clone(), yaml))
+        })
+    }
+
     pub fn has_valid_entries(&self) -> bool {
         self.store
             .entries
@@ -671,50 +680,206 @@ fn write_saved(home: &Path, id: &str, yaml: &str) -> std::io::Result<()> {
         ));
     }
     let dir = subscription_dir(home);
-    fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{id}.yaml"));
-    let tmp = dir.join(format!("{id}.yaml.tmp"));
-    fs::write(&tmp, yaml.as_bytes())?;
-    let _ = crate::tun::protect_private_file(&tmp);
-    fs::rename(&tmp, &path)?;
+    weir_contract::write_bytes_atomic_with(&path, yaml.as_bytes(), |staged| {
+        let _ = crate::tun::protect_private_file(staged);
+    })?;
     let _ = crate::tun::protect_private_file(&path);
     Ok(())
 }
 
-fn load_store(home: &Path) -> SubscriptionStore {
-    let mut store = fs::read(store_path(home))
+fn active_profile_bytes(home: &Path) -> Option<Vec<u8>> {
+    for name in ["profile.yaml", "profile.json"] {
+        let path = home.join(name);
+        if path.is_file()
+            && let Ok(bytes) = fs::read(&path)
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn saved_profile_ids(home: &Path) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(subscription_dir(home)) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".yaml") else {
+            continue;
+        };
+        if valid_subscription_id(id) {
+            ids.insert(id.to_string());
+        }
+    }
+    ids
+}
+
+fn recovered_saved_entry(home: &Path, id: &str) -> StoredSubscription {
+    let saved = saved_path(home, id);
+    let total_nodes = fs::read_to_string(&saved)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<SubscriptionStore>(&bytes).ok())
-        .unwrap_or_default();
+        .and_then(|raw| serde_yaml::from_str::<YamlValue>(&raw).ok())
+        .and_then(|doc| {
+            doc.as_mapping()
+                .and_then(|map| map.get(YamlValue::String("proxies".into())))
+                .and_then(YamlValue::as_sequence)
+                .map(|items| items.len() as u32)
+        })
+        .unwrap_or(0);
+    let updated_unix = fs::metadata(&saved)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let updated_at = if updated_unix > 0 {
+        chrono::DateTime::from_timestamp(updated_unix as i64, 0)
+            .map(|time| {
+                time.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    StoredSubscription {
+        id: id.to_string(),
+        name: id.to_string(),
+        url: String::new(),
+        auto_update: false,
+        created_at: updated_at.clone(),
+        updated_at: updated_at.clone(),
+        last_attempt_at: updated_at,
+        last_error: String::new(),
+        last_success_unix: updated_unix,
+        skipped_nodes: 0,
+        total_nodes,
+        usage: SubscriptionUsage::default(),
+    }
+}
+
+fn load_store(home: &Path) -> SubscriptionStore {
+    let path = store_path(home);
+    let mut repaired = false;
+    let mut persist_recovery = true;
+    let mut store = match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<SubscriptionStore>(&bytes) {
+            Ok(store) => store,
+            Err(_) => {
+                let _ = weir_contract::backup_corrupt_bytes(&path, &bytes);
+                repaired = true;
+                SubscriptionStore::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SubscriptionStore::default(),
+        Err(_) => {
+            persist_recovery = false;
+            SubscriptionStore::default()
+        }
+    };
+    let original_len = store.entries.len();
     store
         .entries
         .retain(|entry| valid_subscription_id(&entry.id));
+    if store.entries.len() != original_len {
+        repaired = true;
+    }
+    let mut seen = BTreeSet::new();
+    let before_dedupe = store.entries.len();
+    store.entries.retain(|entry| seen.insert(entry.id.clone()));
+    if store.entries.len() != before_dedupe {
+        repaired = true;
+    }
+    for id in saved_profile_ids(home) {
+        if !store.entries.iter().any(|entry| entry.id == id) {
+            store.entries.push(recovered_saved_entry(home, &id));
+            repaired = true;
+        }
+    }
+    if store.entries.is_empty() {
+        if let Some(bytes) = active_profile_bytes(home)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && write_saved(home, RECOVERED_PROFILE_ID, text).is_ok()
+        {
+            store
+                .entries
+                .push(recovered_saved_entry(home, RECOVERED_PROFILE_ID));
+            store.active_id = RECOVERED_PROFILE_ID.to_string();
+            repaired = true;
+        } else if !store.active_id.is_empty() {
+            store.active_id.clear();
+            repaired = true;
+        }
+    } else {
+        let active_valid = !store.active_id.is_empty()
+            && store
+                .entries
+                .iter()
+                .any(|entry| entry.id == store.active_id && saved_path(home, &entry.id).is_file());
+        if !active_valid {
+            let previous = std::mem::take(&mut store.active_id);
+            let profile_bytes = active_profile_bytes(home);
+            let profile_match = profile_bytes.and_then(|bytes| {
+                store
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        let saved = saved_path(home, &entry.id);
+                        saved.is_file()
+                            && fs::read(&saved).ok().as_deref() == Some(bytes.as_slice())
+                    })
+                    .map(|entry| entry.id.clone())
+            });
+            let chosen = profile_match.or_else(|| {
+                let with_saved: Vec<&StoredSubscription> = store
+                    .entries
+                    .iter()
+                    .filter(|entry| saved_path(home, &entry.id).is_file())
+                    .collect();
+                if with_saved.len() == 1 {
+                    Some(with_saved[0].id.clone())
+                } else {
+                    with_saved.first().map(|entry| entry.id.clone())
+                }
+            });
+            let chosen = chosen.or_else(|| store.entries.first().map(|entry| entry.id.clone()));
+            if let Some(id) = chosen {
+                store.active_id = id;
+            }
+            if store.active_id != previous {
+                repaired = true;
+            }
+        }
+    }
     for entry in &store.entries {
         if !entry.url.is_empty() {
             register_redacted_url(&entry.url);
         }
     }
-    if !store.active_id.is_empty()
-        && !store
-            .entries
-            .iter()
-            .any(|entry| entry.id == store.active_id)
-    {
-        store.active_id.clear();
+    if repaired && persist_recovery {
+        let _ = save_store(home, &store);
     }
     store
 }
 
 fn save_store(home: &Path, store: &SubscriptionStore) -> Result<(), String> {
     let path = store_path(home);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    let _ = crate::tun::protect_private_file(&tmp);
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    weir_contract::write_bytes_atomic_with(&path, &bytes, |staged| {
+        let _ = crate::tun::protect_private_file(staged);
+    })
+    .map_err(|e| e.to_string())?;
     let _ = crate::tun::protect_private_file(&path);
     Ok(())
 }
@@ -2241,6 +2406,84 @@ proxies:
         assert!(store.is_file());
         assert!(!store.with_extension("json.tmp").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_store_recovers_saved_profile_and_backs_up_original() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-recover-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        fs::create_dir_all(subscription_dir(&paths.home)).unwrap();
+        let yaml = "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        fs::write(saved_path(&paths.home, "acl123"), yaml).unwrap();
+        fs::write(&paths.profile_yaml, yaml).unwrap();
+        fs::write(store_path(&paths.home), b"{truncated").unwrap();
+        let manager = SubscriptionManager::new(&paths);
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].id, "acl123");
+        assert!(snapshot.entries[0].active && snapshot.entries[0].has_saved);
+        assert_eq!(snapshot.entries[0].total_nodes, 1);
+        assert_eq!(manager.active_id(), "acl123");
+        assert!(snapshot.has_profile);
+        assert_eq!(
+            fs::read(root.join("subscriptions.json.corrupt")).unwrap(),
+            b"{truncated"
+        );
+        let repaired: SubscriptionStore =
+            serde_json::from_slice(&fs::read(store_path(&paths.home)).unwrap()).unwrap();
+        assert_eq!(repaired.active_id, "acl123");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_store_and_mismatched_active_id_recover_from_profile_state() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-active-repair-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        fs::create_dir_all(subscription_dir(&paths.home)).unwrap();
+        let yaml_a = "proxies:\n  - { name: A, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let yaml_b = "proxies:\n  - { name: B, type: trojan, server: b.example.test, port: 443, password: p }\n";
+        fs::write(saved_path(&paths.home, "sub_a"), yaml_a).unwrap();
+        fs::write(saved_path(&paths.home, "sub_b"), yaml_b).unwrap();
+        fs::write(
+            store_path(&paths.home),
+            r#"{"version":1,"active_id":"missing","entries":[{"id":"sub_a","name":"A","url":"https://sub.example.test/a"},{"id":"sub_b","name":"B","url":"https://sub.example.test/b"}]}"#,
+        )
+        .unwrap();
+        fs::write(&paths.profile_yaml, yaml_b).unwrap();
+        let manager = SubscriptionManager::new(&paths);
+        assert_eq!(manager.active_id(), "sub_b");
+        assert_eq!(manager.snapshot().entries.len(), 2);
+
+        let root2 = std::env::temp_dir().join(format!(
+            "weir-sub-profile-only-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths2 = RuntimePaths::new(&root2);
+        paths2.ensure_dirs().unwrap();
+        fs::write(&paths2.profile_yaml, yaml_a).unwrap();
+        let manager2 = SubscriptionManager::new(&paths2);
+        let snapshot = manager2.snapshot();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].id, RECOVERED_PROFILE_ID);
+        assert!(snapshot.entries[0].active && snapshot.entries[0].has_saved);
+        assert_eq!(manager2.active_id(), RECOVERED_PROFILE_ID);
+        assert_eq!(
+            fs::read(saved_path(&paths2.home, RECOVERED_PROFILE_ID)).unwrap(),
+            yaml_a.as_bytes()
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
     }
 
     #[test]

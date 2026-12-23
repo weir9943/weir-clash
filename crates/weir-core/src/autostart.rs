@@ -62,22 +62,23 @@ fn configured_mode(home: &Path) -> AutostartMode {
 
 fn write_configured_mode(home: &Path, mode: AutostartMode) -> Result<(), String> {
     let path = home.join("settings.json");
-    let mut value: Value = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    let existing = std::fs::read(&path).ok();
+    let mut value: Value = match existing.as_deref() {
+        Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
+            Ok(value) if value.is_object() => value,
+            _ => {
+                let _ = weir_contract::backup_corrupt_bytes(&path, bytes);
+                json!({})
+            }
+        },
+        None => json!({}),
+    };
     if let Some(map) = value.as_object_mut() {
         map.insert("autostart_mode".into(), json!(mode.as_str()));
         map.insert("launch_at_login".into(), json!(mode != AutostartMode::Off));
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(&value).map_err(|err| err.to_string())?;
-    std::fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|err| err.to_string())
+    weir_contract::write_bytes_atomic(&path, &bytes).map_err(|err| err.to_string())
 }
 
 fn status_json(home: &Path, exe: Option<&Path>, backend: &dyn AutostartBackend) -> Value {
