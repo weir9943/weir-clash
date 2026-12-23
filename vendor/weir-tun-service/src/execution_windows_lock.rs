@@ -287,29 +287,65 @@ fn validate_existing_mutex(handle: &OwnedHandle, name: &str, current_user_sid: &
         {
             bail!("existing core execution mutex {name:?} does not have a protected DACL");
         }
-        let ace_count = unsafe { (*dacl).AceCount } as u32;
+        let acl = unsafe { std::ptr::read_unaligned(dacl) };
+        let acl_size = usize::from(acl.AclSize);
+        let acl_start = dacl.addr();
+        let acl_data_start = acl_start
+            .checked_add(std::mem::size_of::<ACL>())
+            .ok_or_else(|| {
+                anyhow::anyhow!("existing core execution mutex DACL bounds are invalid")
+            })?;
+        let acl_end = acl_start.checked_add(acl_size).ok_or_else(|| {
+            anyhow::anyhow!("existing core execution mutex DACL bounds are invalid")
+        })?;
+        if acl_size < std::mem::size_of::<ACL>() || acl_end < acl_data_start {
+            bail!("existing core execution mutex {name:?} has a truncated DACL");
+        }
+        let ace_count = u32::from(acl.AceCount);
         for index in 0..ace_count {
             let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
             if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
                 bail!("existing core execution mutex {name:?} has an unreadable DACL");
             }
-            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            let ace_start = ace.addr();
+            let header_end = ace_start
+                .checked_add(std::mem::size_of::<ACE_HEADER>())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("existing core execution mutex DACL ACE bounds are invalid")
+                })?;
+            if ace_start < acl_data_start || header_end > acl_end {
+                bail!(
+                    "existing core execution mutex {name:?} DACL contains an out-of-bounds ACE"
+                );
+            }
+            let header = unsafe { std::ptr::read_unaligned(ace.cast::<ACE_HEADER>()) };
+            let ace_size = usize::from(header.AceSize);
+            let ace_end = ace_start.checked_add(ace_size).ok_or_else(|| {
+                anyhow::anyhow!("existing core execution mutex DACL ACE bounds are invalid")
+            })?;
+            if ace_size < std::mem::size_of::<ACE_HEADER>() || ace_end > acl_end {
+                bail!(
+                    "existing core execution mutex {name:?} DACL contains an ACE with an invalid size"
+                );
+            }
             if header.AceFlags & INHERIT_ONLY_ACE_FLAG != 0 {
                 continue;
             }
             match header.AceType {
                 ACCESS_DENIED_ACE_TYPE => continue,
                 ACCESS_ALLOWED_ACE_TYPE => {
-                    let ace_size = usize::from(header.AceSize);
                     let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
                     if ace_size < sid_offset + 8 {
                         bail!(
                             "existing core execution mutex {name:?} DACL contains a truncated ACE"
                         );
                     }
-                    let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                    let sid: PSID = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
-                    let sub_authorities = usize::from(unsafe { *sid.cast::<u8>().add(1) });
+                    // The SID tail extends past the fixed ACCESS_ALLOWED_ACE prefix,
+                    // so derive it from validated raw ACE bytes instead of a Rust reference.
+                    let sid: PSID = unsafe { ace.cast::<u8>().add(sid_offset) }
+                        .cast::<std::ffi::c_void>();
+                    let sub_authorities =
+                        usize::from(unsafe { std::ptr::read(sid.cast::<u8>().add(1)) });
                     let required = 8usize
                         .checked_add(4usize.checked_mul(sub_authorities).ok_or_else(|| {
                             anyhow::anyhow!("existing core execution mutex DACL SID is too large")

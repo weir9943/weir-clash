@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
     Icon, IconName, Sizable as _, WindowExt as _, button::Button, button::ButtonVariants as _,
@@ -130,14 +130,26 @@ pub(crate) fn request_update_recheck() {
 
 fn wait_for_update_tick(observed_generation: u64, timeout: Duration) -> u64 {
     let (lock, ready) = update_wake_state();
-    let generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if *generation != observed_generation {
         return *generation;
     }
-    let (generation, _) = ready
-        .wait_timeout(generation, timeout)
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *generation
+    let started = Instant::now();
+    loop {
+        // Wait out spurious or early condvar wakeups until the full timeout
+        // expires or a generation change requests an immediate recheck.
+        let remaining = match timeout.checked_sub(started.elapsed()) {
+            Some(remaining) if !remaining.is_zero() => remaining,
+            _ => return *generation,
+        };
+        let (next, _) = ready
+            .wait_timeout(generation, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        generation = next;
+        if *generation != observed_generation {
+            return *generation;
+        }
+    }
 }
 
 const DEFAULT_UPDATE_START_DELAY_SECS: u64 = 8;

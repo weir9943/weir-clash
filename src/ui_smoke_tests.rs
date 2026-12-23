@@ -246,7 +246,7 @@ mod tests {
         ] {
             assert!(
                 !summary.contains(secret),
-                "redacted summary leaked {secret}"
+                "redacted summary leaked a sensitive node detail value"
             );
         }
         let masked = detail.masked_address();
