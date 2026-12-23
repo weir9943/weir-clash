@@ -801,20 +801,28 @@ jobs:
           PY
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
+          export GIT_TERMINAL_PROMPT=0
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
           remote_url="https://github.com/${GH_REPO}.git"
+          # Run every authenticated git command from the isolated temp directory
+          # so actions/checkout's persisted workspace extraheader cannot add a
+          # second Authorization header alongside the explicit credential below.
           git_auth() {
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" "$@"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+              -c credential.helper= "$@"
           }
-          remote_heads="$(git_auth ls-remote --heads "$remote_url" gh-pages 2>/dev/null)" || {
-            echo "Unable to query gh-pages; skipping release manifest update." >&2
-            exit 0
-          }
-          if [[ -z "$remote_heads" ]]; then
-            echo "gh-pages branch does not exist; skipping release manifest update." >&2
-            exit 0
+          if ! remote_heads="$(git_auth -C "$tmp" ls-remote --heads "$remote_url" gh-pages)"; then
+            echo "Failed to query gh-pages; aborting release manifest update." >&2
+            exit 1
           fi
-          git_auth clone --depth 1 --single-branch --branch gh-pages "$remote_url" "$tmp/gh-pages"
+          if [[ -z "$remote_heads" ]]; then
+            echo "gh-pages branch is missing; aborting release manifest update." >&2
+            exit 1
+          fi
+          if ! git_auth -C "$tmp" clone --depth 1 --single-branch --branch gh-pages "$remote_url" "$tmp/gh-pages"; then
+            echo "Failed to clone gh-pages; aborting release manifest update." >&2
+            exit 1
+          fi
           page_dir="$tmp/gh-pages"
           if [[ -f "$page_dir/release-latest.json" ]] && cmp -s "$manifest_path" "$page_dir/release-latest.json"; then
             echo "gh-pages release-latest.json is already current; skipping commit."
@@ -832,5 +840,8 @@ jobs:
             -c commit.gpgsign=false \
             -c credential.helper= \
             commit -m "Update release manifest for ${WEIR_TAG}"
-          git_auth -C "$page_dir" push origin gh-pages
+          if ! git_auth -C "$page_dir" push origin gh-pages; then
+            echo "Failed to push release manifest to gh-pages; aborting." >&2
+            exit 1
+          fi
           echo "Updated gh-pages release-latest.json for ${WEIR_TAG}."
