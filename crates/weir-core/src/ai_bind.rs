@@ -612,6 +612,25 @@ fn safe_rel_path(rel: &str) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
+fn safe_backup_path(backup_dir: &Path, backup_rel: &str) -> Option<PathBuf> {
+    let rel = safe_rel_path(backup_rel)?;
+    let mut components = rel.components();
+    let first = components.next()?;
+    if !matches!(first, Component::Normal(name) if name == "files") || components.next().is_none() {
+        return None;
+    }
+    let base = std::fs::canonicalize(backup_dir).ok()?;
+    let candidate = backup_dir.join(&rel);
+    if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+        if !canonical.starts_with(&base) {
+            return None;
+        }
+    } else if !candidate.starts_with(backup_dir) {
+        return None;
+    }
+    Some(candidate)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -975,6 +994,20 @@ fn run_unbind(
             ));
         };
         let path = root.join(&rel_path);
+        let validated_backup = match entry.backup.as_deref() {
+            Some(backup_rel) => {
+                Some(safe_backup_path(&backup_dir, backup_rel).ok_or_else(|| {
+                    AgentError::new(
+                        "AI_BIND_FAILED",
+                        format!(
+                            "manifest contains unsafe backup path: {}",
+                            sanitize_external(backup_rel, 80)
+                        ),
+                    )
+                })?)
+            }
+            None => None,
+        };
         let current = std::fs::read(&path).ok();
         let (action, after_bytes, diff, sha_after): (
             &str,
@@ -985,8 +1018,10 @@ fn run_unbind(
             let backup_rel = entry.backup.as_deref().ok_or_else(|| {
                 AgentError::new("AI_BIND_FAILED", "manifest backup entry missing")
             })?;
-            let backup_path = backup_dir.join(backup_rel);
-            let original = std::fs::read(&backup_path).map_err(|err| {
+            let backup_path = validated_backup.as_ref().ok_or_else(|| {
+                AgentError::new("AI_BIND_FAILED", "manifest backup entry missing")
+            })?;
+            let original = std::fs::read(backup_path).map_err(|err| {
                 AgentError::new(
                     "AI_BIND_FAILED",
                     format!(
@@ -1105,8 +1140,8 @@ fn run_unbind(
                 _ => {}
             }
         }
-        if let Some(backup) = &entry.backup {
-            backup_files_to_remove.push(backup_dir.join(backup));
+        if let Some(backup) = validated_backup {
+            backup_files_to_remove.push(backup);
         }
     }
     if !dry_run {
@@ -1456,6 +1491,76 @@ mod tests {
             "no partial writes"
         );
         assert!(!sandbox.join(".weir-backup").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn safe_backup_path_rejects_traversal_and_outside_paths() {
+        let base = temp_root("backup-path");
+        let backup = base.join(".weir-backup");
+        std::fs::create_dir_all(backup.join("files")).unwrap();
+        std::fs::write(backup.join("files").join("codex__config.toml.orig"), b"x").unwrap();
+        assert!(safe_backup_path(&backup, "files/codex__config.toml.orig").is_some());
+        for bad in [
+            "../escape.yaml",
+            "files/../../escape.yaml",
+            "/etc/passwd",
+            r"C:\Windows\win.ini",
+            r"files\..\..\escape",
+            "other/file.orig",
+            "files",
+            "",
+        ] {
+            assert!(
+                safe_backup_path(&backup, bad).is_none(),
+                "unsafe backup path must be rejected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unbind_rejects_manifest_backup_path_traversal() {
+        let base = temp_root("backup-traversal");
+        let home = fake_home("backup-traversal");
+        let sandbox = base.join("sandbox");
+        std::fs::create_dir_all(sandbox.join(".weir-backup").join("files")).unwrap();
+        let outside = base.join("escape.txt");
+        std::fs::write(&outside, b"do not touch").unwrap();
+        let manifest = json!({
+            "schema": 1,
+            "bound_at": "2026-01-01T00:00:00Z",
+            "config_root": sandbox.display().to_string(),
+            "proxy": "http://127.0.0.1:1",
+            "no_proxy": NO_PROXY_LIST,
+            "targets": ["claude"],
+            "files": [{
+                "target": "claude",
+                "path": ".claude/settings.json",
+                "existed": true,
+                "backup": "../../escape.txt",
+                "sha256_before": null,
+                "sha256_after": "00"
+            }]
+        });
+        std::fs::write(
+            sandbox.join(".weir-backup").join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = bind(
+            &home,
+            Source::Cli,
+            &json!({
+                "unbind": true,
+                "apply": true,
+                "config_root": sandbox.display().to_string(),
+            }),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "AI_BIND_FAILED");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"do not touch");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -6,6 +6,7 @@ mod assets;
 mod readback;
 mod source;
 mod staging;
+mod yaml_policy;
 
 pub(crate) use assets::{
     PreparedRuntime, approved_core_copy, prepare_owner_ipc_directory, prepare_runtime,

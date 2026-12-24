@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const EXPECTED_SERVICE_SHA256: Option<&str> = option_env!("WEIR_TUN_SERVICE_SHA256");
+const EXPECTED_CORE_SHA256: Option<&str> = option_env!("WEIR_MIHOMO_SHA256");
 /// Bounds for snapshots read into memory before staging.
 const MAX_SERVICE_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CORE_BINARY_BYTES: u64 = 512 * 1024 * 1024;
@@ -36,6 +37,50 @@ fn parse_service_anchor() -> Result<Option<[u8; 32]>, Error> {
             .context("WEIR_TUN_SERVICE_SHA256 is not a valid sha256 anchor"),
         None => Ok(None),
     }
+}
+
+fn parse_core_anchor() -> Result<Option<[u8; 32]>, Error> {
+    match EXPECTED_CORE_SHA256
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => parse_sha256_hex(value)
+            .map(Some)
+            .context("WEIR_MIHOMO_SHA256 is not a valid sha256 anchor"),
+        None => Ok(None),
+    }
+}
+
+fn resolve_core_anchor_values(
+    compile_anchor: Option<[u8; 32]>,
+    caller: Option<&[u8; 32]>,
+    allow_unpinned: bool,
+) -> Result<Option<[u8; 32]>, Error> {
+    match (compile_anchor, caller) {
+        (Some(expected), Some(requested)) => {
+            if requested != &expected {
+                bail!("--sha256 does not match the build-time core sha256 anchor");
+            }
+            Ok(Some(expected))
+        }
+        (Some(expected), None) => Ok(Some(expected)),
+        (None, Some(requested)) if allow_unpinned => Ok(Some(*requested)),
+        (None, Some(_)) => {
+            bail!("installer was built without WEIR_MIHOMO_SHA256; refusing to install a core")
+        }
+        (None, None) if allow_unpinned => Ok(None),
+        (None, None) => {
+            bail!("installer was built without WEIR_MIHOMO_SHA256; refusing to install a core")
+        }
+    }
+}
+
+fn resolve_core_anchor(caller: Option<&[u8; 32]>) -> Result<Option<[u8; 32]>, Error> {
+    resolve_core_anchor_values(
+        parse_core_anchor()?,
+        caller,
+        cfg!(any(debug_assertions, test)),
+    )
 }
 
 fn bundled_service_binary() -> Result<PathBuf, Error> {
@@ -201,10 +246,180 @@ fn write_staged_payload(
     Ok(staged)
 }
 
-/// Stages a core binary from one bounded snapshot, re-verifying the staged copy.
-fn stage_binary(source: &Path, target: &Path) -> Result<PathBuf, Error> {
-    let (bytes, digest) = read_bounded_snapshot(source, MAX_CORE_BINARY_BYTES)?;
-    write_staged_payload(&bytes, &digest, None, target)
+/// Stages a core binary in the protected core directory under a random
+/// create-new temporary name, then hashes that protected copy on disk.
+fn ensure_protected_core_directory(cores: &Path) -> Result<(), Error> {
+    let metadata = std::fs::symlink_metadata(cores)
+        .with_context(|| format!("failed to inspect protected core directory {cores:?}"))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("protected core directory is not an ordinary directory: {cores:?}");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!("protected core directory is a reparse point: {cores:?}");
+        }
+    }
+    Ok(())
+}
+
+fn random_stage_token() -> Result<[u8; 16], Error> {
+    let mut bytes = [0u8; 16];
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                0x0000_0002,
+            )
+        };
+        if status != 0 {
+            bail!("operating-system random generator is unavailable ({status})");
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        let mut source =
+            File::open("/dev/urandom").context("failed to open the system random source")?;
+        source
+            .read_exact(&mut bytes)
+            .context("failed to read the system random source")?;
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        bail!("no operating-system random generator is available");
+    }
+    Ok(bytes)
+}
+
+fn create_protected_core_temp(cores: &Path) -> Result<(PathBuf, File), Error> {
+    ensure_protected_core_directory(cores)?;
+    for _ in 0..32 {
+        let token = random_stage_token()?;
+        let suffix: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
+        let candidate = cores.join(format!(
+            ".weir-core-stage-{}-{suffix}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to create protected core staging file {candidate:?}")
+                });
+            }
+        }
+    }
+    bail!("could not allocate a unique protected core staging file")
+}
+
+struct CoreTempGuard(Option<PathBuf>);
+
+impl CoreTempGuard {
+    fn disarm(&mut self) -> PathBuf {
+        self.0.take().expect("staged core path must be armed")
+    }
+}
+
+impl Drop for CoreTempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn stage_core_binary(
+    source: &Path,
+    target: &Path,
+    source_metadata: &std::fs::Metadata,
+    expected_core_sha256: Option<&[u8; 32]>,
+) -> Result<PathBuf, Error> {
+    let cores = target
+        .parent()
+        .context("protected core target has no parent")?;
+    let (staged, mut staged_file) = create_protected_core_temp(cores)?;
+    let mut guard = CoreTempGuard(Some(staged.clone()));
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        open_options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let mut source_file = open_options
+        .open(source)
+        .with_context(|| format!("failed to open core source {source:?}"))?;
+    let opened_metadata = source_file
+        .metadata()
+        .with_context(|| format!("failed to inspect opened core source {source:?}"))?;
+    if !opened_metadata.is_file() {
+        bail!("opened core source is not an ordinary file: {source:?}");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if opened_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!("opened core source is a reparse point: {source:?}");
+        }
+    }
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = source_file
+            .read(&mut buffer)
+            .with_context(|| format!("failed to read core source {source:?}"))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_CORE_BINARY_BYTES {
+            bail!("core source {source:?} exceeds the {MAX_CORE_BINARY_BYTES}-byte staging limit");
+        }
+        staged_file
+            .write_all(&buffer[..read])
+            .with_context(|| format!("failed to write protected staged core {staged:?}"))?;
+    }
+    staged_file
+        .sync_all()
+        .with_context(|| format!("failed to sync protected staged core {staged:?}"))?;
+    drop(staged_file);
+    let staged_digest = sha256(&staged)
+        .with_context(|| format!("failed to hash protected staged core {staged:?}"))?;
+    if let Some(expected) = expected_core_sha256
+        && &staged_digest != expected
+    {
+        bail!("staged core does not match the build-time core sha256 anchor");
+    }
+    propagate_source_modified_time(&staged, source_metadata)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o550))
+            .with_context(|| format!("failed to secure staged core {staged:?}"))?;
+    }
+    ensure_executable_label(&staged)?;
+    Ok(guard.disarm())
 }
 
 /// Stages the bundled service binary. The source is read once into bounded
@@ -263,6 +478,14 @@ fn validate_core_candidate(
     if !metadata.file_type().is_file() {
         bail!("core candidate is not an ordinary file: {source:?}");
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!("core candidate is a reparse point: {source:?}");
+        }
+    }
     if Path::new(name).extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case(weir_tun_service_ipc::CORE_STAGING_EXTENSION)
             || extension.eq_ignore_ascii_case(weir_tun_service_ipc::CORE_DISPLACED_EXTENSION)
@@ -291,7 +514,8 @@ fn install_core(
     name: &std::ffi::OsStr,
     expected_sha256: Option<&[u8; 32]>,
 ) -> Result<PathBuf, Error> {
-    let (metadata, source_hash) = validate_core_candidate(source, name, expected_sha256)?;
+    let expected = resolve_core_anchor(expected_sha256)?;
+    let (metadata, source_hash) = validate_core_candidate(source, name, expected.as_ref())?;
     let target = cores.join(name);
     // Avoid replacing an unchanged executable that Windows may still have open.
     if let Ok(existing) = std::fs::symlink_metadata(&target)
@@ -315,17 +539,11 @@ fn install_core(
         return Ok(target);
     }
 
-    let staged = stage_binary(source, &target)?;
-    if let Some(expected) = expected_sha256
-        && &sha256(&staged)? != expected
-    {
+    let staged = stage_core_binary(source, &target, &metadata, expected.as_ref())?;
+    if let Err(error) = publish_staged_binary(&staged, &target) {
         let _ = std::fs::remove_file(&staged);
-        bail!(
-            "staged copy of {source:?} stopped matching the attested sha256; it changed while being copied"
-        );
+        return Err(error);
     }
-    propagate_source_modified_time(&staged, &metadata)?;
-    publish_staged_binary(&staged, &target)?;
     Ok(target)
 }
 
@@ -504,8 +722,9 @@ fn allow_core_through_firewall(_core: &Path) {}
 
 fn prepare_requested_cores(requested: &mut [CoreInstallRequest]) -> Result<(), Error> {
     for request in requested {
+        let effective = resolve_core_anchor(request.sha256.as_ref())?;
         // The destination name was fixed before resolving links in the source path.
-        if request.sha256.is_none() {
+        if effective.is_none() && request.sha256.is_none() {
             request.source =
                 weir_tun_service_ipc::require_trusted_core_source(&request.source).with_context(|| {
                     format!(
@@ -515,7 +734,7 @@ fn prepare_requested_cores(requested: &mut [CoreInstallRequest]) -> Result<(), E
                     )
                 })?;
         }
-        validate_core_candidate(&request.source, &request.name, request.sha256.as_ref())?;
+        validate_core_candidate(&request.source, &request.name, effective.as_ref())?;
     }
     Ok(())
 }
@@ -1456,6 +1675,65 @@ mod install_core_tests {
             "nothing may land in the core directory on a failed attestation"
         );
         std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn compile_time_core_anchor_cannot_be_bypassed_in_release_mode() -> anyhow::Result<()> {
+        let anchor = [0x11u8; 32];
+        let other = [0x22u8; 32];
+        assert_eq!(
+            super::resolve_core_anchor_values(Some(anchor), None, false)?,
+            Some(anchor)
+        );
+        assert_eq!(
+            super::resolve_core_anchor_values(Some(anchor), Some(&anchor), false)?,
+            Some(anchor)
+        );
+        assert!(
+            super::resolve_core_anchor_values(Some(anchor), Some(&other), false).is_err(),
+            "caller digest must match the compile-time anchor"
+        );
+        assert!(
+            super::resolve_core_anchor_values(None, Some(&anchor), false).is_err(),
+            "release builds must refuse a missing compile-time anchor"
+        );
+        assert!(
+            super::resolve_core_anchor_values(None, None, false).is_err(),
+            "release builds must refuse an unattested core"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn protected_core_staging_uses_random_temp_and_enforces_anchor() -> anyhow::Result<()> {
+        let root = scratch("protected-stage")?;
+        let source = root.join(super::core_file_name("weir-mihomo"));
+        let cores = root.join("cores");
+        std::fs::write(&source, b"core bytes")?;
+        let metadata = std::fs::metadata(&source)?;
+        let digest = super::sha256(&source)?;
+        let target = cores.join(super::core_file_name("weir-mihomo"));
+        let staged = super::stage_core_binary(&source, &target, &metadata, Some(&digest))?;
+        let staged_name = staged
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert!(staged_name.starts_with(".weir-core-stage-"));
+        assert!(staged_name.ends_with(".tmp"));
+        assert_eq!(super::sha256(&staged)?, digest);
+        let before = std::fs::read_dir(&cores)?.count();
+        let wrong = [0u8; 32];
+        assert!(
+            super::stage_core_binary(&source, &target, &metadata, Some(&wrong)).is_err(),
+            "anchor mismatch must fail"
+        );
+        assert_eq!(
+            std::fs::read_dir(&cores)?.count(),
+            before,
+            "failed staging must leave no temporary core behind"
+        );
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 

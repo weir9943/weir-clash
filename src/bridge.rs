@@ -29,7 +29,7 @@ fn valid_hex64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn random_ui_token() -> String {
+fn random_ui_token() -> Result<String, String> {
     let mut bytes = [0_u8; 32];
     #[cfg(target_os = "windows")]
     {
@@ -50,18 +50,15 @@ fn random_ui_token() -> String {
                 2,
             )
         };
-        if status == 0 {
-            return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        if status != 0 {
+            return Err(format!("BCryptGenRandom failed with status {status}"));
         }
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    for (index, slot) in bytes.iter_mut().enumerate() {
-        *slot = ((nanos.wrapping_shr(((index % 16) as u32) * 7)) & 0xff) as u8;
+    #[cfg(not(target_os = "windows"))]
+    {
+        return Err("no operating-system CSPRNG is available for the UI token".to_string());
     }
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn env_ui_token() -> Option<String> {
@@ -78,10 +75,12 @@ fn file_ui_token(paths: &RuntimePaths) -> Option<String> {
         .filter(|value| valid_hex64(value))
 }
 
-fn initial_ui_token(paths: &RuntimePaths) -> String {
-    env_ui_token()
-        .or_else(|| file_ui_token(paths))
-        .unwrap_or_else(random_ui_token)
+fn initial_ui_token(paths: &RuntimePaths) -> Result<String, String> {
+    if let Some(token) = env_ui_token().or_else(|| file_ui_token(paths)) {
+        Ok(token)
+    } else {
+        random_ui_token()
+    }
 }
 
 fn reload_ui_token(paths: &RuntimePaths, current: &mut String) -> bool {
@@ -407,7 +406,16 @@ pub fn spawn_bridge() -> BridgeHandle {
             let mut offline_announced = false;
             let mut next_spawn = Instant::now();
             let mut last_error = String::new();
-            let mut ui_token = initial_ui_token(&paths);
+            let mut ui_token = match initial_ui_token(&paths) {
+                Ok(token) => token,
+                Err(error) => {
+                    tracing::error!(
+                        target: "weir::bridge",
+                        "cannot initialize the UI token: {error}"
+                    );
+                    return;
+                }
+            };
             let mut respawn_backoff = RESPAWN_BACKOFF;
 
             loop {
@@ -883,6 +891,14 @@ fn spawn_supervisor(ui_token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn generated_ui_token_uses_the_os_csprng() {
+        let token = random_ui_token().expect("OS CSPRNG must produce a token");
+        assert_eq!(token.len(), 64);
+        assert!(valid_hex64(&token));
+    }
 
     #[test]
     fn intentional_quit_wins_over_unexpected_loss_respawn() {

@@ -224,13 +224,13 @@ pub fn clear_session(paths: &RuntimePaths) {
     let _ = fs::remove_file(session_path(paths));
 }
 
-pub fn random_hex32() -> String {
+pub fn random_hex32() -> Result<String, TunError> {
     let mut buf = [0u8; 32];
-    fill_random(&mut buf);
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    fill_random(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn fill_random(buf: &mut [u8]) {
+fn fill_random(buf: &mut [u8]) -> Result<(), TunError> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
@@ -244,14 +244,15 @@ fn fill_random(buf: &mut [u8]) {
         )
     };
     if status != 0 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (ix, slot) in buf.iter_mut().enumerate() {
-            *slot = ((nanos.wrapping_shr((ix % 16) as u32 * 7)) & 0xff) as u8;
-        }
+        return Err(TunError::new(
+            "TUN_SERVICE_UNAVAILABLE",
+            weir_text!(
+                "系统随机数生成器不可用",
+                "The operating-system random generator is unavailable"
+            ),
+        ));
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +278,27 @@ mod win {
         pub wait_hint: u32,
         pub process_id: u32,
         pub service_flags: u32,
+    }
+
+    #[repr(C)]
+    pub struct Overlapped {
+        pub internal: usize,
+        pub internal_high: usize,
+        pub offset: u32,
+        pub offset_high: u32,
+        pub h_event: Handle,
+    }
+
+    impl Default for Overlapped {
+        fn default() -> Self {
+            Self {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            }
+        }
     }
 
     #[repr(C)]
@@ -326,22 +348,24 @@ mod win {
             written: *mut u32,
             overlapped: *mut c_void,
         ) -> i32;
-        pub fn PeekNamedPipe(
+        pub fn CreateEventW(
+            attributes: *mut c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> Handle;
+        pub fn CancelIoEx(handle: Handle, overlapped: *mut c_void) -> i32;
+        pub fn GetOverlappedResult(
             handle: Handle,
-            buf: *mut c_void,
-            len: u32,
-            read: *mut u32,
-            available: *mut u32,
-            remaining: *mut u32,
+            overlapped: *mut c_void,
+            bytes: *mut u32,
+            wait: i32,
         ) -> i32;
         pub fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
         pub fn GetNamedPipeServerProcessId(pipe: Handle, pid: *mut u32) -> i32;
         pub fn GetLastError() -> u32;
         pub fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
         pub fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
-        pub fn GetCurrentThreadId() -> u32;
-        pub fn OpenThread(access: u32, inherit: i32, thread_id: u32) -> Handle;
-        pub fn CancelSynchronousIo(thread: Handle) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -419,7 +443,7 @@ fn current_user_sid() -> Option<String> {
             CloseHandle(token);
             return None;
         }
-        let sid = *(buffer.as_ptr() as *const *mut c_void);
+        let sid = std::ptr::read_unaligned(buffer.as_ptr() as *const *mut c_void);
         let sid_text = sid_to_string(sid);
         CloseHandle(token);
         sid_text
@@ -529,7 +553,7 @@ pub fn ensure_owner_token(paths: &RuntimePaths) -> Result<(String, String), TunE
     let token_path = paths.home.join(TOKEN_FILE_NAME);
     if !token_path.exists() {
         let mut raw = [0u8; 32];
-        fill_random(&mut raw);
+        fill_random(&mut raw)?;
         let tmp = token_path.with_extension("tmp");
         fs::write(&tmp, raw).map_err(|e| {
             TunError::new(
@@ -666,6 +690,7 @@ fn pipe_server_is_trusted(handle: Handle) -> bool {
     image == expected && account_ok
 }
 
+#[derive(Debug)]
 struct PipeHttpResponse {
     status: u16,
     body: Vec<u8>,
@@ -681,18 +706,32 @@ fn http_pipe_call(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (method, path, _headers, body, timeout);
-        return Err(TunError::new(
+        Err(TunError::new(
             "TUN_SERVICE_UNAVAILABLE",
             weir_text!(
                 "TUN 服务仅支持 Windows",
                 "TUN service is only supported on Windows"
             ),
-        ));
+        ))
     }
     #[cfg(target_os = "windows")]
+    {
+        http_pipe_call_on_pipe(PIPE_PATH, method, path, _headers, body, timeout)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn http_pipe_call_on_pipe(
+    pipe_path: &str,
+    method: &str,
+    path: &str,
+    _headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<PipeHttpResponse, TunError> {
     unsafe {
         use win::*;
-        let pipe_name = wide(PIPE_PATH);
+        let pipe_name = wide(pipe_path);
         let mut handle: Handle = (-1isize) as Handle;
         for _ in 0..10 {
             handle = CreateFileW(
@@ -700,8 +739,8 @@ fn http_pipe_call(
                 0xC000_0000, // GENERIC_READ | GENERIC_WRITE
                 0,
                 std::ptr::null_mut(),
-                3, // OPEN_EXISTING
-                0,
+                3,           // OPEN_EXISTING
+                0x4000_0000, // FILE_FLAG_OVERLAPPED
                 std::ptr::null_mut(),
             );
             if handle != (-1isize) as Handle {
@@ -722,7 +761,8 @@ fn http_pipe_call(
                 ),
             ));
         }
-        if !pipe_server_is_trusted(handle) {
+        let guard = HandleGuard(handle);
+        if !pipe_server_is_trusted(guard.0) {
             return Err(TunError::new(
                 "TUN_SERVICE_UNTRUSTED",
                 weir_text!(
@@ -743,52 +783,223 @@ fn http_pipe_call(
         request.push_str("\r\n");
         let mut request_bytes = request.into_bytes();
         request_bytes.extend_from_slice(body_bytes);
-        let guard = HandleGuard(handle);
-        write_pipe_with_deadline(guard.0, request_bytes, deadline)?;
+        write_pipe_with_deadline(guard.0, &request_bytes, deadline)?;
+        let raw = read_pipe_with_deadline(guard.0, deadline)?;
+        parse_http_response(&raw)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn remaining_pipe_wait_ms(deadline: Instant) -> Option<u32> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    Some(remaining.as_millis().clamp(1, u32::MAX as u128) as u32)
+}
+
+#[cfg(target_os = "windows")]
+fn pipe_write_timeout_error() -> TunError {
+    TunError::new(
+        "TUN_SERVICE_UNAVAILABLE",
+        weir_text!(
+            "写入 TUN 服务管道超时",
+            "Timed out writing to the TUN service pipe"
+        ),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn pipe_read_timeout_error() -> TunError {
+    TunError::new(
+        "TUN_SERVICE_UNAVAILABLE",
+        weir_text!(
+            "等待 TUN 服务响应超时",
+            "Timed out waiting for the TUN service response"
+        ),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn write_pipe_with_deadline(
+    handle: Handle,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), TunError> {
+    use win::*;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    unsafe {
+        let event = CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
+        if event.is_null() {
+            return Err(TunError::new(
+                "TUN_SERVICE_UNAVAILABLE",
+                "cannot create the pipe write completion event",
+            ));
+        }
+        let _event_guard = HandleGuard(event);
+        let mut written_total = 0usize;
+        while written_total < bytes.len() {
+            let Some(wait_ms) = remaining_pipe_wait_ms(deadline) else {
+                return Err(pipe_write_timeout_error());
+            };
+            let mut overlapped = Overlapped {
+                h_event: event,
+                ..Default::default()
+            };
+            let remaining = bytes.len() - written_total;
+            let len = remaining.min(u32::MAX as usize) as u32;
+            let mut written = 0u32;
+            let ok = WriteFile(
+                handle,
+                bytes[written_total..].as_ptr(),
+                len,
+                &mut written,
+                (&mut overlapped as *mut Overlapped).cast(),
+            );
+            if ok == 0 {
+                let code = GetLastError();
+                if code == ERROR_IO_PENDING {
+                    let wait = WaitForSingleObject(event, wait_ms);
+                    if wait == WAIT_TIMEOUT {
+                        CancelIoEx(handle, (&mut overlapped as *mut Overlapped).cast());
+                        let mut completed = 0u32;
+                        let _ = GetOverlappedResult(
+                            handle,
+                            (&mut overlapped as *mut Overlapped).cast(),
+                            &mut completed,
+                            1,
+                        );
+                        return Err(pipe_write_timeout_error());
+                    }
+                    if wait != WAIT_OBJECT_0 {
+                        CancelIoEx(handle, (&mut overlapped as *mut Overlapped).cast());
+                        let mut completed = 0u32;
+                        let _ = GetOverlappedResult(
+                            handle,
+                            (&mut overlapped as *mut Overlapped).cast(),
+                            &mut completed,
+                            1,
+                        );
+                        return Err(TunError::new(
+                            "TUN_SERVICE_UNAVAILABLE",
+                            format!("failed to wait for the TUN service pipe write ({wait})"),
+                        ));
+                    }
+                    if GetOverlappedResult(
+                        handle,
+                        (&mut overlapped as *mut Overlapped).cast(),
+                        &mut written,
+                        0,
+                    ) == 0
+                    {
+                        let code = GetLastError();
+                        return Err(TunError::new(
+                            "TUN_SERVICE_UNAVAILABLE",
+                            format!("failed to write to the TUN service pipe (Win32 {code})"),
+                        ));
+                    }
+                } else {
+                    return Err(TunError::new(
+                        "TUN_SERVICE_UNAVAILABLE",
+                        format!("failed to write to the TUN service pipe (Win32 {code})"),
+                    ));
+                }
+            }
+            if written == 0 {
+                return Err(TunError::new(
+                    "TUN_SERVICE_UNAVAILABLE",
+                    weir_text!(
+                        "写入 TUN 服务管道失败",
+                        "Failed to write to the TUN service pipe"
+                    ),
+                ));
+            }
+            written_total += written as usize;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_pipe_with_deadline(handle: Handle, deadline: Instant) -> Result<Vec<u8>, TunError> {
+    use win::*;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    unsafe {
+        let event = CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
+        if event.is_null() {
+            return Err(TunError::new(
+                "TUN_SERVICE_UNAVAILABLE",
+                "cannot create the pipe read completion event",
+            ));
+        }
+        let _event_guard = HandleGuard(event);
         let mut raw: Vec<u8> = Vec::new();
         let mut buffer = [0u8; 8192];
-        let mut peer_closed = false;
         loop {
             if complete_http_message(&raw) {
                 break;
             }
-            if Instant::now() >= deadline {
-                return Err(TunError::new(
-                    "TUN_SERVICE_UNAVAILABLE",
-                    weir_text!(
-                        "等待 TUN 服务响应超时",
-                        "Timed out waiting for the TUN service response"
-                    ),
-                ));
-            }
-            let mut available = 0u32;
-            let peeked = PeekNamedPipe(
-                handle,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            );
-            if peeked == 0 {
-                peer_closed = true;
-                break;
-            }
-            if available == 0 {
-                std::thread::sleep(Duration::from_millis(4));
-                continue;
-            }
+            let Some(wait_ms) = remaining_pipe_wait_ms(deadline) else {
+                return Err(pipe_read_timeout_error());
+            };
+            let mut overlapped = Overlapped {
+                h_event: event,
+                ..Default::default()
+            };
             let mut read = 0u32;
-            let want = available.min(buffer.len() as u32);
             let ok = ReadFile(
                 handle,
                 buffer.as_mut_ptr(),
-                want,
+                buffer.len() as u32,
                 &mut read,
-                std::ptr::null_mut(),
+                (&mut overlapped as *mut Overlapped).cast(),
             );
-            if ok == 0 || read == 0 {
-                peer_closed = true;
+            if ok == 0 {
+                let code = GetLastError();
+                if code == ERROR_IO_PENDING {
+                    let wait = WaitForSingleObject(event, wait_ms);
+                    if wait == WAIT_TIMEOUT {
+                        CancelIoEx(handle, (&mut overlapped as *mut Overlapped).cast());
+                        let mut completed = 0u32;
+                        let _ = GetOverlappedResult(
+                            handle,
+                            (&mut overlapped as *mut Overlapped).cast(),
+                            &mut completed,
+                            1,
+                        );
+                        return Err(pipe_read_timeout_error());
+                    }
+                    if wait != WAIT_OBJECT_0 {
+                        CancelIoEx(handle, (&mut overlapped as *mut Overlapped).cast());
+                        let mut completed = 0u32;
+                        let _ = GetOverlappedResult(
+                            handle,
+                            (&mut overlapped as *mut Overlapped).cast(),
+                            &mut completed,
+                            1,
+                        );
+                        return Err(TunError::new(
+                            "TUN_SERVICE_UNAVAILABLE",
+                            format!("failed to wait for the TUN service pipe response ({wait})"),
+                        ));
+                    }
+                    if GetOverlappedResult(
+                        handle,
+                        (&mut overlapped as *mut Overlapped).cast(),
+                        &mut read,
+                        0,
+                    ) == 0
+                    {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if read == 0 {
                 break;
             }
             raw.extend_from_slice(&buffer[..read as usize]);
@@ -802,102 +1013,7 @@ fn http_pipe_call(
                 ));
             }
         }
-        let _ = peer_closed;
-        parse_http_response(&raw)
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn write_pipe_with_deadline(
-    handle: Handle,
-    bytes: Vec<u8>,
-    deadline: Instant,
-) -> Result<(), TunError> {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
-    use win::*;
-    let (done_tx, done_rx) = sync_channel::<Result<(), String>>(1);
-    let thread_id = std::sync::Arc::new(AtomicU32::new(0));
-    let worker_id = thread_id.clone();
-    let handle_addr = handle as usize;
-    let writer = std::thread::Builder::new()
-        .name("weir-tun-pipe-write".into())
-        .spawn(move || {
-            let handle = handle_addr as Handle;
-            worker_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-            let mut written_total = 0usize;
-            while written_total < bytes.len() {
-                let mut written = 0u32;
-                let ok = unsafe {
-                    WriteFile(
-                        handle,
-                        bytes.get(written_total..).unwrap_or(&[]).as_ptr(),
-                        (bytes.len() - written_total) as u32,
-                        &mut written,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if ok == 0 || written == 0 {
-                    let _ = done_tx.send(Err(format!("Win32 {}", unsafe { GetLastError() })));
-                    return;
-                }
-                written_total += written as usize;
-            }
-            let _ = done_tx.send(Ok(()));
-        })
-        .map_err(|err| {
-            TunError::new(
-                "TUN_SERVICE_UNAVAILABLE",
-                format!("cannot start pipe writer: {err}"),
-            )
-        })?;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match done_rx.recv_timeout(remaining) {
-        Ok(Ok(())) => {
-            let _ = writer.join();
-            Ok(())
-        }
-        Ok(Err(detail)) => {
-            let _ = writer.join();
-            Err(TunError::new(
-                "TUN_SERVICE_UNAVAILABLE",
-                format!("failed to write to the TUN service pipe ({detail})"),
-            ))
-        }
-        Err(RecvTimeoutError::Timeout) => {
-            let tid = thread_id.load(Ordering::Acquire);
-            if tid != 0 {
-                let thread = unsafe { OpenThread(0x0001, 0, tid) };
-                if !thread.is_null() {
-                    unsafe {
-                        CancelSynchronousIo(thread);
-                        CloseHandle(thread);
-                    }
-                }
-            }
-            if done_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
-                let _ = writer.join();
-            } else {
-                std::mem::forget(writer);
-            }
-            Err(TunError::new(
-                "TUN_SERVICE_UNAVAILABLE",
-                weir_text!(
-                    "写入 TUN 服务管道超时",
-                    "Timed out writing to the TUN service pipe"
-                ),
-            ))
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            let _ = writer.join();
-            Err(TunError::new(
-                "TUN_SERVICE_UNAVAILABLE",
-                weir_text!(
-                    "写入 TUN 服务管道失败",
-                    "Failed to write to the TUN service pipe"
-                ),
-            ))
-        }
+        Ok(raw)
     }
 }
 
@@ -1341,7 +1457,7 @@ pub fn start_clash(
     core_path: &str,
 ) -> Result<StartedSession, TunError> {
     let creds = credentials_for(paths)?;
-    let proposed_token = random_hex32();
+    let proposed_token = random_hex32()?;
     let request = StartClashRequest {
         runtime: runtime_bundle(paths, yaml, core_path),
         proposed_session_token: proposed_token.clone(),
@@ -1762,54 +1878,16 @@ fn install_or_update(paths: &RuntimePaths, core_bin: &Path) -> Result<String, Tu
         &uninstaller_binary,
         Some(core_bin),
     )?;
-    let stage_dir = std::env::temp_dir().join(format!("weir-tun-stage-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage_dir);
-    fs::create_dir_all(&stage_dir).map_err(|e| {
-        TunError::new(
-            "TUN_INSTALL_FAILED",
-            format!(
-                weir_text!("无法创建临时目录: {e}", "Cannot create temp directory: {e}"),
-                e = e
-            ),
-        )
-    })?;
-    let staged_core = stage_dir.join("weir-mihomo.exe");
-    if let Err(err) = fs::copy(core_bin, &staged_core) {
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err(TunError::new(
-            "TUN_INSTALL_FAILED",
-            format!(
-                weir_text!(
-                    "无法复制内核到临时目录: {err}",
-                    "Cannot copy core to temp directory: {err}"
-                ),
-                err = err
-            ),
-        ));
-    }
-    let digest = match sha256_file(&staged_core) {
-        Ok(digest) => digest,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(TunError::new(
-                "TUN_INSTALL_FAILED",
-                format!(
-                    weir_text!(
-                        "无法计算内核摘要: {err}",
-                        "Cannot compute core digest: {err}"
-                    ),
-                    err = err
-                ),
-            ));
-        }
-    };
+    let anchor = BUILT_MIHOMO_SHA256
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(PINNED_CORE_SHA256);
     let args = format!(
         "--install-service --install-core \"{}\" --sha256 {}",
-        staged_core.display(),
-        digest
+        core_bin.display(),
+        anchor
     );
     let result = run_elevated(&installer, &args, Duration::from_secs(180));
-    let _ = fs::remove_dir_all(&stage_dir);
     result?;
     // Wait for the service to come up and answer /version.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -2181,7 +2259,7 @@ mod tests {
 
     #[test]
     fn random_tokens_are_64_lowercase_hex() {
-        let token = random_hex32();
+        let token = random_hex32().expect("random token");
         assert_eq!(token.len(), 64);
         assert!(
             token
@@ -2271,5 +2349,187 @@ mod tests {
         assert!(verify_build_anchor(&path, Some("not-hex"), None, "test").is_err());
         assert!(verify_build_anchor(&path, None, None, "test").is_ok());
         let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "windows")]
+    mod pipe_tests {
+        use super::*;
+        use std::sync::mpsc::{Sender, channel};
+        use std::thread::{self, JoinHandle};
+
+        type RawHandle = *mut c_void;
+        type RawBool = i32;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open_mode: u32,
+                pipe_mode: u32,
+                max_instances: u32,
+                out_size: u32,
+                in_size: u32,
+                default_timeout: u32,
+                attributes: *mut c_void,
+            ) -> RawHandle;
+            fn ConnectNamedPipe(pipe: RawHandle, overlapped: *mut c_void) -> RawBool;
+            fn DisconnectNamedPipe(pipe: RawHandle) -> RawBool;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                attributes: *mut c_void,
+                disposition: u32,
+                flags: u32,
+                template: RawHandle,
+            ) -> RawHandle;
+            fn WaitNamedPipeW(name: *const u16, timeout: u32) -> RawBool;
+            fn CloseHandle(handle: RawHandle) -> RawBool;
+            fn GetLastError() -> u32;
+            fn GetCurrentProcess() -> RawHandle;
+            fn GetProcessHandleCount(handle: RawHandle, count: *mut u32) -> RawBool;
+        }
+
+        const INVALID_HANDLE_VALUE: RawHandle = !0usize as RawHandle;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+        fn named_pipe_name(tag: &str) -> String {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0);
+            format!(
+                r"\\.\pipe\weir-tun-pipe-test-{tag}-{}-{stamp}",
+                std::process::id()
+            )
+        }
+
+        fn start_server(name: &str) -> Option<(Sender<()>, JoinHandle<()>)> {
+            let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let server = unsafe {
+                CreateNamedPipeW(
+                    wide_name.as_ptr(),
+                    0x0000_0003, // PIPE_ACCESS_DUPLEX
+                    0x0000_0000, // byte mode, blocking
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if server == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let (stop_tx, stop_rx) = channel::<()>();
+            let server_addr = server as usize;
+            let join = thread::spawn(move || {
+                let server = server_addr as RawHandle;
+                let _ = unsafe { ConnectNamedPipe(server, std::ptr::null_mut()) };
+                let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+                unsafe {
+                    DisconnectNamedPipe(server);
+                    CloseHandle(server);
+                }
+            });
+            Some((stop_tx, join))
+        }
+
+        fn open_client(name: &str) -> Result<RawHandle, String> {
+            let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            for _ in 0..100 {
+                let handle = unsafe {
+                    CreateFileW(
+                        wide_name.as_ptr(),
+                        0xC000_0000,
+                        0,
+                        std::ptr::null_mut(),
+                        3,
+                        FILE_FLAG_OVERLAPPED,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if handle != INVALID_HANDLE_VALUE {
+                    return Ok(handle);
+                }
+                let error = unsafe { GetLastError() };
+                if error == 231 {
+                    unsafe {
+                        WaitNamedPipeW(wide_name.as_ptr(), 100);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err("could not connect to the test named pipe".to_string())
+        }
+
+        fn process_handle_count() -> u32 {
+            let mut count = 0u32;
+            unsafe {
+                GetProcessHandleCount(GetCurrentProcess(), &mut count);
+            }
+            count
+        }
+
+        #[test]
+        fn pipe_write_timeout_cancels_pending_io_and_releases_handle() -> Result<(), String> {
+            let name = named_pipe_name("timeout");
+            let (stop_tx, server) = start_server(&name)
+                .ok_or_else(|| "could not create the test named pipe".to_string())?;
+            let client = open_client(&name)?;
+            let payload = vec![0x5au8; 1024 * 1024];
+            let started = Instant::now();
+            let result = write_pipe_with_deadline(
+                client,
+                &payload,
+                Instant::now() + Duration::from_millis(120),
+            );
+            assert!(result.is_err(), "blocked pipe write must time out");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "canceled pipe write must return promptly"
+            );
+            unsafe {
+                CloseHandle(client);
+            }
+            let _ = stop_tx.send(());
+            let _ = server.join();
+            Ok(())
+        }
+
+        #[test]
+        fn untrusted_pipe_peer_early_return_closes_handles() -> Result<(), String> {
+            let probe_untrusted = || -> Result<(), String> {
+                let name = named_pipe_name("untrusted");
+                let (stop_tx, server) = start_server(&name)
+                    .ok_or_else(|| "could not create the test named pipe".to_string())?;
+                thread::sleep(Duration::from_millis(20));
+                let error = http_pipe_call_on_pipe(
+                    &name,
+                    "GET",
+                    "/magic",
+                    &[],
+                    None,
+                    Duration::from_millis(500),
+                )
+                .expect_err("test pipe peer must be untrusted");
+                assert_eq!(error.code, "TUN_SERVICE_UNTRUSTED");
+                let _ = stop_tx.send(());
+                let _ = server.join();
+                Ok(())
+            };
+            probe_untrusted()?;
+            let before = process_handle_count();
+            for _ in 0..4 {
+                probe_untrusted()?;
+            }
+            let after = process_handle_count();
+            assert!(
+                after <= before.saturating_add(1),
+                "untrusted early return leaked process handles"
+            );
+            Ok(())
+        }
     }
 }

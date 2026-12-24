@@ -431,7 +431,7 @@ fn current_user_sid_string() -> Option<String> {
             CloseHandle(token);
             return None;
         }
-        let sid = *(buffer.as_ptr() as *const *mut c_void);
+        let sid = std::ptr::read_unaligned(buffer.as_ptr() as *const *mut c_void);
         let mut wide: *mut u16 = std::ptr::null_mut();
         if sid.is_null() || ConvertSidToStringSidW(sid, &mut wide) == 0 {
             CloseHandle(token);

@@ -93,10 +93,11 @@ struct ParsedUrl {
     host: String,
     port: u16,
     path: String,
+    has_userinfo: bool,
 }
 
 fn parse_url(url: &str) -> Option<ParsedUrl> {
-    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if url.contains('\\') || url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return None;
     }
     let (scheme, rest) = url.split_once("://")?;
@@ -120,7 +121,9 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
             without_fragment.to_string()
         }
     };
-    // Strip optional userinfo before parsing host and port.
+    // Strip optional userinfo before parsing host and port; callers that must
+    // fail closed on credentials reject URLs with `has_userinfo` set.
+    let has_userinfo = authority.contains('@');
     let authority = authority.rsplit('@').next().unwrap_or("");
     if authority.is_empty() {
         return None;
@@ -137,7 +140,7 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
             if port_text.is_empty() || !port_text.chars().all(|ch| ch.is_ascii_digit()) {
                 return None;
             }
-            port_text.parse::<u16>().ok()?
+            port_text.parse::<u16>().ok().filter(|port| *port != 0)?
         };
         (host.to_string(), port)
     } else if authority.contains(':') {
@@ -148,7 +151,10 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
         if port_text.is_empty() || !port_text.chars().all(|ch| ch.is_ascii_digit()) {
             return None;
         }
-        (host.to_string(), port_text.parse::<u16>().ok()?)
+        (
+            host.to_string(),
+            port_text.parse::<u16>().ok().filter(|port| *port != 0)?,
+        )
     } else {
         (authority.to_string(), default_port)
     };
@@ -160,6 +166,7 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
         host,
         port,
         path,
+        has_userinfo,
     })
 }
 
@@ -198,6 +205,10 @@ fn ip_is_forbidden(ip: IpAddr) -> bool {
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
                 || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
                 || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+                || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
                 || octets[0] >= 240
         }
         IpAddr::V6(v6) => {
@@ -216,6 +227,23 @@ fn ip_is_forbidden(ip: IpAddr) -> bool {
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
                 || (first & 0xffc0) == 0xfec0
+                || (first == 0x0064 && segments[1] == 0xff9b)
+                || (first == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+                || (first == 0x2001
+                    && (segments[1] == 0x0db8
+                        || (segments[1] & 0xfff0) == 0x0010
+                        || (segments[1] & 0xfff0) == 0x0020))
+                || first == 0x2001 && segments[1] == 0x0000
+                || first == 0x2002
+        }
+    }
+}
+
+fn ip_is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
     }
 }
@@ -361,6 +389,23 @@ fn host_is_local_name(host: &str) -> bool {
         || lower.ends_with(".local")
 }
 
+fn host_is_loopback_name(host: &str) -> bool {
+    let Some(normalized) = normalize_host(host) else {
+        return false;
+    };
+    let lower = normalized.trim_matches(|ch| ch == '[' || ch == ']');
+    !lower.is_empty()
+        && (matches!(
+            lower,
+            "localhost"
+                | "localhost.localdomain"
+                | "ip6-localhost"
+                | "ip6-loopback"
+                | "localhost4"
+                | "localhost6"
+        ) || lower.ends_with(".localhost"))
+}
+
 pub(crate) fn static_host_forbidden(host: &str) -> bool {
     match classify_host(host) {
         HostClass::Invalid => true,
@@ -421,9 +466,11 @@ fn resolve_host_addresses(host: &str, port: u16) -> std::io::Result<Vec<SocketAd
         .map(|addrs| addrs.collect::<Vec<_>>())
 }
 
-/// Validates a host before handing it to the trusted local proxy without
-/// consulting the system resolver, which may return TUN Fake-IP addresses.
-fn validate_proxy_target_host(host: &str, started: Instant) -> Result<(), ProbeError> {
+fn validate_target_host(
+    host: &str,
+    allow_loopback_test: bool,
+    started: Instant,
+) -> Result<(), ProbeError> {
     match classify_host(host) {
         HostClass::Invalid => Err(ProbeError::new(
             ProbeErrorKind::Protocol,
@@ -431,7 +478,8 @@ fn validate_proxy_target_host(host: &str, started: Instant) -> Result<(), ProbeE
             started.elapsed().as_millis() as u64,
         )),
         HostClass::Ip(ip) => {
-            if ip_is_forbidden(ip) {
+            let blocked = ip_is_forbidden(ip) && !(allow_loopback_test && ip_is_loopback(ip));
+            if blocked {
                 Err(ProbeError::new(
                     ProbeErrorKind::Protocol,
                     "blocked non-public target address",
@@ -442,7 +490,9 @@ fn validate_proxy_target_host(host: &str, started: Instant) -> Result<(), ProbeE
             }
         }
         HostClass::Domain(domain) => {
-            if host_is_local_name(&domain) {
+            let blocked = host_is_local_name(&domain)
+                && !(allow_loopback_test && host_is_loopback_name(&domain));
+            if blocked {
                 Err(ProbeError::new(
                     ProbeErrorKind::Protocol,
                     "blocked local target host",
@@ -455,42 +505,45 @@ fn validate_proxy_target_host(host: &str, started: Instant) -> Result<(), ProbeE
     }
 }
 
-fn resolve_public_first(
+/// Validates a host before handing it to the trusted local proxy without
+/// consulting the system resolver, which may return TUN Fake-IP addresses.
+fn validate_proxy_target_host(host: &str, started: Instant) -> Result<(), ProbeError> {
+    validate_target_host(host, false, started)
+}
+
+fn validate_public_http_url(
+    url: &str,
+    allow_loopback_test: bool,
+    started: Instant,
+) -> Result<ParsedUrl, ProbeError> {
+    let parsed = parse_url(url).ok_or_else(|| {
+        ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "invalid http url",
+            started.elapsed().as_millis() as u64,
+        )
+    })?;
+    if parsed.has_userinfo {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "blocked url with credentials",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    if allow_loopback_test {
+        validate_target_host(&parsed.host, true, started)?;
+    } else {
+        validate_proxy_target_host(&parsed.host, started)?;
+    }
+    Ok(parsed)
+}
+
+fn resolve_target_addresses(
     host: &str,
     port: u16,
     deadline: Instant,
-    allow_restricted: bool,
     started: Instant,
-) -> Result<SocketAddr, ProbeError> {
-    let spawn_host = match classify_host(host) {
-        HostClass::Invalid => {
-            return Err(ProbeError::new(
-                ProbeErrorKind::Protocol,
-                "blocked invalid target host",
-                started.elapsed().as_millis() as u64,
-            ));
-        }
-        HostClass::Ip(ip) => {
-            if !allow_restricted && ip_is_forbidden(ip) {
-                return Err(ProbeError::new(
-                    ProbeErrorKind::Protocol,
-                    "blocked non-public target address",
-                    started.elapsed().as_millis() as u64,
-                ));
-            }
-            return Ok(SocketAddr::new(ip, port));
-        }
-        HostClass::Domain(domain) => {
-            if !allow_restricted && host_is_local_name(&domain) {
-                return Err(ProbeError::new(
-                    ProbeErrorKind::Protocol,
-                    "blocked local target host",
-                    started.elapsed().as_millis() as u64,
-                ));
-            }
-            domain
-        }
-    };
+) -> Result<Vec<SocketAddr>, ProbeError> {
     let remaining = deadline_remaining(deadline).ok_or_else(|| {
         ProbeError::new(
             ProbeErrorKind::Timeout,
@@ -498,6 +551,7 @@ fn resolve_public_first(
             started.elapsed().as_millis() as u64,
         )
     })?;
+    let spawn_host = host.to_string();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<SocketAddr>, String>>(1);
     let spawned = std::thread::Builder::new()
         .name("weir-probe-dns".into())
@@ -536,7 +590,54 @@ fn resolve_public_first(
             started.elapsed().as_millis() as u64,
         ));
     }
-    if !allow_restricted && resolved.iter().any(|addr| ip_is_forbidden(addr.ip())) {
+    Ok(resolved)
+}
+
+fn resolve_public_first(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    allow_loopback: bool,
+    started: Instant,
+) -> Result<SocketAddr, ProbeError> {
+    let lookup_host = match classify_host(host) {
+        HostClass::Invalid => {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Protocol,
+                "blocked invalid target host",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        HostClass::Ip(ip) => {
+            let blocked = ip_is_forbidden(ip) && !(allow_loopback && ip_is_loopback(ip));
+            if blocked {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    "blocked non-public target address",
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
+            return Ok(SocketAddr::new(ip, port));
+        }
+        HostClass::Domain(domain) => {
+            let blocked =
+                host_is_local_name(&domain) && !(allow_loopback && host_is_loopback_name(&domain));
+            if blocked {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Protocol,
+                    "blocked local target host",
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
+            domain
+        }
+    };
+    let resolved = resolve_target_addresses(&lookup_host, port, deadline, started)?;
+    let blocked_resolution = resolved.iter().any(|addr| {
+        let ip = addr.ip();
+        ip_is_forbidden(ip) && !(allow_loopback && ip_is_loopback(ip))
+    });
+    if blocked_resolution {
         let kind = if resolved.iter().any(|addr| ip_is_fake_ip(addr.ip())) {
             ProbeErrorKind::FakeIp
         } else {
@@ -565,6 +666,34 @@ fn resolve_public_first(
                 started.elapsed().as_millis() as u64,
             )
         })
+}
+
+fn validate_proxy_target_resolution(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    allow_loopback_test: bool,
+    started: Instant,
+) -> Result<(), ProbeError> {
+    let HostClass::Domain(domain) = classify_host(host) else {
+        return Ok(());
+    };
+    let resolved = resolve_target_addresses(&domain, port, deadline, started)?;
+    // The local mixed proxy may be reached through a TUN Fake-IP adapter, so a
+    // domain resolving into the Fake-IP range is allowed only on the proxy
+    // path; every other forbidden range stays blocked.
+    let blocked = resolved.iter().any(|addr| {
+        let ip = addr.ip();
+        ip_is_forbidden(ip) && !(allow_loopback_test && ip_is_loopback(ip)) && !ip_is_fake_ip(ip)
+    });
+    if blocked {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "resolved address is not public",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    Ok(())
 }
 
 fn connect_with_timeout(
@@ -850,34 +979,37 @@ fn read_http_response<S: TimedRead>(
     })
 }
 
-fn http_hop(
-    url: &str,
-    proxy: Option<&str>,
-    timeout_ms: u64,
-    max_body: usize,
-) -> Result<RawHttp, ProbeError> {
-    http_hop_with(url, proxy, timeout_ms, max_body, WEIR_UA, &[], false, true)
-}
+const MAX_REDIRECTS: usize = 4;
+const MIN_REDIRECT_DEADLINE: Duration = Duration::from_millis(100);
+const MAX_CONNECT_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 #[allow(clippy::too_many_arguments)]
 fn http_hop_with(
     url: &str,
     proxy: Option<&str>,
-    timeout_ms: u64,
+    deadline: Instant,
+    started: Instant,
     max_body: usize,
     user_agent: &str,
     extra_headers: &[(&str, &str)],
-    strict_public: bool,
     allow_loopback_test: bool,
 ) -> Result<RawHttp, ProbeError> {
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(timeout_ms);
-    let parsed = parse_url(url)
-        .ok_or_else(|| ProbeError::new(ProbeErrorKind::Protocol, "invalid http url", 0))?;
-    let connect_timeout =
-        (timeout_ms.clamp(500, 5_000)).min(remaining_timeout(deadline).as_millis().max(1) as u64);
-    let allow_restricted_target = !strict_public || allow_loopback_test;
+    if deadline_remaining(deadline).is_none() {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Timeout,
+            "http hop deadline exceeded",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    let parsed = validate_public_http_url(url, allow_loopback_test, started)?;
     let mut stream = if let Some(proxy_url) = proxy {
+        validate_proxy_target_resolution(
+            &parsed.host,
+            parsed.port,
+            deadline,
+            allow_loopback_test,
+            started,
+        )?;
         let proxy_stripped = proxy_url
             .strip_prefix("http://")
             .unwrap_or(proxy_url)
@@ -886,16 +1018,23 @@ fn http_hop_with(
             .rsplit_once(':')
             .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
             .unwrap_or_else(|| (proxy_stripped.to_string(), 80));
-        if strict_public && !allow_restricted_target {
-            validate_proxy_target_host(&parsed.host, started)?;
-        }
+        // The proxy endpoint is trusted local loopback config; the target host
+        // was already validated by `validate_public_http_url` above.
         let proxy_addr = resolve_public_first(&proxy_host, proxy_port, deadline, true, started)
             .map_err(|err| ProbeError::new(ProbeErrorKind::Proxy, err.message, err.elapsed_ms))?;
-        let mut stream =
-            connect_with_timeout(proxy_addr, Duration::from_millis(connect_timeout), started)
-                .map_err(|err| {
-                    ProbeError::new(ProbeErrorKind::Proxy, err.message, err.elapsed_ms)
-                })?;
+        let connect_timeout = deadline_remaining(deadline).ok_or_else(|| {
+            ProbeError::new(
+                ProbeErrorKind::Timeout,
+                "proxy connect deadline exceeded",
+                started.elapsed().as_millis() as u64,
+            )
+        })?;
+        let mut stream = connect_with_timeout(
+            proxy_addr,
+            connect_timeout.min(MAX_CONNECT_TIMEOUT),
+            started,
+        )
+        .map_err(|err| ProbeError::new(ProbeErrorKind::Proxy, err.message, err.elapsed_ms))?;
         let _ = stream.set_write_timeout(Some(remaining_timeout(deadline)));
         let connect_req = format!(
             "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: {}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
@@ -918,10 +1057,17 @@ fn http_hop_with(
             &parsed.host,
             parsed.port,
             deadline,
-            allow_restricted_target,
+            allow_loopback_test,
             started,
         )?;
-        connect_with_timeout(addr, Duration::from_millis(connect_timeout), started)?
+        let connect_timeout = deadline_remaining(deadline).ok_or_else(|| {
+            ProbeError::new(
+                ProbeErrorKind::Timeout,
+                "connect deadline exceeded",
+                started.elapsed().as_millis() as u64,
+            )
+        })?;
+        connect_with_timeout(addr, connect_timeout.min(MAX_CONNECT_TIMEOUT), started)?
     };
     let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)));
     let _ = stream.set_write_timeout(Some(remaining_timeout(deadline)));
@@ -1013,34 +1159,97 @@ pub(crate) fn http_get_custom_for_test(
     http_get_custom_policy(url, proxy, timeout_ms, max_body, user_agent, true)
 }
 
-fn http_get_custom_policy(
+fn check_redirect_transition(
+    current: &str,
+    next: &str,
+    started: Instant,
+) -> Result<(), ProbeError> {
+    let current_https = current.to_ascii_lowercase().starts_with("https://");
+    let next_lower = next.to_ascii_lowercase();
+    let next_https = next_lower.starts_with("https://");
+    let next_http = next_lower.starts_with("http://");
+    if !next_https && !next_http {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "refused unsupported redirect scheme",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    if current_https && !next_https {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "refused https to http redirect",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_redirect_target(
+    current: &str,
+    location: &str,
+    proxy: Option<&str>,
+    deadline: Instant,
+    allow_loopback_test: bool,
+    started: Instant,
+) -> Result<String, ProbeError> {
+    let next = absolute_redirect(current, location);
+    check_redirect_transition(current, &next, started)?;
+    let parsed = validate_public_http_url(&next, allow_loopback_test, started)?;
+    if proxy.is_some() {
+        validate_proxy_target_resolution(
+            &parsed.host,
+            parsed.port,
+            deadline,
+            allow_loopback_test,
+            started,
+        )?;
+    } else {
+        resolve_public_first(
+            &parsed.host,
+            parsed.port,
+            deadline,
+            allow_loopback_test,
+            started,
+        )?;
+    }
+    Ok(next)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_follow_redirects(
     url: &str,
     proxy: Option<&str>,
     timeout_ms: u64,
     max_body: usize,
     user_agent: &str,
+    extra_headers: &[(&str, &str)],
     allow_loopback_test: bool,
-) -> Result<FetchedHttp, ProbeError> {
+    deadline_message: &'static str,
+) -> Result<(RawHttp, u64, Instant), ProbeError> {
     let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
     let mut current = url.to_string();
     let mut first_ttfb: Option<u64> = None;
-    for _hop in 0..4 {
-        let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-        if remaining < 100 {
-            return Err(ProbeError::new(
-                ProbeErrorKind::Timeout,
-                "subscription fetch deadline exceeded",
-                started.elapsed().as_millis() as u64,
-            ));
+    for _hop in 0..MAX_REDIRECTS {
+        match deadline_remaining(deadline) {
+            Some(remaining) if remaining >= MIN_REDIRECT_DEADLINE => {}
+            _ => {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::Timeout,
+                    deadline_message,
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
         }
         let raw = http_hop_with(
             &current,
             proxy,
-            remaining,
+            deadline,
+            started,
             max_body,
             user_agent,
-            &[],
-            true,
+            extra_headers,
             allow_loopback_test,
         )?;
         if first_ttfb.is_none() {
@@ -1049,55 +1258,52 @@ fn http_get_custom_policy(
         if matches!(raw.status, 301 | 302 | 303 | 307 | 308)
             && let Some(location) = raw.location.as_deref()
         {
-            let next = absolute_redirect(&current, location);
-            if current.to_ascii_lowercase().starts_with("https://")
-                && !next.to_ascii_lowercase().starts_with("https://")
-            {
-                return Err(ProbeError::new(
-                    ProbeErrorKind::Protocol,
-                    "refused https to http redirect",
-                    started.elapsed().as_millis() as u64,
-                ));
-            }
-            if next.starts_with("https://") || next.starts_with("http://") {
-                let parsed = parse_url(&next).ok_or_else(|| {
-                    ProbeError::new(ProbeErrorKind::Protocol, "invalid redirect url", 0)
-                })?;
-                if proxy.is_some() {
-                    if !allow_loopback_test {
-                        validate_proxy_target_host(&parsed.host, started)?;
-                    }
-                } else {
-                    resolve_public_first(
-                        &parsed.host,
-                        parsed.port,
-                        Instant::now() + Duration::from_millis(remaining.max(100)),
-                        allow_loopback_test,
-                        started,
-                    )?;
-                }
-                current = next;
-                continue;
-            }
-            return Err(ProbeError::new(
-                ProbeErrorKind::Protocol,
-                "refused unsupported redirect scheme",
-                started.elapsed().as_millis() as u64,
-            ));
+            let next = resolve_redirect_target(
+                &current,
+                location,
+                proxy,
+                deadline,
+                allow_loopback_test,
+                started,
+            )?;
+            current = next;
+            continue;
         }
-        return Ok(FetchedHttp {
-            status: raw.status,
-            body: raw.body,
-            headers: raw.headers,
-            ttfb_ms: first_ttfb.unwrap_or(raw.ttfb_ms),
-            truncated: raw.truncated,
-        });
+        let ttfb_ms = first_ttfb.unwrap_or(raw.ttfb_ms);
+        return Ok((raw, ttfb_ms, started));
     }
     Err(ProbeError::new(
         ProbeErrorKind::Protocol,
         "too many redirects",
         started.elapsed().as_millis() as u64,
     ))
+}
+
+fn http_get_custom_policy(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+    user_agent: &str,
+    allow_loopback_test: bool,
+) -> Result<FetchedHttp, ProbeError> {
+    let (raw, ttfb_ms, _started) = http_follow_redirects(
+        url,
+        proxy,
+        timeout_ms,
+        max_body,
+        user_agent,
+        &[],
+        allow_loopback_test,
+        "subscription fetch deadline exceeded",
+    )?;
+    Ok(FetchedHttp {
+        status: raw.status,
+        body: raw.body,
+        headers: raw.headers,
+        ttfb_ms,
+        truncated: raw.truncated,
+    })
 }
 
 /// Performs one HTTP GET with an optional explicit HTTP proxy. Uses a
@@ -1111,36 +1317,43 @@ pub fn http_probe(
     timeout_ms: u64,
     max_body: usize,
 ) -> Result<HttpResult, ProbeError> {
-    let started = Instant::now();
-    let mut current = url.to_string();
-    let mut first_ttfb: Option<u64> = None;
-    for _hop in 0..4 {
-        let raw = http_hop(&current, proxy, timeout_ms, max_body)?;
-        if first_ttfb.is_none() {
-            first_ttfb = Some(raw.ttfb_ms);
-        }
-        if matches!(raw.status, 301 | 302 | 303 | 307 | 308)
-            && let Some(location) = raw.location.as_deref()
-        {
-            let next = absolute_redirect(&current, location);
-            if next.starts_with("https://") || next.starts_with("http://") {
-                current = next;
-                continue;
-            }
-        }
-        return Ok(HttpResult {
-            status: raw.status,
-            ttfb_ms: first_ttfb.unwrap_or(raw.ttfb_ms),
-            total_ms: started.elapsed().as_millis() as u64,
-            body: String::from_utf8_lossy(&raw.body).to_string(),
-            truncated: raw.truncated,
-        });
-    }
-    Err(ProbeError::new(
-        ProbeErrorKind::Protocol,
-        "too many redirects",
-        started.elapsed().as_millis() as u64,
-    ))
+    http_probe_policy(url, proxy, timeout_ms, max_body, false)
+}
+
+#[cfg(test)]
+pub(crate) fn http_probe_for_test(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+) -> Result<HttpResult, ProbeError> {
+    http_probe_policy(url, proxy, timeout_ms, max_body, true)
+}
+
+fn http_probe_policy(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+    allow_loopback_test: bool,
+) -> Result<HttpResult, ProbeError> {
+    let (raw, ttfb_ms, started) = http_follow_redirects(
+        url,
+        proxy,
+        timeout_ms,
+        max_body,
+        WEIR_UA,
+        &[],
+        allow_loopback_test,
+        "probe deadline exceeded",
+    )?;
+    Ok(HttpResult {
+        status: raw.status,
+        ttfb_ms,
+        total_ms: started.elapsed().as_millis() as u64,
+        body: String::from_utf8_lossy(&raw.body).to_string(),
+        truncated: raw.truncated,
+    })
 }
 
 fn absolute_redirect(base: &str, location: &str) -> String {
@@ -1148,10 +1361,22 @@ fn absolute_redirect(base: &str, location: &str) -> String {
     if let Some((cut, _)) = location.match_indices("http").nth(1) {
         location = location[..cut].trim_end();
     }
-    if location.starts_with("http://") || location.starts_with("https://") {
+    let lower = location.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         return location.to_string();
     }
-    let scheme = if base.starts_with("https://") {
+    if let Some(colon) = location.find(':') {
+        let scheme = &location[..colon];
+        if !scheme.is_empty()
+            && scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        {
+            return location.to_string();
+        }
+    }
+    let scheme = if base.to_ascii_lowercase().starts_with("https://") {
         "https"
     } else {
         "http"
@@ -1661,7 +1886,9 @@ impl Default for AuditConfig {
 
 fn valid_http_url(value: &str) -> bool {
     let trimmed = value.trim();
-    trimmed.len() <= 300 && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    !trimmed.is_empty()
+        && trimmed.len() <= 300
+        && validate_public_http_url(trimmed, false, Instant::now()).is_ok()
 }
 
 fn string_list(value: Option<&Value>, fallback: &[String], cap: usize) -> Vec<String> {
@@ -2258,7 +2485,73 @@ pub fn append_log_line(home: &Path, log_name: &str, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+
+    fn spawn_single_response(
+        delay: Duration,
+        response: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let _ = stream.write_all(&response);
+            }
+        });
+        (port, handle)
+    }
+
+    fn spawn_optional_response(
+        stop: Arc<AtomicBool>,
+        response: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(&response);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    fn spawn_stalled_server() -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let mut wait = [0u8; 8];
+                let _ = stream.read(&mut wait);
+            }
+        });
+        (port, handle)
+    }
 
     #[test]
     fn parse_ip_echo_supports_json_trace_and_plain() {
@@ -2661,5 +2954,394 @@ mod tests {
             .expect_err("literal fake-ip address must stay blocked");
         assert_eq!(literal.kind, ProbeErrorKind::Protocol);
         assert!(static_host_forbidden("198.18.0.1"));
+    }
+
+    #[test]
+    fn strict_http_probe_blocks_non_public_initial_urls() {
+        let blocked = [
+            "http://127.0.0.1/",
+            "http://10.1.2.3/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0/",
+            "http://224.0.0.1/",
+            "http://255.255.255.255/",
+            "http://192.0.2.1/",
+            "http://198.51.100.1/",
+            "http://203.0.113.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[fe80::1]/",
+            "http://[2001:db8::1]/",
+            "http://localhost:8080/",
+            "http://printer.local/",
+            "https://user:pass@example.com/",
+            "http://example.com:0/",
+            "https://",
+            "http://example.com\\@127.0.0.1/",
+        ];
+        let proxy = "http://127.0.0.1:9";
+        for (index, url) in blocked.iter().enumerate() {
+            let direct = http_probe(url, None, 300, 1024)
+                .expect_err("strict probe must reject non-public direct targets");
+            assert_eq!(
+                direct.kind,
+                ProbeErrorKind::Protocol,
+                "blocked direct case {index}"
+            );
+            let via_proxy = http_probe(url, Some(proxy), 300, 1024)
+                .expect_err("strict probe must reject non-public proxied targets");
+            assert_eq!(
+                via_proxy.kind,
+                ProbeErrorKind::Protocol,
+                "blocked proxy case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_http_probe_blocks_domain_resolving_to_private_address() {
+        let _private = test_dns::override_host(
+            "private-resolve.example.test",
+            &["10.20.30.40".parse().unwrap()],
+        );
+        let err = http_probe("http://private-resolve.example.test/", None, 500, 1024)
+            .expect_err("domain resolving private must be blocked");
+        assert_eq!(
+            err.kind,
+            ProbeErrorKind::Protocol,
+            "resolved private must be protocol blocked"
+        );
+        assert!(
+            err.message.contains("not public") || err.message.contains("blocked"),
+            "resolved private error must mention public policy"
+        );
+        let via_proxy = http_probe(
+            "http://private-resolve.example.test/",
+            Some("http://127.0.0.1:9"),
+            500,
+            1024,
+        )
+        .expect_err("domain resolving private via proxy must be blocked");
+        assert_eq!(
+            via_proxy.kind,
+            ProbeErrorKind::Protocol,
+            "resolved private via proxy must be protocol blocked"
+        );
+        let _loopback = test_dns::override_host(
+            "loopback-resolve.example.test",
+            &["127.0.0.1".parse().unwrap()],
+        );
+        let err = http_probe("http://loopback-resolve.example.test/", None, 500, 1024)
+            .expect_err("domain resolving loopback must be blocked");
+        assert_eq!(
+            err.kind,
+            ProbeErrorKind::Protocol,
+            "resolved loopback must be protocol blocked"
+        );
+        let via_proxy = http_probe(
+            "http://loopback-resolve.example.test/",
+            Some("http://127.0.0.1:9"),
+            500,
+            1024,
+        )
+        .expect_err("domain resolving loopback via proxy must be blocked");
+        assert_eq!(
+            via_proxy.kind,
+            ProbeErrorKind::Protocol,
+            "resolved loopback via proxy must be protocol blocked"
+        );
+    }
+
+    #[test]
+    fn http_probe_blocks_redirect_to_non_public_targets() {
+        for location in [
+            "http://10.0.0.1/internal",
+            "http://169.254.169.254/latest/meta-data",
+            "http://192.168.1.1/admin",
+        ] {
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let (port, handle) = spawn_single_response(Duration::ZERO, response.into_bytes());
+            let url = format!("http://127.0.0.1:{port}/start");
+            let err = http_probe_for_test(&url, None, 1_000, 1024)
+                .expect_err("redirect to private target must be blocked");
+            handle.join().unwrap();
+            assert_eq!(err.kind, ProbeErrorKind::Protocol);
+            assert!(err.message.contains("blocked"), "redirect must be blocked");
+        }
+    }
+
+    #[test]
+    fn redirect_target_policy_blocks_loopback_and_private_under_production_policy() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        for (index, location) in [
+            "http://127.0.0.1:9/secret",
+            "http://[::1]:9/secret",
+            "http://localhost:9/secret",
+            "http://10.0.0.1/secret",
+            "http://169.254.169.254/latest/meta-data",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let err = resolve_redirect_target(
+                "http://example.com/start",
+                location,
+                None,
+                deadline,
+                false,
+                started,
+            )
+            .expect_err("production redirect policy must block non-public targets");
+            assert_eq!(
+                err.kind,
+                ProbeErrorKind::Protocol,
+                "redirect policy case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_transition_rejects_downgrade_and_unsupported_schemes() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        let err = check_redirect_transition(
+            "https://example.com/start",
+            "http://example.com/next",
+            started,
+        )
+        .expect_err("https to http downgrade must be rejected");
+        assert_eq!(err.kind, ProbeErrorKind::Protocol);
+        assert!(
+            err.message.contains("https to http"),
+            "downgrade error must be explicit"
+        );
+        let err = resolve_redirect_target(
+            "https://example.com/start",
+            "http://example.com/next",
+            None,
+            deadline,
+            false,
+            started,
+        )
+        .expect_err("redirect target must reject https downgrade");
+        assert_eq!(err.kind, ProbeErrorKind::Protocol);
+
+        let err = check_redirect_transition(
+            "https://example.com/start",
+            "ftp://example.com/next",
+            started,
+        )
+        .expect_err("unsupported redirect scheme must be rejected");
+        assert_eq!(err.kind, ProbeErrorKind::Protocol);
+        assert!(
+            err.message.contains("unsupported redirect scheme"),
+            "unsupported scheme error must be explicit"
+        );
+        assert!(
+            check_redirect_transition("http://example.com/a", "https://example.com/b", started)
+                .is_ok(),
+            "upgrade redirect must be allowed"
+        );
+        assert!(
+            check_redirect_transition("https://example.com/a", "https://example.com/b", started)
+                .is_ok(),
+            "same-scheme https redirect must be allowed"
+        );
+        assert_eq!(
+            absolute_redirect("https://example.com/a", "ftp://example.com/b"),
+            "ftp://example.com/b"
+        );
+        assert_eq!(
+            absolute_redirect("https://example.com/a", "javascript:alert(1)"),
+            "javascript:alert(1)"
+        );
+    }
+
+    #[test]
+    fn http_probe_keeps_one_deadline_across_redirect_hops() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ok_response =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec();
+        let (ok_port, ok_handle) = spawn_optional_response(stop.clone(), ok_response);
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{ok_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (redirect_port, redirect_handle) =
+            spawn_single_response(Duration::from_millis(550), redirect.into_bytes());
+        let url = format!("http://127.0.0.1:{redirect_port}/start");
+        let started = Instant::now();
+        let err = http_probe_for_test(&url, None, 600, 1024)
+            .expect_err("shared deadline must expire across redirect hops");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        redirect_handle.join().unwrap();
+        ok_handle.join().unwrap();
+        assert_eq!(err.kind, ProbeErrorKind::Timeout);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shared deadline must not wait for a fresh per-hop timeout"
+        );
+    }
+
+    #[test]
+    fn http_probe_enforces_deadline_during_read_stage() {
+        let (port, handle) = spawn_stalled_server();
+        let url = format!("http://127.0.0.1:{port}/stall");
+        let started = Instant::now();
+        let err = http_probe_for_test(&url, None, 150, 1024)
+            .expect_err("read stage must honor the shared deadline");
+        assert_eq!(err.kind, ProbeErrorKind::Timeout);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "read deadline must not hang"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn strict_http_probe_blocks_loopback_while_test_helper_reaches_local_mock() {
+        let response =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec();
+        let (port, handle) = spawn_single_response(Duration::ZERO, response);
+        let url = format!("http://127.0.0.1:{port}/local");
+        let blocked = http_probe(&url, None, 800, 1024)
+            .expect_err("production probe must block loopback targets");
+        assert_eq!(blocked.kind, ProbeErrorKind::Protocol);
+        assert!(
+            blocked.message.contains("blocked"),
+            "loopback block must be explicit"
+        );
+        let ok = http_probe_for_test(&url, None, 800, 1024)
+            .expect("test-only helper must allow loopback mock");
+        handle.join().unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, "ok");
+    }
+
+    #[test]
+    fn public_http_urls_pass_strict_validation_without_network() {
+        let started = Instant::now();
+        for (index, url) in [
+            "https://api.openai.com/v1/models",
+            "https://www.gstatic.com/generate_204",
+            "https://api.ipify.org?format=json",
+            "http://example.com/",
+            "https://1.1.1.1/sub",
+            "https://[2606:4700:4700::1111]/",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                validate_public_http_url(url, false, started).is_ok(),
+                "public url case {index} must validate"
+            );
+        }
+        for (index, url) in [
+            "https://localhost/",
+            "http://127.0.0.1/",
+            "http://10.0.0.1/",
+            "http://169.254.169.254/",
+            "http://[::1]/",
+            "http://printer.local/",
+            "https://user:pass@example.com/",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                validate_public_http_url(url, false, started).is_err(),
+                "blocked url case {index} must reject"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_http_url_rejects_malformed_and_non_public_values() {
+        for (index, value) in [
+            "",
+            "https://",
+            "http://",
+            "https:///x",
+            "not a url",
+            "ftp://example.com/",
+            "https://127.0.0.1/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[fe80::1]/",
+            "http://localhost:8080/",
+            "http://printer.local/",
+            "https://user:pass@example.com/",
+            "https://example.com:0/",
+            "https://example.com:99999/",
+            "http://example.com\\@127.0.0.1/",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(!valid_http_url(value), "invalid audit url case {index}");
+        }
+    }
+
+    #[test]
+    fn valid_http_url_accepts_defaults_and_public_https_urls() {
+        let defaults = AuditConfig::default();
+        let mut urls = vec![defaults.dns_echo_url.clone()];
+        urls.extend(defaults.ip_echo_urls);
+        urls.extend(defaults.geo_urls);
+        urls.extend(defaults.domestic_urls);
+        urls.extend(defaults.overseas_urls);
+        urls.extend(defaults.ai_urls);
+        for (index, url) in urls.iter().enumerate() {
+            assert!(
+                valid_http_url(url),
+                "default audit url case {index} must be valid"
+            );
+        }
+        for (index, url) in [
+            "https://api.openai.com/v1/models",
+            "http://example.com/health",
+            "https://1.1.1.1/sub",
+            "https://[2606:4700:4700::1111]/",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                valid_http_url(url),
+                "public audit url case {index} must be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_config_falls_back_when_url_overrides_are_non_public() {
+        let dir = std::env::temp_dir().join(format!("weir-audit-cfg-urls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("audit.json"),
+            r#"{"dns_echo_url":"http://127.0.0.1:8080/echo","ip_echo_urls":["http://10.0.0.1/ip"],"geo_urls":["http://169.254.169.254/geo"],"domestic_urls":["http://localhost/"],"overseas_urls":["https://"],"ai_urls":["https://api.openai.com/v1/models","http://192.168.1.1/ai"]}"#,
+        )
+        .unwrap();
+        let cfg = load_audit_config(&dir);
+        let defaults = AuditConfig::default();
+        assert_eq!(cfg.dns_echo_url, defaults.dns_echo_url);
+        assert_eq!(cfg.ip_echo_urls, defaults.ip_echo_urls);
+        assert_eq!(cfg.geo_urls, defaults.geo_urls);
+        assert_eq!(cfg.domestic_urls, defaults.domestic_urls);
+        assert_eq!(cfg.overseas_urls, defaults.overseas_urls);
+        assert_eq!(cfg.ai_urls, vec!["https://api.openai.com/v1/models"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

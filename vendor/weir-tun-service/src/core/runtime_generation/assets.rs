@@ -218,6 +218,8 @@ pub(crate) async fn prepare_runtime(
     owner: &AuthenticatedOwner,
     bundle: &RuntimeBundle,
 ) -> Result<PreparedRuntime, ServiceError> {
+    // The service runs the core as LocalSystem; never trust client-side filtering.
+    let yaml = super::yaml_policy::sanitize_runtime_config(&bundle.yaml)?;
     let core = validate_core_path(&bundle.core_path)?;
     let owner_paths = ensure_owner_state_directory(&owner.identity)
         .map_err(|error| invalid_asset(format!("failed to secure owner state root: {error:#}")))?;
@@ -254,7 +256,7 @@ pub(crate) async fn prepare_runtime(
         runtime: runtime.clone(),
         stale_runtime_paths: Vec::new(),
         plan: plan_runtime_refresh(owner, bundle, &core, &runtime).await?,
-        yaml: bundle.yaml.clone(),
+        yaml,
         asset_bundle_root: core.trusted_asset_bundle_root(),
     };
     prepared.stale_runtime_paths = snapshot_stale_runtime_directories(owner_root, &runtime).await;

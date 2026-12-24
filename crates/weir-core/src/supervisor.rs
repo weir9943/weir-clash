@@ -381,14 +381,14 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn random_secret_hex() -> String {
+fn random_secret_hex() -> Result<String, String> {
     let mut buf = [0u8; 32];
-    fill_random(&mut buf);
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    fill_random(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(target_os = "windows")]
-fn fill_random(buf: &mut [u8]) {
+fn fill_random(buf: &mut [u8]) -> Result<(), String> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(
@@ -407,25 +407,14 @@ fn fill_random(buf: &mut [u8]) {
         )
     };
     if status != 0 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (ix, slot) in buf.iter_mut().enumerate() {
-            *slot = ((nanos.wrapping_shr((ix % 16) as u32 * 7)) & 0xff) as u8;
-        }
+        return Err(format!("BCryptGenRandom failed with status {status}"));
     }
+    Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
-fn fill_random(buf: &mut [u8]) {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    for (ix, slot) in buf.iter_mut().enumerate() {
-        *slot = ((nanos.wrapping_shr((ix % 16) as u32 * 7)) & 0xff) as u8;
-    }
+fn fill_random(_buf: &mut [u8]) -> Result<(), String> {
+    Err("no operating-system CSPRNG is available".to_string())
 }
 
 fn pick_free_port() -> Result<u16, String> {
@@ -561,12 +550,15 @@ impl Supervisor {
         let (listener, control_port) = bind_control_listener(requested_control_port)?;
 
         let started_at = now();
-        let token = random_secret_hex();
-        let ui_token = std::env::var("WEIR_UI_TOKEN")
+        let token = random_secret_hex()?;
+        let ui_token = match std::env::var("WEIR_UI_TOKEN")
             .ok()
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| is_lower_hex_64(value))
-            .unwrap_or_else(random_secret_hex);
+        {
+            Some(value) => value,
+            None => random_secret_hex()?,
+        };
         let (worker_tx, worker_rx) = channel();
         let subscriptions = SubscriptionManager::new(&paths);
         let profile_recovery = recover_active_profile(&paths, &subscriptions);
@@ -1046,6 +1038,13 @@ impl Supervisor {
                 }
             }
             "cli" | "mcp" => {
+                if req.op == "node_detail" {
+                    return Some(RpcResponse::err(
+                        id,
+                        "UNAUTHORIZED",
+                        "node_detail is UI-only and never exposed to CLI/MCP",
+                    ));
+                }
                 if matches!(
                     req.op.as_str(),
                     "install_tun_service" | "uninstall_tun_service" | "update_tun_service"
@@ -4551,7 +4550,7 @@ fn load_or_create_runtime(paths: &RuntimePaths) -> Result<RuntimeConfig, String>
         && is_lower_hex_64(&cfg.secret)
     {
         if runtime_ports_free(cfg.mixed_port, cfg.api_port) {
-            cfg.secret = random_secret_hex();
+            cfg.secret = random_secret_hex()?;
             save_runtime_config(paths, &cfg)?;
             return Ok(cfg);
         }
@@ -4571,7 +4570,7 @@ fn load_or_create_runtime(paths: &RuntimePaths) -> Result<RuntimeConfig, String>
     let cfg = RuntimeConfig {
         mixed_port,
         api_port,
-        secret: random_secret_hex(),
+        secret: random_secret_hex()?,
     };
     save_runtime_config(paths, &cfg)?;
     Ok(cfg)
@@ -6009,6 +6008,44 @@ mod tests {
             auth: "stress-token".to_string(),
             op: "update_tun_service".to_string(),
             params: json!({}),
+            source: "ui".to_string(),
+        };
+        let access = classify_op(&ui.op, &ui.params);
+        assert!(
+            sup.authorize(&ui, access).is_none(),
+            "UI caller must pass the permission gate"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn node_detail_is_rejected_for_cli_and_mcp_but_allowed_for_ui() {
+        let home = unique_test_home("node-detail-ui-only");
+        let sup = build_stress_supervisor(&home, 1, 1);
+        for source in ["cli", "mcp"] {
+            let req = RpcRequest {
+                v: CONTRACT_VERSION,
+                id: 1,
+                auth: "stress-cli-token".to_string(),
+                op: "node_detail".to_string(),
+                params: json!({"name": "node"}),
+                source: source.to_string(),
+            };
+            let access = classify_op(&req.op, &req.params);
+            let denied = sup
+                .authorize(&req, access)
+                .unwrap_or_else(|| panic!("node_detail from {source} must be rejected"));
+            assert!(!denied.ok);
+            let error = denied.error.expect("error");
+            assert_eq!(error.code, "UNAUTHORIZED");
+            assert!(error.message.contains("UI-only"), "{}", error.message);
+        }
+        let ui = RpcRequest {
+            v: CONTRACT_VERSION,
+            id: 2,
+            auth: "stress-token".to_string(),
+            op: "node_detail".to_string(),
+            params: json!({"name": "node"}),
             source: "ui".to_string(),
         };
         let access = classify_op(&ui.op, &ui.params);

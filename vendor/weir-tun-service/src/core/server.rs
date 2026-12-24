@@ -43,6 +43,9 @@ const IPC_MAX_RESTARTS: u32 = 10;
 const IPC_RESTART_WINDOW: Duration = Duration::from_secs(10);
 const IPC_MAX_BACKOFF: Duration = Duration::from_millis(500);
 const IPC_HANDLER_TIMEOUT: Duration = Duration::from_secs(25);
+/// Unauthenticated routes (`/magic`, `/version`, `/installation`) never need a
+/// large request body; reject oversized bodies before parsing or hashing.
+const MAX_UNAUTHENTICATED_REQUEST_BYTES: usize = 64 * 1024;
 /// Handler time a takeover needs after stopping the previous core.
 const TAKEOVER_RESERVE: Duration = CORE_IPC_READY_TIMEOUT.saturating_add(Duration::from_secs(4));
 /// Handler time a stop needs after the core has exited.
@@ -671,18 +674,52 @@ fn service_digest_opt_in(header: Option<&str>) -> bool {
     header == Some("true")
 }
 
+fn reject_oversized_unauthenticated_request(
+    ctx: &kode_bridge::RequestContext,
+) -> Option<Result<HttpResponse>> {
+    let header_too_large = match ctx.headers.get(http::header::CONTENT_LENGTH) {
+        Some(value) => match value
+            .to_str()
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+        {
+            Some(length) => length > MAX_UNAUTHENTICATED_REQUEST_BYTES as u64,
+            None => true,
+        },
+        None => false,
+    };
+    if ctx.body.len() > MAX_UNAUTHENTICATED_REQUEST_BYTES || header_too_large {
+        return Some(json_response::<()>(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            "request body exceeds the unauthenticated size limit",
+            None,
+        ));
+    }
+    None
+}
+
 fn create_ipc_router() -> Result<Router> {
     let router = Router::new()
         .get(IpcCommand::Magic.as_ref(), |ctx| async move {
+            if let Some(response) = reject_oversized_unauthenticated_request(&ctx) {
+                return response;
+            }
             trace!("Received Magic command");
             ipc_request_context_to_auth_context(&ctx)?;
             Ok(HttpResponse::builder().text("WeirTun!").build())
         })
         .get(IpcCommand::GetVersion.as_ref(), |ctx| async move {
+            if let Some(response) = reject_oversized_unauthenticated_request(&ctx) {
+                return response;
+            }
             ipc_request_context_to_auth_context(&ctx)?;
             ok_json(ProtocolInfo::current())
         })
         .post(IpcCommand::InspectInstallation.as_ref(), |ctx| async move {
+            if let Some(response) = reject_oversized_unauthenticated_request(&ctx) {
+                return response;
+            }
             ipc_request_context_to_auth_context(&ctx)?;
             if let Err(error) = require_protocol_version(&ctx) {
                 return service_error(error);
@@ -1097,6 +1134,75 @@ mod owner_lifecycle_tests {
         assert!(!parse(Some("TRUE")));
         assert!(!parse(Some("1")));
         assert!(parse(Some("true")));
+    }
+
+    fn unauthenticated_context(
+        method: http::Method,
+        path: &str,
+        body: Vec<u8>,
+        content_length: Option<&'static str>,
+    ) -> anyhow::Result<kode_bridge::RequestContext> {
+        let mut headers = http::HeaderMap::new();
+        if let Some(length) = content_length {
+            headers.insert(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_static(length),
+            );
+        }
+        Ok(kode_bridge::RequestContext {
+            method,
+            uri: path.parse()?,
+            path_params: Default::default(),
+            headers,
+            body: body.into(),
+            client_info: kode_bridge::ClientInfo {
+                connection_id: 1,
+                connected_at: std::time::Instant::now(),
+                peer_credentials: Default::default(),
+            },
+            timestamp: std::time::Instant::now(),
+        })
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_routes_reject_oversized_bodies_before_parsing() -> anyhow::Result<()> {
+        let router = super::create_ipc_router()?;
+        let routes = [
+            (http::Method::GET, "/magic"),
+            (http::Method::GET, "/version"),
+            (http::Method::POST, "/installation"),
+        ];
+        for (index, (method, path)) in routes.iter().enumerate() {
+            let (handler, _) = router
+                .find_handler_and_params(method, path)
+                .ok_or_else(|| anyhow::anyhow!("route fixture {} must be registered", index))?;
+
+            let oversized = vec![b'x'; super::MAX_UNAUTHENTICATED_REQUEST_BYTES + 1];
+            let context = unauthenticated_context(method.clone(), path, oversized, None)?;
+            let response = handler(context).await?;
+            assert_eq!(
+                response.status,
+                http::StatusCode::PAYLOAD_TOO_LARGE,
+                "oversized body fixture {} must be rejected",
+                index
+            );
+            let body: super::Response<()> = serde_json::from_slice(&response.body)?;
+            assert_eq!(body.code, http::StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+            assert_eq!(
+                body.message,
+                "request body exceeds the unauthenticated size limit"
+            );
+
+            let context = unauthenticated_context(method.clone(), path, Vec::new(), Some("70000"))?;
+            let response = handler(context).await?;
+            assert_eq!(
+                response.status,
+                http::StatusCode::PAYLOAD_TOO_LARGE,
+                "oversized header fixture {} must be rejected",
+                index
+            );
+        }
+        Ok(())
     }
 
     #[cfg(all(unix, feature = "test"))]

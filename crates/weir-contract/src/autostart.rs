@@ -264,7 +264,7 @@ pub fn parse_helper_args(args: &[String]) -> Result<AutostartHelperCommand, Stri
                 return Err("register requires exactly one user SID argument".to_string());
             }
             let sid = &args[1];
-            validate_sid(sid)?;
+            validate_helper_sid(sid)?;
             Ok(AutostartHelperCommand::Register { sid: sid.clone() })
         }
         Some("remove") => {
@@ -410,6 +410,17 @@ pub fn install_location(exe: &Path) -> Result<InstallLocation, String> {
         )
         .to_string());
     }
+    for name in ["PUBLIC", "PROGRAMDATA", "ALLUSERSPROFILE"] {
+        if let Some(dir) = env_dir(name)
+            && (text == dir || text.starts_with(&format!("{dir}\\")))
+        {
+            return Err(weir_text!(
+                "拒绝把公用目录中的可执行文件注册为自启目标",
+                "Refusing to autostart an executable from a shared public directory"
+            )
+            .to_string());
+        }
+    }
     if let Some(local) = env_dir("LOCALAPPDATA")
         && text.starts_with(&format!("{local}\\"))
     {
@@ -505,6 +516,77 @@ fn validate_sid(sid: &str) -> Result<(), String> {
             "Current user SID is invalid; refusing to build the scheduled task"
         )
         .to_string());
+    }
+    Ok(())
+}
+
+fn validate_helper_sid(sid: &str) -> Result<(), String> {
+    validate_sid(sid)?;
+    let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
+        return Err("autostart helper accepts only interactive domain user SIDs".to_string());
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    if parts.len() < 4
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return Err("autostart helper rejected a malformed domain user SID".to_string());
+    }
+    let rid = parts
+        .last()
+        .and_then(|part| part.parse::<u64>().ok())
+        .ok_or_else(|| "autostart helper rejected an invalid user RID".to_string())?;
+    if rid < 1000 {
+        return Err(
+            "autostart helper rejected a well-known or non-interactive account SID".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_helper_target(target: &Path) -> Result<(), String> {
+    validate_exe_path(target)?;
+    let metadata = std::fs::symlink_metadata(target).map_err(|err| {
+        format!(
+            "cannot inspect the autostart target {}: {err}",
+            target.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err("autostart target is not an ordinary file".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("autostart target is a reparse point".to_string());
+        }
+    }
+    let canonical_raw = std::fs::canonicalize(target).map_err(|err| {
+        format!(
+            "cannot canonicalize the autostart target {}: {err}",
+            target.display()
+        )
+    })?;
+    let canonical = {
+        #[cfg(target_os = "windows")]
+        {
+            let text = canonical_raw.to_string_lossy();
+            match text.strip_prefix(r"\\?\") {
+                Some(stripped) => PathBuf::from(stripped),
+                None => canonical_raw,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            canonical_raw
+        }
+    };
+    validate_exe_path(&canonical)?;
+    if !same_exe_path(&canonical.to_string_lossy(), &target.to_string_lossy()) {
+        return Err("autostart target resolves through a link or reparse point".to_string());
     }
     Ok(())
 }
@@ -882,6 +964,30 @@ mod tests {
         assert!(validate_exe_path(&exe(r"C:\Apps\Weir\Weir.exe")).is_ok());
         let injected = std::path::PathBuf::from("C:\\Apps\\We\"ir\\Weir.exe");
         assert!(validate_exe_path(&injected).is_err());
+    }
+
+    #[test]
+    fn helper_sid_validation_rejects_well_known_and_system_sids() {
+        assert!(validate_helper_sid("S-1-5-21-1-2-3-1001").is_ok());
+        assert!(validate_helper_sid("S-1-5-21-123456789-123456789-123456789-1002").is_ok());
+        for rejected in [
+            "S-1-5-18",
+            "S-1-5-19",
+            "S-1-5-20",
+            "S-1-5-32-544",
+            "S-1-1-0",
+            "S-1-5-21-1-2-3-500",
+            "S-1-5-21-1-2-3-501",
+            "S-1-5-21-1-2-3-503",
+            "S-1-5-21-1-2-3-1001\"><Command>",
+            "S-1-5-21-1-2-3-x",
+            "S-1-5-21-1-2-3",
+        ] {
+            assert!(
+                validate_helper_sid(rejected).is_err(),
+                "well-known or malformed helper SID must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -1287,7 +1393,7 @@ mod windows_impl {
         AUTOSTART_HELPER_FLAG, AUTOSTART_RUN_KEY, AUTOSTART_RUN_VALUE, AUTOSTART_TASK_NAME,
         AutostartBackend, AutostartFailure, PROTECTED_STAGING_DIR_SDDL,
         PROTECTED_STAGING_FILE_SDDL, elevated_target_exe, encode_task_xml, extract_task_command,
-        task_xml, validate_sid,
+        task_xml, validate_helper_sid, validate_helper_target,
     };
 
     type Handle = *mut c_void;
@@ -1603,7 +1709,23 @@ mod windows_impl {
         Ok(path)
     }
 
-    fn security_descriptor(sddl: &str) -> Result<*mut c_void, String> {
+    struct LocalSecurityDescriptor(*mut c_void);
+
+    impl LocalSecurityDescriptor {
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for LocalSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    fn security_descriptor(sddl: &str) -> Result<LocalSecurityDescriptor, String> {
         let wide = wide(sddl);
         let mut descriptor: *mut c_void = std::ptr::null_mut();
         let converted = unsafe {
@@ -1620,7 +1742,7 @@ mod windows_impl {
                 std::io::Error::last_os_error()
             ));
         }
-        Ok(descriptor)
+        Ok(LocalSecurityDescriptor(descriptor))
     }
 
     fn sid_matches_well_known(sid: *mut c_void, kind: i32) -> bool {
@@ -2030,13 +2152,16 @@ mod windows_impl {
                         return Err(format!("{label} DACL contains a truncated ACE"));
                     }
                     let sid = unsafe { ace.cast::<u8>().add(8).cast::<c_void>() };
-                    if unsafe { IsValidSid(sid) } == 0 {
-                        return Err(format!("{label} DACL contains an invalid SID"));
-                    }
                     let sub_authorities = unsafe { *sid.cast::<u8>().add(1) } as usize;
+                    if sub_authorities > 15 {
+                        return Err(format!("{label} DACL contains an out-of-bounds SID"));
+                    }
                     let sid_size = 8 + 4 * sub_authorities;
                     if sid_size > ace_size - 8 {
                         return Err(format!("{label} DACL contains an out-of-bounds SID"));
+                    }
+                    if unsafe { IsValidSid(sid) } == 0 {
+                        return Err(format!("{label} DACL contains an invalid SID"));
                     }
                     let sid_trusted = sid_is_system_or_admin(sid)
                         || (allow_test_owner_or_rights && sid_is_test_trusted(sid));
@@ -2103,13 +2228,13 @@ mod windows_impl {
         let descriptor = security_descriptor(PROTECTED_STAGING_DIR_SDDL)?;
         let attributes = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-            lp_security_descriptor: descriptor,
+            lp_security_descriptor: descriptor.as_ptr(),
             b_inherit_handle: 0,
         };
         let wide = wide_path(path)?;
         let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
         let error = std::io::Error::last_os_error();
-        unsafe { LocalFree(descriptor) };
+        drop(descriptor);
         if created == 0 && error.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
             return Err(format!(
                 "cannot create protected staging directory {path:?}: {error}"
@@ -2136,7 +2261,7 @@ mod windows_impl {
         let descriptor = security_descriptor(PROTECTED_STAGING_FILE_SDDL)?;
         let attributes = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-            lp_security_descriptor: descriptor,
+            lp_security_descriptor: descriptor.as_ptr(),
             b_inherit_handle: 0,
         };
         let wide = wide_path(path)?;
@@ -2152,7 +2277,7 @@ mod windows_impl {
             )
         };
         let error = std::io::Error::last_os_error();
-        unsafe { LocalFree(descriptor) };
+        drop(descriptor);
         if handle == INVALID_HANDLE_VALUE {
             return Err(format!(
                 "cannot create protected task XML {path:?}: {error}"
@@ -2184,13 +2309,13 @@ mod windows_impl {
                 let descriptor = security_descriptor(PROTECTED_STAGING_DIR_SDDL)?;
                 let attributes = SecurityAttributes {
                     n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-                    lp_security_descriptor: descriptor,
+                    lp_security_descriptor: descriptor.as_ptr(),
                     b_inherit_handle: 0,
                 };
                 let wide = wide_path(&candidate)?;
                 let result = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
                 let error = std::io::Error::last_os_error();
-                unsafe { LocalFree(descriptor) };
+                drop(descriptor);
                 if result != 0 {
                     created = Some(candidate);
                     break;
@@ -2251,10 +2376,19 @@ mod windows_impl {
         if !is_process_elevated() {
             return Err("autostart helper requires an elevated process token".to_string());
         }
-        validate_sid(sid)?;
+        validate_helper_sid(sid)?;
+        let current_sid = current_user_sid().ok_or_else(|| {
+            "cannot resolve the current user SID for autostart registration".to_string()
+        })?;
+        if !sid.eq_ignore_ascii_case(&current_sid) {
+            return Err(
+                "autostart helper SID does not match the elevated user account".to_string(),
+            );
+        }
         let current = std::env::current_exe()
             .map_err(|err| format!("cannot resolve the helper executable: {err}"))?;
         let target = elevated_target_exe(&current)?;
+        validate_helper_target(&target)?;
         let xml = task_xml(&target, sid)?;
         let bytes = encode_task_xml(&xml);
         register_task_protected(&bytes)
@@ -2316,7 +2450,7 @@ mod windows_impl {
                 CloseHandle(token);
                 return None;
             }
-            let sid = *(buffer.as_ptr() as *const *mut c_void);
+            let sid = std::ptr::read_unaligned(buffer.as_ptr() as *const *mut c_void);
             CloseHandle(token);
             if sid.is_null() {
                 return None;
@@ -2385,6 +2519,7 @@ mod windows_impl {
                 )
             })?;
             let target = elevated_target_exe(&current).map_err(AutostartFailure::from_backend)?;
+            validate_helper_target(&target).map_err(AutostartFailure::from_backend)?;
             let sid = current_user_sid().ok_or_else(|| {
                 AutostartFailure::new(
                     "AUTOSTART_FAILED",
@@ -2479,12 +2614,12 @@ mod windows_impl {
             let descriptor = security_descriptor(&test_sddl)?;
             let attributes = SecurityAttributes {
                 n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-                lp_security_descriptor: descriptor,
+                lp_security_descriptor: descriptor.as_ptr(),
                 b_inherit_handle: 0,
             };
             let wide = wide_path(&path)?;
             let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
-            unsafe { LocalFree(descriptor) };
+            drop(descriptor);
             if created == 0 {
                 return Err(format!(
                     "cannot create test directory: {}",
@@ -2512,13 +2647,13 @@ mod windows_impl {
                 security_descriptor("D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
             let attributes = SecurityAttributes {
                 n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-                lp_security_descriptor: descriptor,
+                lp_security_descriptor: descriptor.as_ptr(),
                 b_inherit_handle: 0,
             };
             let wide = wide_path(&path)?;
             let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
             let error = std::io::Error::last_os_error();
-            unsafe { LocalFree(descriptor) };
+            drop(descriptor);
             if created == 0 {
                 return Err(format!("cannot create permissive test directory: {error}"));
             }
@@ -2542,13 +2677,13 @@ mod windows_impl {
                 security_descriptor("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
             let attributes = SecurityAttributes {
                 n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-                lp_security_descriptor: descriptor,
+                lp_security_descriptor: descriptor.as_ptr(),
                 b_inherit_handle: 0,
             };
             let wide = wide_path(&run)?;
             let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
             let error = std::io::Error::last_os_error();
-            unsafe { LocalFree(descriptor) };
+            drop(descriptor);
             if created == 0 {
                 let _ = std::fs::remove_dir(&base);
                 return Err(format!("cannot create staging test directory: {error}"));

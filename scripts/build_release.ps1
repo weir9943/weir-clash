@@ -118,6 +118,7 @@ try {
             foreach ($envName in @("WEIR_TUN_SERVICE_SHA256", "WEIR_TUN_INSTALLER_SHA256", "WEIR_TUN_UNINSTALLER_SHA256", "WEIR_MIHOMO_SHA256")) {
                 Remove-Item -Path "Env:$envName" -ErrorAction SilentlyContinue
             }
+            $env:WEIR_MIHOMO_SHA256 = $pinnedMihomoSha256
             Push-Location $vendor
             try {
                 cargo build --release --features standalone,client --bin weir-tun-service --target-dir $tunTarget

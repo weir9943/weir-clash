@@ -802,6 +802,22 @@ def check_release_pins(root: Path):
             failures.append(f"{name} still hardcodes the cargo-audit version")
         if re.search(r"MIHOMO_(ZIP|EXE)_SHA256:\s*[0-9a-f]{64}", text):
             failures.append(f"{name} still hardcodes mihomo hashes")
+        if "./scripts/build_release.ps1 -Task tun-service" not in text:
+            failures.append(f"{name} does not build the TUN service through the pinned release script")
+    build_script_path = root / "scripts" / "build_release.ps1"
+    build_script_text = (
+        build_script_path.read_text(encoding="utf-8", errors="replace")
+        if build_script_path.is_file()
+        else ""
+    )
+    if "$env:WEIR_MIHOMO_SHA256 = $pinnedMihomoSha256" not in build_script_text:
+        failures.append("build_release.ps1 does not inject the pinned core anchor into the TUN installer build")
+    vendor_build_rs = root / "vendor" / "weir-tun-service" / "build.rs"
+    installer_rs = root / "vendor" / "weir-tun-service" / "src" / "bin" / "install_service.rs"
+    if not vendor_build_rs.is_file() or "WEIR_MIHOMO_SHA256" not in vendor_build_rs.read_text(encoding="utf-8", errors="replace"):
+        failures.append("vendor TUN build.rs does not track the pinned core anchor")
+    if not installer_rs.is_file() or 'option_env!("WEIR_MIHOMO_SHA256")' not in installer_rs.read_text(encoding="utf-8", errors="replace"):
+        failures.append("TUN installer does not embed the compile-time core anchor")
 
     files_match = re.search(r"(?ms)^\s*files=\(\s*\n(.*?)\n\s*\)", release_text)
     asset_count = 0

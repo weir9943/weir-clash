@@ -630,17 +630,25 @@ fn sid_to_string(bytes: &[u8]) -> Option<String> {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32;
+        fn IsValidSid(sid: *mut c_void) -> i32;
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
     }
-    if bytes.is_empty() {
+    if !(8..=68).contains(&bytes.len()) {
         return None;
     }
-    let mut buffer = bytes.to_vec();
+    let mut words = [0usize; 9];
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len());
+    }
+    let sid = words.as_mut_ptr().cast::<c_void>();
+    if unsafe { IsValidSid(sid) } == 0 {
+        return None;
+    }
     let mut out: *mut u16 = std::ptr::null_mut();
-    let ok = unsafe { ConvertSidToStringSidW(buffer.as_mut_ptr().cast::<c_void>(), &mut out) };
+    let ok = unsafe { ConvertSidToStringSidW(sid, &mut out) };
     if ok == 0 || out.is_null() {
         return None;
     }
@@ -758,6 +766,18 @@ fn run_write(args: &[String]) -> Result<(), UwpFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn sid_to_string_rejects_empty_oversized_and_malformed_buffers() {
+        assert!(sid_to_string(&[]).is_none());
+        assert!(sid_to_string(&[0u8; 69]).is_none());
+        assert!(sid_to_string(&[0u8; 12]).is_none());
+        let mut invalid_subauth = [0u8; 12];
+        invalid_subauth[0] = 1;
+        invalid_subauth[1] = 255;
+        assert!(sid_to_string(&invalid_subauth).is_none());
+    }
 
     fn installed() -> Vec<UwpAppView> {
         vec![
