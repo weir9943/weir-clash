@@ -1,14 +1,12 @@
+#[path = "../src/test_http.rs"]
+mod test_http;
+
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
-use std::time::Duration;
 
+use test_http::{MockHttpRequest, MockHttpResponse, MockHttpServer};
 use weir_updater::sha256_hex;
 
 const REAL_PREVIEW_2_VERSION: &str = "0.3.0-preview.2";
@@ -39,9 +37,7 @@ fn sign_bytes(pair: &minisign::KeyPair, bytes: &[u8]) -> String {
 }
 
 struct MockFeed {
-    base: String,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    server: MockHttpServer,
 }
 
 impl MockFeed {
@@ -49,107 +45,19 @@ impl MockFeed {
     where
         F: FnOnce(&str) -> HashMap<String, Vec<u8>>,
     {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock feed");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking mock feed");
-        let port = listener.local_addr().expect("mock addr").port();
-        let base = format!("http://127.0.0.1:{port}");
-        let routes = Arc::new(build_routes(&base));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let handle = std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        // Windows may inherit non-blocking mode from the listener;
-                        // force the accepted socket back to blocking with timeouts.
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        let Ok(clone) = stream.try_clone() else {
-                            continue;
-                        };
-                        let mut reader = BufReader::new(clone);
-                        let mut request_line = String::new();
-                        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                            let _ = stream.shutdown(Shutdown::Both);
-                            continue;
-                        }
-                        let target = request_line
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("")
-                            .to_string();
-                        let path = target.split('?').next().unwrap_or("").to_string();
-                        let mut content_length = 0usize;
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0
-                                || line == "\r\n"
-                                || line == "\n"
-                            {
-                                break;
-                            }
-                            if let Some(value) =
-                                line.to_ascii_lowercase().strip_prefix("content-length:")
-                            {
-                                content_length = value.trim().parse().unwrap_or(0);
-                            }
-                        }
-                        // Consume any request body so closing cannot reset the
-                        // connection with unread inbound bytes still queued.
-                        let mut remaining = content_length.min(1024 * 1024);
-                        let mut scratch = [0u8; 512];
-                        while remaining > 0 {
-                            let limit = remaining.min(scratch.len());
-                            match reader.read(&mut scratch[..limit]) {
-                                Ok(0) | Err(_) => break,
-                                Ok(read) => remaining -= read,
-                            }
-                        }
-                        drop(reader);
-                        let (status, body): (&str, &[u8]) = match routes.get(&path) {
-                            Some(body) => ("200 OK", body.as_slice()),
-                            None => ("404 Not Found", &[]),
-                        };
-                        let header = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(body);
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(Shutdown::Write);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                        let mut drain = [0u8; 64];
-                        let _ = stream.read(&mut drain);
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
+        let server = MockHttpServer::start(|base| {
+            let routes = build_routes(base);
+            move |request: &MockHttpRequest| match routes.get(&request.path) {
+                Some(body) => MockHttpResponse::new(200, body.clone())
+                    .header("Content-Type", "application/octet-stream"),
+                None => MockHttpResponse::new(404, Vec::new()),
             }
         });
-        Self {
-            base,
-            stop,
-            handle: Some(handle),
-        }
+        Self { server }
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base, path)
-    }
-}
-
-impl Drop for MockFeed {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.server.url(path)
     }
 }
 

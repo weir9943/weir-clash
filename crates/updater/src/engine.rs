@@ -982,11 +982,9 @@ fn run_command_with_deadline(
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
-    use std::thread::JoinHandle;
+
+    use crate::test_http::{MockHttpRequest, MockHttpResponse, MockHttpServer};
 
     fn engine() -> UpdateEngine {
         UpdateEngine {
@@ -1109,12 +1107,10 @@ mod tests {
     }
 
     struct MockFeed {
-        base: String,
         routes: Arc<StdMutex<HashMap<String, Vec<u8>>>>,
         requests: Arc<StdMutex<Vec<String>>>,
         if_none_match: Arc<StdMutex<Vec<String>>>,
-        stop: Arc<AtomicBool>,
-        handle: Option<JoinHandle<()>>,
+        server: MockHttpServer,
     }
 
     impl MockFeed {
@@ -1122,100 +1118,48 @@ mod tests {
         where
             F: FnOnce(&str) -> HashMap<String, Vec<u8>>,
         {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock feed");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking mock feed");
-            let port = listener.local_addr().expect("mock addr").port();
-            let base = format!("http://127.0.0.1:{port}");
-            let routes = Arc::new(StdMutex::new(build_routes(&base)));
+            let routes = Arc::new(StdMutex::new(HashMap::new()));
             let requests = Arc::new(StdMutex::new(Vec::new()));
             let if_none_match = Arc::new(StdMutex::new(Vec::new()));
-            let stop = Arc::new(AtomicBool::new(false));
-            let thread_routes = routes.clone();
-            let thread_requests = requests.clone();
-            let thread_if_none_match = if_none_match.clone();
-            let thread_stop = stop.clone();
-            let handle = std::thread::spawn(move || {
-                while !thread_stop.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                            let Ok(clone) = stream.try_clone() else {
-                                continue;
-                            };
-                            let mut reader = BufReader::new(clone);
-                            let mut request_line = String::new();
-                            if reader.read_line(&mut request_line).is_err() {
-                                continue;
-                            }
-                            let target = request_line
-                                .split_whitespace()
-                                .nth(1)
-                                .unwrap_or("")
-                                .to_string();
-                            let path = target.split('?').next().unwrap_or("").to_string();
-                            let mut etag_in = String::new();
-                            loop {
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0
-                                    || line == "\r\n"
-                                    || line == "\n"
-                                {
-                                    break;
-                                }
-                                if let Some((key, value)) = line.split_once(':')
-                                    && key.eq_ignore_ascii_case("if-none-match")
-                                {
-                                    etag_in = value.trim().to_string();
-                                }
-                            }
-                            thread_requests.lock().unwrap().push(path.clone());
-                            thread_if_none_match.lock().unwrap().push(etag_in.clone());
-                            let body = match thread_routes.lock().unwrap().get(&path) {
-                                Some(body) => body.clone(),
-                                None => {
-                                    let _ = stream.write_all(
-                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                    );
-                                    continue;
-                                }
-                            };
-                            let digest = sha256_hex(&body);
-                            let etag = format!("\"{}\"", &digest[..24]);
-                            if !etag_in.is_empty() && etag_in == etag {
-                                let response = format!(
-                                    "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                );
-                                let _ = stream.write_all(response.as_bytes());
-                                continue;
-                            }
-                            let header = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(&body);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
+            let routes_for_build = Arc::clone(&routes);
+            let routes_for_handler = Arc::clone(&routes);
+            let requests_for_handler = Arc::clone(&requests);
+            let if_none_match_for_handler = Arc::clone(&if_none_match);
+            let server = MockHttpServer::start(move |base| {
+                *routes_for_build.lock().unwrap() = build_routes(base);
+                let routes = Arc::clone(&routes_for_handler);
+                let requests = Arc::clone(&requests_for_handler);
+                let if_none_match = Arc::clone(&if_none_match_for_handler);
+                move |request: &MockHttpRequest| {
+                    requests.lock().unwrap().push(request.path.clone());
+                    if_none_match
+                        .lock()
+                        .unwrap()
+                        .push(request.if_none_match.clone());
+                    let body = match routes.lock().unwrap().get(&request.path) {
+                        Some(body) => body.clone(),
+                        None => return MockHttpResponse::new(404, Vec::new()),
+                    };
+                    let digest = sha256_hex(&body);
+                    let etag = format!("\"{}\"", &digest[..24]);
+                    if !request.if_none_match.is_empty() && request.if_none_match == etag {
+                        return MockHttpResponse::new(304, Vec::new()).header("ETag", etag);
                     }
+                    MockHttpResponse::new(200, body)
+                        .header("Content-Type", "application/octet-stream")
+                        .header("ETag", etag)
                 }
             });
             Self {
-                base,
                 routes,
                 requests,
                 if_none_match,
-                stop,
-                handle: Some(handle),
+                server,
             }
         }
 
         fn url(&self, path: &str) -> String {
-            format!("{}{}", self.base, path)
+            self.server.url(path)
         }
 
         fn set_route(&self, path: &str, body: Vec<u8>) {
@@ -1233,15 +1177,6 @@ mod tests {
         fn clear_requests(&self) {
             self.requests.lock().unwrap().clear();
             self.if_none_match.lock().unwrap().clear();
-        }
-    }
-
-    impl Drop for MockFeed {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
         }
     }
 
