@@ -246,6 +246,19 @@ pub fn set_cli(home: &Path, key: &str, raw: &str) -> Result<(Value, Value), Sett
     set_value(home, key, parsed)
 }
 
+/// Optional user-fixed mixed proxy port from `settings.json`. Invalid values
+/// are treated as automatic mode so a corrupt file cannot break startup.
+pub fn preferred_mixed_port(home: &Path) -> Option<u16> {
+    let map = read_map_or_empty(home);
+    map.get("preferred_mixed_port")
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|port| {
+            *port >= config_schema::PREFERRED_MIXED_PORT_MIN as u16
+                && *port <= config_schema::PREFERRED_MIXED_PORT_MAX as u16
+        })
+}
+
 /// Effective mihomo log level for the composed config.
 pub fn effective_log_level(home: &Path) -> String {
     let map = read_map_or_empty(home);
@@ -472,6 +485,24 @@ mod tests {
         assert_eq!(speed.concurrency, 4);
         assert_eq!(speed.timeout_ms, 2_500);
         assert_eq!(speed.url.as_deref(), Some("https://probe.example/204"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn preferred_mixed_port_accepts_valid_range_and_resets_to_auto() {
+        let home = temp_home("preferred-port");
+        assert_eq!(preferred_mixed_port(&home), None);
+        let (_, value) = set_cli(&home, "preferred_mixed_port", "54134").unwrap();
+        assert_eq!(value, json!(54134));
+        assert_eq!(preferred_mixed_port(&home), Some(54134));
+        let map = read_map(&home).unwrap();
+        assert_eq!(map["preferred_mixed_port"], 54134);
+        let err = set_cli(&home, "preferred_mixed_port", "1023").unwrap_err();
+        assert_eq!(err.code, "BAD_PARAM");
+        assert_eq!(preferred_mixed_port(&home), Some(54134));
+        let (_, cleared) = set_cli(&home, "preferred_mixed_port", "auto").unwrap();
+        assert!(cleared.is_null());
+        assert_eq!(preferred_mixed_port(&home), None);
         let _ = fs::remove_dir_all(&home);
     }
 }

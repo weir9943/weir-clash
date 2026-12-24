@@ -14,8 +14,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use weir_contract::{
     AgentControl, AppWhitelistEntry, CONTRACT_VERSION, ConfigIssueSnapshot, ConfigStatusSnapshot,
-    ControlInfo, FailoverSnapshot, ProxyNodeSnapshot, RpcRequest, RpcResponse, RuntimePaths,
-    SupervisorSnapshot, TunSnapshot, normalize_slot, weir_text,
+    ControlInfo, DataPlaneSnapshot, FailoverSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot,
+    RpcRequest, RpcResponse, RuntimePaths, SupervisorSnapshot, TunSnapshot, normalize_slot,
+    weir_text,
 };
 
 use crate::agent::{sanitize_external, sanitize_name, sanitize_rule, sanitize_text};
@@ -37,6 +38,9 @@ pub const HEALTH_PROBE_LIMIT: Duration = Duration::from_secs(10);
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const AUDIT_MAX_BYTES: u64 = 1024 * 1024;
 const AUDIT_KEEP_FILES: usize = 3;
+const SUPERVISOR_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const MIHOMO_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const LOG_KEEP_FILES: usize = 3;
 const NODE_LIST_MAX: u64 = 100;
 const CONNECTIONS_MAX: u64 = 100;
 const MODE_STATE_FILE: &str = "routing-mode";
@@ -218,17 +222,9 @@ fn is_lower_hex_64(value: &str) -> bool {
 }
 
 fn persist_private_token(path: &Path, token: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(token.as_bytes())?;
-        file.sync_all()?;
-    }
-    let _ = crate::tun::protect_private_file(&tmp);
-    fs::rename(&tmp, path)?;
+    weir_contract::write_bytes_atomic_with(path, token.as_bytes(), |staged| {
+        let _ = crate::tun::protect_private_file(staged);
+    })?;
     let _ = crate::tun::protect_private_file(path);
     Ok(())
 }
@@ -252,6 +248,9 @@ pub struct Supervisor {
     /// Cached `overrides.mixed-port` (or runtime fallback). Refreshed only at
     /// bootstrap and after a validated config apply; hot paths read memory.
     effective_mixed_port: u16,
+    mixed_port_fallback: bool,
+    preferred_mixed_port: Option<u16>,
+    mixed_port_conflict: Option<u16>,
     manifest: Manifest,
     child: Option<Child>,
     core_running: bool,
@@ -280,6 +279,7 @@ pub struct Supervisor {
     control_port: u16,
     shutdown_requested: bool,
     last_watch: Instant,
+    last_log_guard: Instant,
     revision: u64,
     worker_tx: Sender<WorkerEvent>,
     worker_rx: Receiver<WorkerEvent>,
@@ -297,6 +297,9 @@ pub struct Supervisor {
     tun_wintun_ready: bool,
     tun_wintun_detail: String,
     tun_last_error: String,
+    core_paused: bool,
+    standby_core_pending_at: Option<Instant>,
+    session_end_cleaned: bool,
     paused_takeover: PauseTakeoverMemory,
     last_tun_state_poll: Instant,
     #[cfg(target_os = "windows")]
@@ -381,6 +384,238 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+fn bound_log_file(path: &Path, max_bytes: u64, keep: usize) {
+    let over = fs::metadata(path)
+        .map(|metadata| metadata.len() > max_bytes)
+        .unwrap_or(false);
+    if !over {
+        return;
+    }
+    let _ = weir_diagnostics::append_rotating(path, &[], max_bytes, keep);
+    if fs::metadata(path)
+        .map(|metadata| metadata.len() > max_bytes)
+        .unwrap_or(false)
+    {
+        if let Ok(bytes) = fs::read(path) {
+            let start = bytes.len().saturating_sub(128 * 1024);
+            let name = path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_else(|| "mihomo.log".to_string());
+            let backup = path.with_file_name(format!("{name}.1"));
+            let _ = fs::write(backup, &bytes[start..]);
+        }
+        if let Ok(file) = OpenOptions::new().write(true).truncate(true).open(path) {
+            drop(file);
+        }
+    }
+}
+
+static MIHOMO_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawn_mihomo_log_reader<R>(mut reader: R, path: std::path::PathBuf)
+where
+    R: Read + Send + 'static,
+{
+    let _ = std::thread::Builder::new()
+        .name("weir-mihomo-log".into())
+        .spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let clean =
+                            weir_diagnostics::redact_text(&String::from_utf8_lossy(&buf[..n]));
+                        let _guard = MIHOMO_LOG_LOCK
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let _ = weir_diagnostics::append_rotating(
+                            &path,
+                            clean.as_bytes(),
+                            MIHOMO_LOG_MAX_BYTES,
+                            LOG_KEEP_FILES,
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+}
+
+/// Static node/group projection from the last preflighted effective config.
+/// It is only used when no healthy live `/proxies` source is available, so a
+/// cold start, paused core or crashed core still renders the imported nodes.
+fn static_data_plane_from_paths(paths: &RuntimePaths) -> Option<DataPlaneSnapshot> {
+    let bytes = fs::read(&paths.effective_config).ok()?;
+    let root: Value = serde_json::from_slice(&bytes).ok()?;
+    let entries = root.get("proxies").and_then(Value::as_array);
+    let mut kinds: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(entries) = entries {
+        for entry in entries {
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.trim().is_empty() {
+                continue;
+            }
+            let kind = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("Proxy")
+                .to_string();
+            kinds.insert(name.to_string(), kind);
+        }
+    }
+    let mut raw_groups: Vec<(String, String, Vec<String>, String)> = Vec::new();
+    if let Some(groups) = root.get("proxy-groups").and_then(Value::as_array) {
+        for group in groups {
+            let Some(name) = group.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = group
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("Selector")
+                .to_string();
+            let members: Vec<String> = group
+                .get("proxies")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|member| {
+                    !member.eq_ignore_ascii_case("DIRECT") && !member.eq_ignore_ascii_case("REJECT")
+                })
+                .map(str::to_string)
+                .collect();
+            let now = group
+                .get("now")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_default();
+            raw_groups.push((name.to_string(), kind, members, now));
+        }
+    }
+    let mut groups: Vec<ProxyGroupSnapshot> = Vec::new();
+    for (name, kind, members, now) in raw_groups {
+        let mut nodes: Vec<ProxyNodeSnapshot> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for member in &members {
+            if !seen.insert(member.clone()) {
+                continue;
+            }
+            let Some(proxy_kind) = kinds.get(member) else {
+                continue;
+            };
+            nodes.push(ProxyNodeSnapshot {
+                name: member.clone(),
+                group: name.clone(),
+                kind: proxy_kind.clone(),
+                region: weir_contract::infer_region(member).to_string(),
+                active: false,
+                alive: true,
+                tested: false,
+                latency_ms: None,
+            });
+        }
+        if nodes.is_empty() {
+            continue;
+        }
+        let selected = if !now.is_empty() && nodes.iter().any(|node| node.name == now) {
+            now
+        } else {
+            nodes
+                .iter()
+                .find(|node| !weir_contract::is_informational_node(&node.name))
+                .map(|node| node.name.clone())
+                .unwrap_or_else(|| nodes[0].name.clone())
+        };
+        for node in &mut nodes {
+            node.active = node.name == selected;
+        }
+        nodes.sort_by_key(|node| weir_contract::is_informational_node(&node.name));
+        groups.push(ProxyGroupSnapshot {
+            name,
+            kind,
+            now: selected,
+            nodes,
+        });
+    }
+    if groups.is_empty() && !kinds.is_empty() {
+        let mut nodes: Vec<ProxyNodeSnapshot> = kinds
+            .iter()
+            .map(|(name, kind)| ProxyNodeSnapshot {
+                name: name.clone(),
+                group: "Proxy".to_string(),
+                kind: kind.clone(),
+                region: weir_contract::infer_region(name).to_string(),
+                active: false,
+                alive: true,
+                tested: false,
+                latency_ms: None,
+            })
+            .collect();
+        nodes.sort_by_key(|node| weir_contract::is_informational_node(&node.name));
+        if let Some(selected) = nodes
+            .iter()
+            .find(|node| !weir_contract::is_informational_node(&node.name))
+            .or_else(|| nodes.first())
+            .map(|node| node.name.clone())
+        {
+            for node in &mut nodes {
+                node.active = node.name == selected;
+            }
+            groups.push(ProxyGroupSnapshot {
+                name: "Proxy".to_string(),
+                kind: "Selector".to_string(),
+                now: selected,
+                nodes,
+            });
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    groups.sort_by(|a, b| {
+        let rank = |name: &str| {
+            if crate::data_plane::is_primary_group_name(name) {
+                0
+            } else {
+                1
+            }
+        };
+        rank(&a.name)
+            .cmp(&rank(&b.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let primary = groups
+        .first()
+        .map(|group| group.name.clone())
+        .unwrap_or_default();
+    let mut union: Vec<ProxyNodeSnapshot> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for group in &groups {
+        for node in &group.nodes {
+            if seen.insert(node.name.clone()) {
+                union.push(node.clone());
+            }
+        }
+    }
+    Some(DataPlaneSnapshot {
+        proxies: union,
+        groups,
+        group: primary,
+        profile_path: paths
+            .active_profile()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        proxy_rev: hash_bytes(&bytes).max(1),
+        ..DataPlaneSnapshot::default()
+    })
+}
+
 fn random_secret_hex() -> Result<String, String> {
     let mut buf = [0u8; 32];
     fill_random(&mut buf)?;
@@ -422,6 +657,105 @@ fn pick_free_port() -> Result<u16, String> {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     drop(listener);
     Ok(port)
+}
+
+fn pick_free_port_excluding(excluded: u16) -> Result<u16, String> {
+    for _ in 0..16 {
+        let port = pick_free_port()?;
+        if port != excluded {
+            return Ok(port);
+        }
+    }
+    Err("cannot pick a distinct loopback mixed port".to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MixedPortSelection {
+    port: u16,
+    preferred: Option<u16>,
+    fallback: bool,
+    conflict: Option<u16>,
+}
+
+fn mixed_port_bindable(port: u16, api_port: u16) -> bool {
+    port != 0 && port != api_port && TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+fn scan_mixed_port_fallback_with<P>(api_port: u16, mut bindable: P) -> Option<u16>
+where
+    P: FnMut(u16, u16) -> bool,
+{
+    use weir_contract::config_schema::{MIXED_PORT_RANGE_END, MIXED_PORT_RANGE_START};
+    (MIXED_PORT_RANGE_START..=MIXED_PORT_RANGE_END).find(|port| bindable(*port, api_port))
+}
+
+fn select_mixed_port_with<P, F>(
+    preferred: Option<u16>,
+    api_port: u16,
+    mut bindable: P,
+    mut dynamic_fallback: F,
+) -> Result<MixedPortSelection, String>
+where
+    P: FnMut(u16, u16) -> bool,
+    F: FnMut(u16) -> Result<u16, String>,
+{
+    use weir_contract::config_schema::DEFAULT_MIXED_PORT;
+    if let Some(port) = preferred {
+        if bindable(port, api_port) {
+            return Ok(MixedPortSelection {
+                port,
+                preferred: Some(port),
+                fallback: false,
+                conflict: None,
+            });
+        }
+        let fallback = match scan_mixed_port_fallback_with(api_port, &mut bindable) {
+            Some(port) => port,
+            None => dynamic_fallback(api_port)?,
+        };
+        return Ok(MixedPortSelection {
+            port: fallback,
+            preferred: Some(port),
+            fallback: true,
+            conflict: Some(port),
+        });
+    }
+    if bindable(DEFAULT_MIXED_PORT, api_port) {
+        return Ok(MixedPortSelection {
+            port: DEFAULT_MIXED_PORT,
+            preferred: None,
+            fallback: false,
+            conflict: None,
+        });
+    }
+    let fallback = match scan_mixed_port_fallback_with(api_port, &mut bindable) {
+        Some(port) => port,
+        None => dynamic_fallback(api_port)?,
+    };
+    Ok(MixedPortSelection {
+        port: fallback,
+        preferred: None,
+        fallback: true,
+        conflict: None,
+    })
+}
+
+/// Deterministic listener selection: a free fixed port wins outright; an
+/// occupied fixed port falls back inside 17890..=17990 and records the
+/// conflict so UI/CLI can explain what happened. Automatic mode prefers 17890
+/// and only steps forward when it is occupied.
+fn select_mixed_port(preferred: Option<u16>, api_port: u16) -> Result<MixedPortSelection, String> {
+    select_mixed_port_with(
+        preferred,
+        api_port,
+        mixed_port_bindable,
+        pick_free_port_excluding,
+    )
+}
+
+fn requested_mixed_port(paths: &RuntimePaths) -> Option<u16> {
+    crate::settings::preferred_mixed_port(&paths.home)
+        .or_else(|| crate::override_store::effective_mixed_port(paths))
 }
 
 /// Requested control port. `0` means the OS assigns an ephemeral loopback
@@ -489,28 +823,9 @@ fn cleanup_stale_control_file(path: &Path) -> bool {
 }
 
 fn write_private_control_info(path: &Path, info: &ControlInfo) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
     let bytes =
         serde_json::to_vec_pretty(info).map_err(|err| std::io::Error::other(err.to_string()))?;
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    let _ = crate::tun::protect_private_file(&tmp);
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    let _ = crate::tun::protect_private_file(path);
-    Ok(())
+    write_private_bytes_atomic(path, &bytes)
 }
 
 fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -539,7 +854,7 @@ impl Supervisor {
         paths.ensure_dirs().map_err(|e| e.to_string())?;
         ensure_default_override(&paths).map_err(|e| e.to_string())?;
 
-        let runtime = load_or_create_runtime(&paths)?;
+        let (runtime, port_selection) = load_or_create_runtime_with_selection(&paths)?;
         let manifest = load_or_bootstrap_manifest(&paths)?;
         let active_slot = manifest.active_slot.clone();
         let last_known_good = manifest.last_known_good.clone();
@@ -579,12 +894,14 @@ impl Supervisor {
         let initial_mode = saved_mode_or_rule(saved_mode_text.as_deref()).to_string();
         let scm = tun::scm_state();
         let tun_alignment = tun::probe_alignment(scm.installed, scm.running);
-        let initial_mixed_port =
-            crate::override_store::effective_mixed_port(&paths).unwrap_or(runtime.mixed_port);
+        let initial_mixed_port = port_selection.port;
         let mut sup = Self {
             paths,
             runtime,
             effective_mixed_port: initial_mixed_port,
+            mixed_port_fallback: port_selection.fallback,
+            preferred_mixed_port: port_selection.preferred,
+            mixed_port_conflict: port_selection.conflict,
             manifest,
             child: None,
             core_running: false,
@@ -629,6 +946,7 @@ impl Supervisor {
             control_port,
             shutdown_requested: false,
             last_watch: Instant::now(),
+            last_log_guard: Instant::now(),
             revision: 0,
             worker_tx,
             worker_rx,
@@ -646,6 +964,9 @@ impl Supervisor {
             tun_wintun_ready: false,
             tun_wintun_detail: String::new(),
             tun_last_error: String::new(),
+            core_paused: false,
+            standby_core_pending_at: None,
+            session_end_cleaned: false,
             paused_takeover: PauseTakeoverMemory::default(),
             last_tun_state_poll: Instant::now(),
             #[cfg(target_os = "windows")]
@@ -720,6 +1041,7 @@ impl Supervisor {
                     ));
                     let _ = tun::stop_clash(&sup.paths);
                     std::thread::sleep(Duration::from_millis(600));
+                    sup.flush_dns_cache_best_effort("bootstrap stale TUN cleanup");
                 }
             }
         }
@@ -734,11 +1056,18 @@ impl Supervisor {
         if !sup.paths.effective_config.exists() {
             let cfg = sup.pipeline_config(false);
             let base = minimal_base_config(&cfg);
-            let _ = fs::write(&sup.paths.effective_config, &base);
-            let _ = fs::write(&sup.paths.last_good_config, &base);
-            let _ = crate::tun::protect_private_file(&sup.paths.effective_config);
-            let _ = crate::tun::protect_private_file(&sup.paths.last_good_config);
-            sup.log("effective config was absent; wrote locked minimal base config");
+            let mut write_failed = false;
+            if let Err(err) = write_private_bytes_atomic(&sup.paths.effective_config, &base) {
+                sup.log(format!("minimal effective config write failed: {err}"));
+                write_failed = true;
+            }
+            if let Err(err) = write_private_bytes_atomic(&sup.paths.last_good_config, &base) {
+                sup.log(format!("minimal last-good config write failed: {err}"));
+                write_failed = true;
+            }
+            if !write_failed {
+                sup.log("effective config was absent; wrote locked minimal base config");
+            }
         }
 
         let initial_slot = sup.manifest.active_slot.clone();
@@ -840,6 +1169,7 @@ impl Supervisor {
             self.harvest_delay_completions();
             self.harvest_subscription();
             self.maybe_auto_refresh_subscription();
+            self.maybe_start_pending_standby_core();
             self.check_core_watchdog();
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -855,6 +1185,10 @@ impl Supervisor {
             }
             if self.last_watch.elapsed() >= Duration::from_millis(300) {
                 self.last_watch = Instant::now();
+                if self.last_log_guard.elapsed() >= Duration::from_secs(5) {
+                    self.last_log_guard = Instant::now();
+                    bound_log_file(&self.paths.mihomo_log, MIHOMO_LOG_MAX_BYTES, LOG_KEEP_FILES);
+                }
                 let active = self.paths.active_override();
                 let mut changed = false;
                 let override_hash = fs::read(&active).ok().map(|bytes| hash_bytes(&bytes));
@@ -902,6 +1236,9 @@ impl Supervisor {
             self.tun_enabled = false;
             self.tun_active_owner = false;
             self.tun_core_pid = None;
+        }
+        if !self.session_end_cleaned {
+            self.flush_dns_cache_best_effort("run exit");
         }
         self.stop_core();
         let _ =
@@ -1183,6 +1520,38 @@ impl Supervisor {
                 }
                 self.revalidate_config(true, true);
                 RpcResponse::ok(id, self.snapshot_value())
+            }
+            "set_preferred_mixed_port" => {
+                if let Some(busy) = self.reject_apply_busy(id) {
+                    return busy;
+                }
+                let value = match req.params.get("port") {
+                    None | Some(Value::Null) => Value::Null,
+                    Some(raw) => {
+                        let Some(port) = raw
+                            .as_u64()
+                            .and_then(|number| u16::try_from(number).ok())
+                            .filter(|port| {
+                                *port
+                                    >= weir_contract::config_schema::PREFERRED_MIXED_PORT_MIN as u16
+                            })
+                        else {
+                            return RpcResponse::err(
+                                id,
+                                "BAD_PARAM",
+                                "preferred mixed port must be 1024..=65535 or null",
+                            );
+                        };
+                        json!(port)
+                    }
+                };
+                match crate::settings::set_value(&self.paths.home, "preferred_mixed_port", value) {
+                    Ok(_) => {
+                        self.revalidate_config(true, true);
+                        RpcResponse::ok(id, self.snapshot_value())
+                    }
+                    Err(err) => RpcResponse::err(id, err.code, sanitize_text(&err.message)),
+                }
             }
             "set_mode" => {
                 let Some(mode) = req
@@ -1932,9 +2301,14 @@ impl Supervisor {
                     }
                     Err(err) => self.log(format!("shutdown system proxy restore failed: {err}")),
                 }
+                self.log(format!("shutdown dns flush ok={}", tun::flush_dns_cache()));
                 self.shutdown_requested = true;
                 self.log("shutdown requested over control contract");
                 RpcResponse::ok(id, self.snapshot_value())
+            }
+            "session_end" => {
+                self.cleanup_for_session_end();
+                RpcResponse::ok(id, json!({ "cleaned": true }))
             }
             other => RpcResponse::err(id, "UNKNOWN_OP", format!("unknown op {other}")),
         }
@@ -2539,13 +2913,15 @@ impl Supervisor {
 
     fn pipeline_config(&self, core_running: bool) -> PipelineConfig {
         PipelineConfig {
-            mixed_port: self.runtime.mixed_port,
+            mixed_port: self.effective_mixed_port,
             api_port: self.runtime.api_port,
             secret: self.runtime.secret.clone(),
             mode: self.mode.clone(),
             log_level: crate::settings::effective_log_level(&self.paths.home),
             core_running,
             tun_enabled: self.tun_enabled,
+            lock_mixed_port: self.mixed_port_fallback
+                || crate::settings::preferred_mixed_port(&self.paths.home).is_some(),
         }
     }
 
@@ -2567,6 +2943,54 @@ impl Supervisor {
         self.revalidate_config_with_mode(force, true);
     }
 
+    fn reconcile_requested_mixed_port(&mut self) -> bool {
+        let requested = requested_mixed_port(&self.paths);
+        if requested == self.preferred_mixed_port && self.mixed_port_conflict.is_none() {
+            return false;
+        }
+        use weir_contract::config_schema::DEFAULT_MIXED_PORT;
+        let old = self.effective_mixed_port;
+        if requested == Some(old) {
+            self.preferred_mixed_port = requested;
+            self.mixed_port_fallback = false;
+            self.mixed_port_conflict = None;
+            return false;
+        }
+        if requested.is_none() && old == DEFAULT_MIXED_PORT && self.core_running && self.healthy {
+            self.preferred_mixed_port = None;
+            self.mixed_port_fallback = false;
+            self.mixed_port_conflict = None;
+            return false;
+        }
+        let selection = match select_mixed_port(requested, self.runtime.api_port) {
+            Ok(selection) => selection,
+            Err(err) => {
+                self.log(format!("mixed port selection failed: {err}"));
+                return false;
+            }
+        };
+        let changed = selection.port != old;
+        self.preferred_mixed_port = selection.preferred;
+        self.mixed_port_fallback = selection.fallback;
+        self.mixed_port_conflict = selection.conflict;
+        if let Some(conflict) = selection.conflict {
+            self.log(format!(
+                "requested mixed port {conflict} is occupied; using fallback {}",
+                selection.port
+            ));
+        }
+        if !changed {
+            return false;
+        }
+        self.refresh_sysproxy_for_port_change(selection.port);
+        self.runtime.mixed_port = selection.port;
+        self.effective_mixed_port = selection.port;
+        if let Err(err) = save_runtime_config(&self.paths, &self.runtime) {
+            self.log(format!("persist selected mixed port failed: {err}"));
+        }
+        true
+    }
+
     fn revalidate_config_with_mode(&mut self, force: bool, allow_hot_reload: bool) {
         let override_path = self.paths.active_override();
         let bytes = fs::read(&override_path).unwrap_or_default();
@@ -2582,8 +3006,17 @@ impl Supervisor {
         self.last_override_hash = Some(hash);
         self.last_profile_hash = profile_hash;
 
+        let previous_runtime_port = self.runtime.mixed_port;
+        let previous_effective = self.effective_mixed_port;
+        let previous_fallback = self.mixed_port_fallback;
+        let previous_preferred = self.preferred_mixed_port;
+        let previous_conflict = self.mixed_port_conflict;
+        let port_changed = self.reconcile_requested_mixed_port();
+        let was_running = self.core_running && self.healthy && !self.tun_enabled;
+
         let slot_bin = self.slot_bin_path();
-        let hot_reload_core = hot_reload_allowed(allow_hot_reload, self.core_running, self.healthy);
+        let hot_reload_core =
+            hot_reload_allowed(allow_hot_reload, self.core_running, self.healthy) && !port_changed;
         let cfg = self.pipeline_config(hot_reload_core);
         let result = run_pipeline(&self.paths, &slot_bin, &override_path, &cfg);
         let hot_reloaded = result.hot_reloaded;
@@ -2592,6 +3025,15 @@ impl Supervisor {
         self.config.seq = self.config.seq.saturating_add(1);
         match result.issue {
             Some(issue) => {
+                if port_changed {
+                    self.runtime.mixed_port = previous_runtime_port;
+                    self.effective_mixed_port = previous_effective;
+                    self.mixed_port_fallback = previous_fallback;
+                    self.preferred_mixed_port = previous_preferred;
+                    self.mixed_port_conflict = previous_conflict;
+                    let _ = save_runtime_config(&self.paths, &self.runtime);
+                    self.refresh_sysproxy_for_port_change(previous_effective);
+                }
                 self.config.verified = false;
                 self.log(format!(
                     "config rejected at {}:{}:{}: {} ({} ms) — previous healthy config stays active",
@@ -2615,6 +3057,13 @@ impl Supervisor {
                     "config verified in {} ms (hot_reloaded={})",
                     self.config.duration_ms, hot_reloaded
                 ));
+                if port_changed && was_running {
+                    self.log(format!(
+                        "mixed port changed to {}; restarting core",
+                        self.effective_mixed_port
+                    ));
+                    self.restart_normal_core();
+                }
                 if self.tun_enabled && self.tun_active_owner && hot_reloaded {
                     self.sync_tun_runtime_best_effort();
                 }
@@ -2784,7 +3233,10 @@ impl Supervisor {
     }
 
     fn persist_mode(&self, mode: &str) {
-        if let Err(err) = fs::write(self.paths.run.join(MODE_STATE_FILE), mode) {
+        if let Err(err) = weir_contract::write_bytes_atomic(
+            &self.paths.run.join(MODE_STATE_FILE),
+            mode.as_bytes(),
+        ) {
             self.log(format!("persist mode failed: {err}"));
         }
     }
@@ -2929,7 +3381,47 @@ impl Supervisor {
     /// Master-switch pause: first safely remove any active takeover (TUN or
     /// system proxy) so the host immediately returns to direct connectivity,
     /// then stop the core and remember the removed mode for one-click resume.
+    fn cleanup_for_session_end(&mut self) {
+        if self.session_end_cleaned {
+            return;
+        }
+        self.session_end_cleaned = true;
+        self.log("session end cleanup begin");
+        match sysproxy_guard::restore_from_receipt_for_port(
+            &self.paths.sysproxy_receipt,
+            Some(self.effective_mixed_port()),
+        ) {
+            Ok(outcome) => self.log(format!("session end system proxy: {}", outcome.detail)),
+            Err(err) => self.log(format!("session end system proxy restore failed: {err}")),
+        }
+        if self.tun_enabled || tun::read_session(&self.paths).is_some() {
+            match tun::stop_clash_with_timeout(&self.paths, Duration::from_millis(850)) {
+                Ok(()) => self.log("session end TUN stopped and desired state cleared"),
+                Err(err) => self.log(format!(
+                    "session end TUN stop failed: {} ({})",
+                    err.message, err.code
+                )),
+            }
+        }
+        self.tun_enabled = false;
+        self.tun_active_owner = false;
+        self.tun_core_pid = None;
+        self.log(format!(
+            "session end dns flush ok={}",
+            tun::flush_dns_cache()
+        ));
+        self.shutdown_requested = true;
+        self.log("session end cleanup complete");
+    }
+
+    fn flush_dns_cache_best_effort(&self, stage: &str) {
+        let ok = tun::flush_dns_cache();
+        self.log(format!("{stage} dns flush ok={ok}"));
+    }
+
     fn pause_core_with_memory(&mut self) -> Result<(), (&'static str, String)> {
+        self.core_paused = true;
+        self.standby_core_pending_at = None;
         let system_proxy_enabled = sysproxy_guard::snapshot_for_port(
             &self.paths.sysproxy_receipt,
             self.sysproxy_recovered,
@@ -3005,12 +3497,14 @@ impl Supervisor {
                     self.mark_healthy(&slot, &info);
                     self.slot = slot.clone();
                     self.update_manifest_slot(&slot, true, &info);
+                    self.core_paused = false;
                     self.bump_revision();
                     self.log(format!("core resumed on {slot} in {} ms", info.probe_ms));
                 }
                 Err(failure) => return Err(("PROBE_FAILED", failure.reason)),
             }
         }
+        self.core_paused = false;
         let Some(remembered) = self.paused_takeover.take_for_resume() else {
             self.log("core resumed; no paused takeover memory");
             return Ok(None);
@@ -3252,6 +3746,7 @@ impl Supervisor {
             self.tun_last_error = err.message.clone();
             let _ = self.apply_composed_config(false);
             self.restart_normal_core();
+            self.flush_dns_cache_best_effort("TUN start failure");
             return Err(TunError::new("TUN_START_FAILED", err.message));
         }
         match self.probe_existing_core() {
@@ -3275,6 +3770,7 @@ impl Supervisor {
             Err(failure) => {
                 let _ = tun::stop_clash(&self.paths);
                 std::thread::sleep(Duration::from_millis(500));
+                self.flush_dns_cache_best_effort("TUN start failure cleanup");
                 self.tun_last_error = failure.reason.clone();
                 self.log(format!(
                     "tun core failed probe after {} ms: {}",
@@ -3337,6 +3833,7 @@ impl Supervisor {
         self.tun_active_owner = false;
         self.tun_core_pid = None;
         self.tun_last_error.clear();
+        self.flush_dns_cache_best_effort("TUN disable");
         if let Err(err) = self.apply_composed_config(false) {
             self.log(format!(
                 "tun disabled but config compose failed: {}",
@@ -3385,6 +3882,19 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
+    fn refresh_sysproxy_for_port_change(&mut self, new_port: u16) {
+        let endpoint = format!("127.0.0.1:{new_port}");
+        match sysproxy_guard::refresh_owned_endpoint(
+            &self.paths.sysproxy_receipt,
+            &endpoint,
+            new_port,
+        ) {
+            Ok(true) => self.log(format!("system proxy receipt refreshed -> {endpoint}")),
+            Ok(false) => {}
+            Err(err) => self.log(format!("system proxy receipt refresh failed: {err}")),
+        }
+    }
+
     fn repick_runtime_ports_if_occupied(&mut self) -> Result<(), ProbeFailure> {
         #[cfg(target_os = "windows")]
         let api_busy = matches!(
@@ -3394,11 +3904,14 @@ impl Supervisor {
         #[cfg(not(target_os = "windows"))]
         let api_busy = false;
         let mixed_busy = TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], self.runtime.mixed_port)),
+            &std::net::SocketAddr::from(([127, 0, 0, 1], self.effective_mixed_port)),
             Duration::from_millis(120),
         )
         .is_ok();
-        if !api_busy && !mixed_busy {
+        let requested = requested_mixed_port(&self.paths);
+        let requested_changed = requested != self.preferred_mixed_port;
+        let has_conflict = self.mixed_port_conflict.is_some();
+        if !api_busy && !mixed_busy && !requested_changed && !has_conflict {
             return Ok(());
         }
         let fail = |reason: String| ProbeFailure {
@@ -3406,26 +3919,34 @@ impl Supervisor {
             probe_ms: 0,
             attempts: 0,
         };
-        let mixed_port = pick_free_port().map_err(fail)?;
-        let mut api_port = pick_free_port().map_err(fail)?;
-        let mut guard = 0;
-        while api_port == mixed_port && guard < 8 {
-            api_port = pick_free_port().map_err(fail)?;
-            guard += 1;
+        let api_port = if api_busy || self.runtime.api_port == 0 {
+            pick_free_port().map_err(fail)?
+        } else {
+            self.runtime.api_port
+        };
+        let selection = select_mixed_port(requested, api_port).map_err(fail)?;
+        let old_port = self.effective_mixed_port;
+        if old_port != selection.port {
+            self.refresh_sysproxy_for_port_change(selection.port);
         }
-        if api_port == mixed_port {
-            return Err(fail(
-                "cannot pick distinct loopback runtime ports".to_string(),
+        self.runtime.mixed_port = selection.port;
+        self.runtime.api_port = api_port;
+        self.effective_mixed_port = selection.port;
+        self.mixed_port_fallback = selection.fallback;
+        self.preferred_mixed_port = selection.preferred;
+        self.mixed_port_conflict = selection.conflict;
+        save_runtime_config(&self.paths, &self.runtime).map_err(fail)?;
+        if let Some(conflict) = selection.conflict {
+            self.log(format!(
+                "requested mixed port {conflict} is occupied; using fallback {}",
+                selection.port
+            ));
+        } else {
+            self.log(format!(
+                "runtime ports selected mixed={} api={} fallback={}",
+                selection.port, api_port, selection.fallback
             ));
         }
-        self.runtime.mixed_port = mixed_port;
-        self.runtime.api_port = api_port;
-        self.effective_mixed_port = mixed_port;
-        save_runtime_config(&self.paths, &self.runtime).map_err(fail)?;
-        self.log(format!(
-            "runtime ports were occupied; switched to mixed={} api={}",
-            mixed_port, api_port
-        ));
         self.last_override_hash = None;
         self.last_profile_hash = None;
         self.revalidate_config_with_mode(true, false);
@@ -3454,23 +3975,15 @@ impl Supervisor {
         }
         self.stop_core();
         self.repick_runtime_ports_if_occupied()?;
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.paths.mihomo_log);
-        let Ok(log) = log else {
-            return Err(ProbeFailure {
-                reason: "cannot open mihomo log".to_string(),
-                probe_ms: 0,
-                attempts: 0,
-            });
-        };
+        bound_log_file(&self.paths.mihomo_log, MIHOMO_LOG_MAX_BYTES, LOG_KEEP_FILES);
         let mut cmd = Command::new(&bin);
         cmd.arg("-d")
             .arg(&self.paths.run)
             .arg("-f")
             .arg(&self.paths.effective_config)
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let go_defaults = apply_core_go_runtime_env(&mut cmd);
         if !go_defaults.is_empty() {
             let summary = go_defaults
@@ -3479,14 +3992,6 @@ impl Supervisor {
                 .collect::<Vec<_>>()
                 .join(" ");
             self.log(format!("core go runtime defaults: {summary}"));
-        }
-        match log.try_clone() {
-            Ok(clone) => {
-                cmd.stdout(Stdio::from(clone)).stderr(Stdio::from(log));
-            }
-            Err(_) => {
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            }
         }
         #[cfg(target_os = "windows")]
         {
@@ -3503,6 +4008,12 @@ impl Supervisor {
                 });
             }
         };
+        if let Some(stdout) = child.stdout.take() {
+            spawn_mihomo_log_reader(stdout, self.paths.mihomo_log.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_mihomo_log_reader(stderr, self.paths.mihomo_log.clone());
+        }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::io::AsRawHandle as _;
@@ -3639,6 +4150,8 @@ impl Supervisor {
     fn mark_healthy(&mut self, slot: &str, info: &ProbeInfo) {
         self.core_running = true;
         self.healthy = true;
+        self.core_paused = false;
+        self.standby_core_pending_at = None;
         self.meta = info.meta;
         self.version = info.version.clone();
         self.slot = slot.to_string();
@@ -3914,6 +4427,8 @@ impl Supervisor {
         job: ProfileJob,
         result: Result<PreparedConfig, ConfigIssueSnapshot>,
     ) {
+        let empty_before =
+            !(self.core_running && self.healthy) && self.paths.active_profile().is_none();
         if let ProfileJob::Subscription {
             job: pending_job,
             fetched,
@@ -3928,8 +4443,19 @@ impl Supervisor {
                     let name_hint = pending_job.name_hint.clone();
                     let fetched_owned = fetched.clone();
                     let pending_owned = pending_job.clone();
-                    self.subscriptions
-                        .commit_success(&pending_owned, fetched_owned);
+                    if let Err(err) = self
+                        .subscriptions
+                        .commit_success(&pending_owned, fetched_owned)
+                    {
+                        self.subscriptions
+                            .note_error(format!("cannot persist subscription: {err}"));
+                        self.log(format!(
+                            "subscription persist failed id={} error={}",
+                            id,
+                            sanitize_text(&err)
+                        ));
+                        return;
+                    }
                     self.bump_revision();
                     self.log(format!(
                         "subscription applied id={} name={} nodes={} skipped={} active=false",
@@ -4043,6 +4569,50 @@ impl Supervisor {
                     self.sync_tun_runtime_best_effort();
                 }
                 self.complete_profile_job(job);
+                if empty_before && !self.core_paused && !self.tun_enabled && !self.core_running {
+                    self.standby_core_pending_at =
+                        Some(Instant::now() + Duration::from_millis(350));
+                    self.log("first import accepted; standby core start scheduled");
+                }
+            }
+        }
+    }
+
+    fn maybe_start_pending_standby_core(&mut self) {
+        let Some(due) = self.standby_core_pending_at else {
+            return;
+        };
+        if Instant::now() < due {
+            return;
+        }
+        self.standby_core_pending_at = None;
+        if self.core_paused || self.tun_enabled || (self.core_running && self.healthy) {
+            return;
+        }
+        let slot = if self.paths.slot_binary_resolved(&self.slot).exists() {
+            self.slot.clone()
+        } else {
+            self.last_known_good.clone()
+        };
+        self.log(format!(
+            "starting standby core after first import slot={slot}"
+        ));
+        match self.spawn_and_probe(&slot) {
+            Ok(info) => {
+                self.mark_healthy(&slot, &info);
+                self.slot = slot.clone();
+                self.update_manifest_slot(&slot, true, &info);
+                self.bump_revision();
+                self.log(format!(
+                    "standby core ready slot={} probe_ms={}",
+                    slot, info.probe_ms
+                ));
+            }
+            Err(failure) => {
+                self.log(format!(
+                    "standby core start failed slot={} reason={}",
+                    slot, failure.reason
+                ));
             }
         }
     }
@@ -4054,7 +4624,16 @@ impl Supervisor {
                 let total = fetched.cleaned.total_proxies;
                 let id = job.id.clone();
                 let name = sanitize_name(&job.name_hint);
-                self.subscriptions.commit_success(&job, fetched);
+                if let Err(err) = self.subscriptions.commit_success(&job, fetched) {
+                    self.subscriptions
+                        .note_error(format!("cannot persist subscription: {err}"));
+                    self.log(format!(
+                        "subscription persist failed id={} error={}",
+                        id,
+                        sanitize_text(&err)
+                    ));
+                    return;
+                }
                 self.bump_revision();
                 self.log(format!(
                     "subscription applied id={} name={} nodes={} skipped={} active=true",
@@ -4107,7 +4686,16 @@ impl Supervisor {
                 }
             }
             ProfileJob::Select { id, .. } => {
-                self.subscriptions.commit_select(&id);
+                if let Err(err) = self.subscriptions.commit_select(&id) {
+                    self.subscriptions
+                        .note_error(format!("cannot persist subscription switch: {err}"));
+                    self.log(format!(
+                        "subscription switch persist failed id={} error={}",
+                        id,
+                        sanitize_text(&err)
+                    ));
+                    return;
+                }
                 self.bump_revision();
                 self.log(format!("subscription switched id={id}"));
             }
@@ -4392,6 +4980,10 @@ impl Supervisor {
             slot: self.slot.clone(),
             last_known_good: self.last_known_good.clone(),
             mixed_port: self.effective_mixed_port(),
+            mixed_port_fallback: self.mixed_port_fallback,
+            preferred_mixed_port: self.preferred_mixed_port,
+            mixed_port_conflict: self.mixed_port_conflict,
+            security_degraded: tun::private_acl_degraded(),
             api_port: self.runtime.api_port,
             mode: self.mode.clone(),
             override_path: override_path.display().to_string(),
@@ -4422,6 +5014,14 @@ impl Supervisor {
                     .map(|c| c.snapshot())
                     .unwrap_or_default();
                 data.delay_test = self.delay_runner.snapshot();
+                let live_empty = data.proxies.is_empty() && data.groups.is_empty();
+                if (live_empty || !(self.core_running && self.healthy))
+                    && let Some(static_data) = static_data_plane_from_paths(&self.paths)
+                {
+                    let delay_test = data.delay_test;
+                    data = static_data;
+                    data.delay_test = delay_test;
+                }
                 data
             },
             subscriptions: self.subscriptions.snapshot(),
@@ -4436,13 +5036,12 @@ impl Supervisor {
     fn log(&self, message: impl AsRef<str>) {
         let clean = weir_diagnostics::redact_text(message.as_ref());
         let line = format!("[{}] {}\n", now(), clean);
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.paths.supervisor_log)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
+        let _ = weir_diagnostics::append_rotating(
+            &self.paths.supervisor_log,
+            line.as_bytes(),
+            SUPERVISOR_LOG_MAX_BYTES,
+            LOG_KEEP_FILES,
+        );
     }
 
     pub fn token(&self) -> &str {
@@ -4460,6 +5059,16 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = sysproxy_guard::restore_from_receipt_for_port(
+                &self.paths.sysproxy_receipt,
+                Some(self.effective_mixed_port()),
+            );
+            if tun::read_session(&self.paths).is_some() {
+                let _ = tun::stop_clash_with_timeout(&self.paths, Duration::from_millis(500));
+            }
+            let _ = tun::flush_dns_cache();
+        }
         #[cfg(target_os = "windows")]
         if let Some(job) = self.child_job.take() {
             child_job::close(job);
@@ -4511,6 +5120,7 @@ fn save_runtime_config(paths: &RuntimePaths, cfg: &RuntimeConfig) -> Result<(), 
     write_private_bytes_atomic(&paths.runtime_file, &bytes).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 fn runtime_ports_free(mixed_port: u16, api_port: u16) -> bool {
     if mixed_port == 0 || api_port == 0 || mixed_port == api_port {
         return false;
@@ -4541,39 +5151,63 @@ fn existing_core_healthy(cfg: &RuntimeConfig) -> bool {
         .unwrap_or(false)
 }
 
-fn load_or_create_runtime(paths: &RuntimePaths) -> Result<RuntimeConfig, String> {
-    if let Ok(bytes) = fs::read(&paths.runtime_file)
-        && let Ok(mut cfg) = serde_json::from_slice::<RuntimeConfig>(&bytes)
-        && cfg.mixed_port > 0
-        && cfg.api_port > 0
-        && cfg.mixed_port != cfg.api_port
-        && is_lower_hex_64(&cfg.secret)
-    {
-        if runtime_ports_free(cfg.mixed_port, cfg.api_port) {
-            cfg.secret = random_secret_hex()?;
-            save_runtime_config(paths, &cfg)?;
-            return Ok(cfg);
-        }
+fn load_or_create_runtime_with_selection(
+    paths: &RuntimePaths,
+) -> Result<(RuntimeConfig, MixedPortSelection), String> {
+    let existing = fs::read(&paths.runtime_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RuntimeConfig>(&bytes).ok())
+        .filter(|cfg| {
+            cfg.mixed_port > 0
+                && cfg.api_port > 0
+                && cfg.mixed_port != cfg.api_port
+                && is_lower_hex_64(&cfg.secret)
+        });
+    let requested = requested_mixed_port(paths);
+    if let Some(cfg) = existing.as_ref() {
         // An active service-hosted core keeps its ports and runtime secret so
-        // bootstrap can adopt it; stale ports held by anything else are replaced.
-        if existing_core_healthy(&cfg) {
-            return Ok(cfg);
+        // bootstrap can adopt it without restarting the tunnel.
+        if existing_core_healthy(cfg) {
+            let conflict = requested.filter(|port| *port != cfg.mixed_port);
+            return Ok((
+                cfg.clone(),
+                MixedPortSelection {
+                    port: cfg.mixed_port,
+                    preferred: requested,
+                    fallback: conflict.is_some(),
+                    conflict,
+                },
+            ));
         }
     }
-    let mixed_port = pick_free_port()?;
-    let mut api_port = pick_free_port()?;
-    let mut guard = 0;
-    while api_port == mixed_port && guard < 8 {
-        api_port = pick_free_port()?;
-        guard += 1;
-    }
+    let api_port = match existing.as_ref().map(|cfg| cfg.api_port) {
+        Some(port)
+            if port > 0
+                && port != weir_contract::config_schema::DEFAULT_MIXED_PORT
+                && requested != Some(port)
+                && mixed_port_bindable(port, 0) =>
+        {
+            port
+        }
+        _ => pick_free_port()?,
+    };
+    let selection = select_mixed_port(requested, api_port)?;
+    let secret = match existing.as_ref() {
+        Some(cfg) => cfg.secret.clone(),
+        None => random_secret_hex()?,
+    };
     let cfg = RuntimeConfig {
-        mixed_port,
+        mixed_port: selection.port,
         api_port,
-        secret: random_secret_hex()?,
+        secret,
     };
     save_runtime_config(paths, &cfg)?;
-    Ok(cfg)
+    Ok((cfg, selection))
+}
+
+#[cfg(test)]
+fn load_or_create_runtime(paths: &RuntimePaths) -> Result<RuntimeConfig, String> {
+    load_or_create_runtime_with_selection(paths).map(|(cfg, _)| cfg)
 }
 
 fn load_or_bootstrap_manifest(paths: &RuntimePaths) -> Result<Manifest, String> {
@@ -4739,6 +5373,7 @@ fn audit_subject(op: &str, params: &Value) -> String {
             None => "override.json".to_string(),
         },
         "revalidate_config" => "override.json".to_string(),
+        "set_preferred_mixed_port" => "settings.json".to_string(),
         "set_tun_enabled" => {
             if params
                 .get("enabled")
@@ -4889,10 +5524,22 @@ fn write_line(mut stream: TcpStream, response: &RpcResponse) -> std::io::Result<
 mod tests {
     use super::*;
     use crate::delay_test;
-    use std::io::Read;
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::net::Shutdown;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread::JoinHandle;
     use weir_contract::{rpc_call, rpc_call_from};
+
+    // Socket I/O bound applied to every accepted fake API connection.
+    const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
+    // Grace period to drain peer input after our write side is shut down.
+    const PEER_CLOSE_WAIT: Duration = Duration::from_millis(200);
+    // Poll interval while the fake API listener waits for connections.
+    const LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(2);
+    // Sane caps for request headers and bodies read by the fake API.
+    const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
     #[test]
     fn core_go_runtime_env_defaults_and_respects_explicit_overrides() {
@@ -5007,47 +5654,109 @@ mod tests {
         max_in_flight: AtomicUsize,
     }
 
-    fn fake_api_handle_conn(mut stream: TcpStream, delay_ms: u64, stats: Arc<FakeApiStats>) {
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        let header_end = loop {
-            match stream.read(&mut chunk) {
-                Ok(0) => return,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                    if buf.len() > 64 * 1024 {
-                        return;
-                    }
-                }
-                Err(_) => return,
+    fn configure_fake_api_stream(stream: TcpStream) -> std::io::Result<TcpStream> {
+        // Windows can inherit non-blocking state from a non-blocking listener.
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        Ok(stream)
+    }
+
+    fn read_fake_api_request(stream: &mut TcpStream) -> Option<(String, String)> {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).ok()? == 0 {
+            return None;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let mut header_bytes = request_line.len();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).ok()?;
+            header_bytes += read;
+            if header_bytes > MAX_REQUEST_HEADER_BYTES {
+                return None;
             }
-        };
-        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-        let first = head.lines().next().unwrap_or("");
-        let mut parts = first.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("");
-        let content_length = head
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length:")
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(0);
-        let mut have = buf.len().saturating_sub(header_end);
-        while have < content_length {
-            match stream.read(&mut chunk) {
+            if read == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok()?;
+                if content_length > MAX_REQUEST_BODY_BYTES {
+                    return None;
+                }
+            }
+        }
+        let mut remaining = content_length;
+        let mut scratch = [0u8; 512];
+        while remaining > 0 {
+            let limit = remaining.min(scratch.len());
+            let read = reader.read(&mut scratch[..limit]).ok()?;
+            if read == 0 {
+                return None;
+            }
+            remaining -= read;
+        }
+        Some((method, path))
+    }
+
+    fn drain_fake_api_peer_close(stream: &mut TcpStream) {
+        let deadline = Instant::now() + PEER_CLOSE_WAIT;
+        let mut drain = [0u8; 64];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
+            match stream.read(&mut drain) {
                 Ok(0) => break,
-                Ok(n) => have += n,
+                Ok(_) => continue,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
+    }
+
+    fn write_fake_api_response(
+        stream: &mut TcpStream,
+        status_line: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> std::io::Result<()> {
+        let mut head = format!("HTTP/1.1 {status_line}\r\n");
+        if let Some(content_type) = content_type {
+            head.push_str("Content-Type: ");
+            head.push_str(content_type);
+            head.push_str("\r\n");
+        }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        stream.flush()?;
+        let _ = stream.shutdown(Shutdown::Write);
+        drain_fake_api_peer_close(stream);
+        Ok(())
+    }
+
+    fn fake_api_handle_conn(stream: TcpStream, delay_ms: u64, stats: Arc<FakeApiStats>) {
+        let Ok(mut stream) = configure_fake_api_stream(stream) else {
+            return;
+        };
+        let Some((method, path)) = read_fake_api_request(&mut stream) else {
+            return;
+        };
         let is_delay = method == "GET" && path.starts_with("/proxies/") && path.contains("/delay");
         if is_delay {
             stats.delays.fetch_add(1, Ordering::Relaxed);
@@ -5055,29 +5764,20 @@ mod tests {
             stats.max_in_flight.fetch_max(now, Ordering::AcqRel);
             std::thread::sleep(Duration::from_millis(delay_ms));
             stats.in_flight.fetch_sub(1, Ordering::AcqRel);
-            let body = "{\"delay\":42}";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
+            let _ = write_fake_api_response(
+                &mut stream,
+                "200 OK",
+                Some("application/json"),
+                "{\"delay\":42}",
             );
-            let _ = stream.write_all(response.as_bytes());
         } else {
-            let response =
-                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(response.as_bytes());
+            let _ = write_fake_api_response(&mut stream, "204 No Content", None, "");
         }
-        let _ = stream.flush();
     }
 
     fn spawn_fake_mihomo_api(
         delay_ms: u64,
-    ) -> (
-        u16,
-        Arc<FakeApiStats>,
-        Arc<AtomicBool>,
-        std::thread::JoinHandle<()>,
-    ) {
+    ) -> (u16, Arc<FakeApiStats>, Arc<AtomicBool>, JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake core api");
         listener
             .set_nonblocking(true)
@@ -5090,19 +5790,27 @@ mod tests {
         let handle = std::thread::Builder::new()
             .name("fake-mihomo-api".into())
             .spawn(move || {
+                let mut connections: Vec<JoinHandle<()>> = Vec::new();
                 while !thread_stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let stats = thread_stats.clone();
-                            let _ = std::thread::Builder::new()
+                            let spawned = std::thread::Builder::new()
                                 .name("fake-mihomo-conn".into())
                                 .spawn(move || fake_api_handle_conn(stream, delay_ms, stats));
+                            match spawned {
+                                Ok(connection) => connections.push(connection),
+                                Err(_) => break,
+                            }
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(2));
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(LISTENER_POLL_INTERVAL);
                         }
                         Err(_) => break,
                     }
+                }
+                for connection in connections {
+                    let _ = connection.join();
                 }
             })
             .expect("spawn fake api");
@@ -5147,6 +5855,9 @@ mod tests {
             paths,
             runtime,
             effective_mixed_port,
+            mixed_port_fallback: false,
+            preferred_mixed_port: None,
+            mixed_port_conflict: None,
             manifest,
             child: None,
             core_running: true,
@@ -5175,6 +5886,7 @@ mod tests {
             control_port,
             shutdown_requested: false,
             last_watch: Instant::now(),
+            last_log_guard: Instant::now(),
             revision: 0,
             worker_tx,
             worker_rx,
@@ -5192,6 +5904,9 @@ mod tests {
             tun_wintun_ready: false,
             tun_wintun_detail: String::new(),
             tun_last_error: String::new(),
+            core_paused: false,
+            standby_core_pending_at: None,
+            session_end_cleaned: false,
             paused_takeover: PauseTakeoverMemory::default(),
             last_tun_state_poll: Instant::now(),
             #[cfg(target_os = "windows")]
@@ -5536,6 +6251,193 @@ mod tests {
         stop_api.store(true, Ordering::Release);
         api_thread.join().expect("join fake api");
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn oversized_mihomo_log_is_rotated_or_bounded() {
+        let home = unique_test_home("log-bound");
+        let path = home.join("mihomo.log");
+        fs::create_dir_all(&home).unwrap();
+        std::fs::write(&path, vec![b'a'; 2048]).unwrap();
+        bound_log_file(&path, 512, 3);
+        let base_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        assert!(base_len <= 512, "base log must stay bounded");
+        assert!(home.join("mihomo.log.1").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mixed_port_selection_prefers_stable_default_and_steps_on_conflict() {
+        let all_free = |_port: u16, _api: u16| true;
+        let fallback = |_api: u16| Ok(60000);
+        let first = select_mixed_port_with(None, 60001, all_free, fallback).expect("default port");
+        assert_eq!(first.port, 17890);
+        assert!(!first.fallback);
+        assert_eq!(first.conflict, None);
+        let second = select_mixed_port_with(None, 60001, all_free, fallback).expect("stable reuse");
+        assert_eq!(second, first);
+
+        let occupied_default = |port: u16, _api: u16| port != 17890;
+        let stepped =
+            select_mixed_port_with(None, 60001, occupied_default, fallback).expect("step port");
+        assert_eq!(stepped.port, 17891);
+        assert!(stepped.fallback);
+        assert_eq!(stepped.conflict, None);
+    }
+
+    #[test]
+    fn fixed_mixed_port_binds_when_free_and_reports_conflict_on_occupation() {
+        let all_free = |_port: u16, _api: u16| true;
+        let fallback = |_api: u16| Ok(60000);
+        let fixed = select_mixed_port_with(Some(54134), 60001, all_free, fallback)
+            .expect("fixed free port");
+        assert_eq!(fixed.port, 54134);
+        assert_eq!(fixed.preferred, Some(54134));
+        assert!(!fixed.fallback);
+        assert_eq!(fixed.conflict, None);
+
+        let blocked = |port: u16, _api: u16| port != 54134 && port != 17890;
+        let conflict = select_mixed_port_with(Some(54134), 60001, blocked, fallback)
+            .expect("conflict fallback");
+        assert_eq!(conflict.port, 17891);
+        assert_eq!(conflict.preferred, Some(54134));
+        assert!(conflict.fallback);
+        assert_eq!(conflict.conflict, Some(54134));
+    }
+
+    #[test]
+    fn bootstrap_selection_reuses_free_fixed_port_and_reports_occupied_conflict() {
+        let home = unique_test_home("fixed-port-selection");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        // The port must be released before selection probes it; another
+        // process binding it in between is a small, bounded race.
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        fs::write(
+            home.join("settings.json"),
+            format!(r#"{{"preferred_mixed_port":{free_port}}}"#),
+        )
+        .unwrap();
+        let (runtime, selection) =
+            load_or_create_runtime_with_selection(&paths).expect("fixed selection");
+        assert_eq!(runtime.mixed_port, free_port);
+        assert_eq!(selection.port, free_port);
+        assert_eq!(selection.preferred, Some(free_port));
+        assert!(!selection.fallback);
+        assert_eq!(selection.conflict, None);
+
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        fs::write(
+            home.join("settings.json"),
+            format!(r#"{{"preferred_mixed_port":{occupied_port}}}"#),
+        )
+        .unwrap();
+        let (fallback_runtime, fallback_selection) =
+            load_or_create_runtime_with_selection(&paths).expect("fallback selection");
+        assert_ne!(fallback_runtime.mixed_port, occupied_port);
+        assert_eq!(fallback_selection.preferred, Some(occupied_port));
+        assert!(fallback_selection.fallback);
+        assert_eq!(fallback_selection.conflict, Some(occupied_port));
+        drop(occupied);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn static_snapshot_keeps_nodes_when_core_is_paused_or_missing() {
+        let home = unique_test_home("static-nodes");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        sup.core_running = false;
+        sup.healthy = false;
+        fs::write(
+            &sup.paths.effective_config,
+            serde_json::to_vec(&json!({
+                "proxies": [
+                    {"name": "Tokyo-01", "type": "trojan", "server": "a.example.test", "port": 443},
+                    {"name": "Osaka-02", "type": "ss", "server": "b.example.test", "port": 443}
+                ],
+                "proxy-groups": [
+                    {"name": "节点选择", "type": "Selector", "proxies": ["Tokyo-01", "Osaka-02"]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let snapshot = sup.snapshot();
+        assert!(!snapshot.core_running);
+        assert_eq!(snapshot.data.groups.len(), 1);
+        assert_eq!(snapshot.data.groups[0].name, "节点选择");
+        assert_eq!(snapshot.data.groups[0].now, "Tokyo-01");
+        assert_eq!(snapshot.data.groups[0].nodes.len(), 2);
+        assert!(snapshot.data.groups[0].nodes[0].active);
+        assert_eq!(snapshot.data.groups[0].nodes[0].region, "JP");
+        assert!(snapshot.data.proxy_rev > 0);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn first_import_schedules_standby_core_but_manual_pause_is_respected() {
+        let home = unique_test_home("standby-first-import");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        sup.core_running = false;
+        sup.healthy = false;
+        let yaml = "proxies:\n  - { name: Tokyo-01, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = crate::subscription::clean_local_import(yaml).expect("clean local import");
+        let composed = json!({
+            "mixed-port": sup.runtime.mixed_port,
+            "proxies": [{"name": "Tokyo-01", "type": "trojan", "server": "a.example.test", "port": 443}],
+            "proxy-groups": [{"name": "Proxy", "type": "Selector", "proxies": ["Tokyo-01"]}]
+        })
+        .to_string();
+        sup.finish_profile_job(
+            ProfileJob::LocalImport {
+                name: "first".to_string(),
+                raw_yaml: yaml.to_string(),
+                cleaned: cleaned.clone(),
+            },
+            Ok(PreparedConfig {
+                text: composed.clone(),
+                mixed_port: None,
+            }),
+        );
+        assert!(sup.standby_core_pending_at.is_some());
+        assert!(!sup.core_running);
+        assert!(!sup.tun_enabled);
+        let snapshot = sup.snapshot();
+        assert!(!snapshot.system_proxy.owned_by_weir);
+        assert!(!snapshot.tun.enabled);
+        assert!(!snapshot.data.proxies.is_empty());
+        assert_eq!(snapshot.subscriptions.notice_seq, 1);
+        assert!(snapshot.subscriptions.last_notice.contains("1"));
+
+        let second_home = unique_test_home("standby-paused");
+        let mut paused = build_stress_supervisor(&second_home, 1, 1);
+        paused.core_running = false;
+        paused.healthy = false;
+        paused.core_paused = true;
+        paused.finish_profile_job(
+            ProfileJob::LocalImport {
+                name: "paused".to_string(),
+                raw_yaml: yaml.to_string(),
+                cleaned,
+            },
+            Ok(PreparedConfig {
+                text: composed,
+                mixed_port: None,
+            }),
+        );
+        assert!(paused.standby_core_pending_at.is_none());
+        assert!(!paused.core_running);
+        paused.standby_core_pending_at = Some(Instant::now() - Duration::from_secs(1));
+        paused.maybe_start_pending_standby_core();
+        assert!(
+            !paused.core_running,
+            "manual pause must not auto-start core"
+        );
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&second_home);
     }
 
     #[test]

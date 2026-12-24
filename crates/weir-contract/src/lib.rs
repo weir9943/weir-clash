@@ -265,6 +265,10 @@ pub fn resolve_home() -> PathBuf {
     resolve_home_from(exe.as_deref(), env_home.as_deref())
 }
 
+static ATOMIC_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const ATOMIC_REPLACE_RETRIES: usize = 5;
+const ATOMIC_REPLACE_BACKOFF_MS: [u64; ATOMIC_REPLACE_RETRIES] = [20, 40, 80, 160, 320];
+
 fn atomic_temp_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
@@ -274,12 +278,116 @@ fn atomic_temp_path(path: &Path) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    path.with_file_name(format!(".{name}.tmp-{}-{nonce}", std::process::id()))
+    let sequence = ATOMIC_TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_file_name(format!(
+        ".{name}.tmp-{}-{nonce}-{sequence}",
+        std::process::id()
+    ))
 }
 
-/// Writes bytes through a sibling temp file, flushes it to disk, then replaces
-/// the destination with a single rename. `before_rename` may tighten ACLs on
-/// the staged file before it becomes visible at the final path.
+fn transient_replace_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5 | 32))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn replace_path(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let wide = |value: &Path| -> Vec<u16> {
+        value
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let source = wide(tmp);
+    let destination = wide(path);
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_path(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, path)
+}
+
+fn replace_with_retry<R>(tmp: &Path, path: &Path, mut replace: R) -> std::io::Result<()>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let mut attempt = 0;
+    loop {
+        match replace(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(error) if transient_replace_error(&error) && attempt < ATOMIC_REPLACE_RETRIES => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    ATOMIC_REPLACE_BACKOFF_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Atomically replaces `destination` with an already-synced sibling file,
+/// retrying transient Windows sharing/access locks without removing the
+/// previous destination on failure.
+pub fn replace_path_atomic(staged: &Path, destination: &Path) -> std::io::Result<()> {
+    replace_with_retry(staged, destination, replace_path)
+}
+
+fn write_bytes_atomic_with_writer<F, W>(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: F,
+    write_temp: W,
+) -> std::io::Result<()>
+where
+    F: FnOnce(&Path),
+    W: FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+{
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = atomic_temp_path(path);
+    let outcome = (|| -> std::io::Result<()> {
+        write_temp(&tmp, bytes)?;
+        before_rename(&tmp);
+        replace_path_atomic(&tmp, path)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+/// Writes bytes through a unique sibling temp file, flushes it to disk, then
+/// replaces the destination with a single rename. `before_rename` may tighten
+/// ACLs on the staged file before it becomes visible at the final path.
 pub fn write_bytes_atomic_with<F>(
     path: &Path,
     bytes: &[u8],
@@ -288,23 +396,14 @@ pub fn write_bytes_atomic_with<F>(
 where
     F: FnOnce(&Path),
 {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = atomic_temp_path(path);
-    let outcome = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        before_rename(&tmp);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if outcome.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    outcome
+    write_bytes_atomic_with_writer(path, bytes, before_rename, |tmp, data| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp)?;
+        file.write_all(data)?;
+        file.sync_all()
+    })
 }
 
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -690,6 +789,11 @@ pub struct SubscriptionSnapshot {
     pub last_notice: String,
     #[serde(default)]
     pub last_notice_error: bool,
+    /// Monotonic event cursor for one-shot subscription notices. A freshly
+    /// attached UI baselines this value on its first snapshot so historical
+    /// notices are never replayed after closing/reopening the shell.
+    #[serde(default)]
+    pub notice_seq: u64,
 }
 
 /// Per-application whitelist proxy configuration (TUN mode only).
@@ -747,6 +851,16 @@ pub struct SupervisorSnapshot {
     pub slot: String,
     pub last_known_good: String,
     pub mixed_port: u16,
+    #[serde(default)]
+    pub mixed_port_fallback: bool,
+    #[serde(default)]
+    pub preferred_mixed_port: Option<u16>,
+    #[serde(default)]
+    pub mixed_port_conflict: Option<u16>,
+    /// True when the runtime filesystem cannot hold NTFS private ACLs (for
+    /// example exFAT/FAT32); normal mode continues with read-only degradation.
+    #[serde(default)]
+    pub security_degraded: bool,
     pub api_port: u16,
     pub mode: String,
     pub override_path: String,
@@ -866,19 +980,8 @@ impl RpcResponse {
 }
 
 pub fn write_control_info(path: &Path, info: &ControlInfo) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    if let Err(err) = fs::write(&tmp, serde_json::to_vec_pretty(info).unwrap_or_default()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(info).unwrap_or_default();
+    write_bytes_atomic(path, &bytes)
 }
 
 pub fn read_control_info(path: &Path) -> Option<ControlInfo> {
@@ -1443,6 +1546,138 @@ mod tests {
         .unwrap();
         assert!(super::read_control_info(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn atomic_test_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-contract-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn atomic_write_replaces_target_and_leaves_no_temp_files() {
+        let dir = atomic_test_dir("atomic");
+        let target = dir.join("state.json");
+        std::fs::write(&target, b"old").unwrap();
+        super::write_bytes_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files must be cleaned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_writer_failure_never_truncates_existing_target() {
+        let dir = atomic_test_dir("writer-fail");
+        let target = dir.join("state.json");
+        std::fs::write(&target, b"original-good-bytes").unwrap();
+        let outcome = super::write_bytes_atomic_with_writer(
+            &target,
+            b"replacement-bytes",
+            |_| {},
+            |tmp, data| {
+                std::fs::write(tmp, &data[..4])?;
+                Err(std::io::Error::other("simulated full disk"))
+            },
+        );
+        assert!(outcome.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-good-bytes");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed temp files must be cleaned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_replace_retries_transient_windows_errors_and_succeeds() {
+        let dir = atomic_test_dir("retry-ok");
+        let tmp = dir.join("staged");
+        let target = dir.join("target");
+        std::fs::write(&tmp, b"new").unwrap();
+        let mut attempts = 0;
+        super::replace_with_retry(&tmp, &target, |source, destination| {
+            attempts += 1;
+            if attempts <= 3 {
+                let code = if attempts == 2 { 32 } else { 5 };
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+            std::fs::rename(source, destination)
+        })
+        .unwrap();
+        assert_eq!(attempts, 4);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_replace_exhaustion_preserves_target_and_returns_last_error() {
+        let dir = atomic_test_dir("retry-exhaust");
+        let target = dir.join("state.json");
+        std::fs::write(&target, b"original").unwrap();
+        let mut attempts = 0;
+        let outcome = super::write_bytes_atomic_with_writer(
+            &target,
+            b"new",
+            |_| {},
+            |tmp, data| std::fs::write(tmp, data),
+        );
+        assert!(outcome.is_ok(), "baseline atomic write must succeed");
+        let outcome = super::write_bytes_atomic_with_writer(
+            &target,
+            b"another",
+            |_| {},
+            |tmp, data| std::fs::write(tmp, data),
+        );
+        assert!(outcome.is_ok());
+        let error = super::replace_with_retry(&target, &target, |_, _| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        })
+        .expect_err("persistent sharing violations must fail");
+        assert_eq!(error.raw_os_error(), Some(32));
+        assert_eq!(attempts, super::ATOMIC_REPLACE_RETRIES + 1);
+        assert_eq!(std::fs::read(&target).unwrap(), b"another");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_additive_port_and_security_fields_are_backward_compatible() {
+        let mut value = serde_json::to_value(super::SupervisorSnapshot::default()).unwrap();
+        let map = value.as_object_mut().unwrap();
+        for key in [
+            "mixed_port_fallback",
+            "preferred_mixed_port",
+            "mixed_port_conflict",
+            "security_degraded",
+        ] {
+            map.remove(key).expect("new snapshot field present");
+        }
+        let legacy: super::SupervisorSnapshot = serde_json::from_value(value).unwrap();
+        assert!(!legacy.mixed_port_fallback);
+        assert_eq!(legacy.preferred_mixed_port, None);
+        assert_eq!(legacy.mixed_port_conflict, None);
+        assert!(!legacy.security_degraded);
+
+        let mut subs = serde_json::to_value(super::SubscriptionSnapshot::default()).unwrap();
+        subs.as_object_mut().unwrap().remove("notice_seq");
+        let legacy_subs: super::SubscriptionSnapshot = serde_json::from_value(subs).unwrap();
+        assert_eq!(legacy_subs.notice_seq, 0);
     }
 
     #[test]

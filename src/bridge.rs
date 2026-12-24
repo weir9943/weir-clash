@@ -260,6 +260,7 @@ fn read_fresh_control(
 #[derive(Clone, Debug)]
 pub enum BridgeCommand {
     RevalidateConfig,
+    SetPreferredMixedPort(Option<u16>),
     SetMode(String),
     SetSystemProxy(bool),
     SetCoreEnabled(bool),
@@ -472,6 +473,12 @@ pub fn spawn_bridge() -> BridgeHandle {
                         BridgeCommand::RevalidateConfig => {
                             ("revalidate_config", json!({}), 6_000u64, false)
                         }
+                        BridgeCommand::SetPreferredMixedPort(port) => (
+                            "set_preferred_mixed_port",
+                            json!({ "port": port }),
+                            30_000,
+                            false,
+                        ),
                         BridgeCommand::SetMode(mode) => {
                             ("set_mode", json!({ "mode": mode }), 4_000, true)
                         }

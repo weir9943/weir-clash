@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(15);
 pub const MAX_STARTUP_CRASHES: u32 = 2;
+/// Marker written by the NSIS installer after a binary overwrite so the next
+/// launch arms the same pending-rollout protection as an in-app update.
+/// Expected JSON: `{"schema":1,"from_version":...,"to_version":...,
+/// "prev_sha256":...,"lang":"zh|en"}`.
+pub const INSTALL_MARKER_NAME: &str = "boot_guard-install.json";
 const MAX_PREV_EXE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -26,6 +31,8 @@ pub struct BootGuardState {
     #[serde(default)]
     pub pending_version: Option<String>,
     #[serde(default)]
+    pub pending_from_version: String,
+    #[serde(default)]
     pub pending_lang: String,
     #[serde(default)]
     pub pending_since: Option<u64>,
@@ -38,9 +45,25 @@ pub struct BootGuardState {
     #[serde(default)]
     pub healthy: bool,
     #[serde(default)]
+    pub rollback_failed: bool,
+    #[serde(default)]
     pub blacklist: Vec<String>,
     #[serde(default)]
     pub rollback_notice: Option<RollbackNotice>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct InstallMarker {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    from_version: String,
+    #[serde(default)]
+    to_version: String,
+    #[serde(default)]
+    prev_sha256: String,
+    #[serde(default)]
+    lang: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,10 +71,15 @@ pub enum StartupOutcome {
     Normal,
     PendingAttempt { attempt: u32 },
     RolledBack(RollbackNotice),
+    RollbackFailed { reason: String },
 }
 
 pub fn guard_path(home: &Path) -> PathBuf {
     home.join("boot_guard.json")
+}
+
+pub fn install_marker_path(home: &Path) -> PathBuf {
+    home.join(INSTALL_MARKER_NAME)
 }
 
 pub fn prev_path_for(exe: &Path) -> PathBuf {
@@ -71,13 +99,8 @@ pub fn load_state(home: &Path) -> BootGuardState {
 
 pub fn save_state(home: &Path, state: &BootGuardState) -> Result<(), String> {
     let path = guard_path(home);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    weir_contract::write_bytes_atomic(&path, &bytes).map_err(|e| e.to_string())
 }
 
 fn now_unix() -> u64 {
@@ -106,7 +129,80 @@ pub fn startup_check(home: &Path, exe: &Path, version: &str) -> StartupOutcome {
     })
 }
 
-fn startup_check_with_replacer<F>(
+/// Consumes the installer marker for the running version and prepares pending
+/// bookkeeping. The marker file is removed by the caller only after the state
+/// has been persisted successfully.
+fn arm_from_installer_marker(home: &Path, version: &str, state: &mut BootGuardState) -> bool {
+    let path = install_marker_path(home);
+    let Ok(bytes) = fs::read(&path) else {
+        return false;
+    };
+    let marker: InstallMarker = match serde_json::from_slice::<InstallMarker>(&bytes) {
+        Ok(marker) if marker.schema == 1 => marker,
+        _ => {
+            tracing::warn!(
+                target: "weir::boot_guard",
+                "ignoring invalid installer boot guard marker"
+            );
+            let _ = fs::remove_file(&path);
+            return false;
+        }
+    };
+    let to_version = marker.to_version.trim();
+    if to_version.is_empty() || to_version != version {
+        // The marker belongs to another release; leave it for that launch.
+        return false;
+    }
+    let marker_lang = marker.lang.trim();
+    if !marker_lang.is_empty()
+        && !marker_lang.eq_ignore_ascii_case(weir_contract::build_info::LANG_CODE)
+    {
+        tracing::warn!(
+            target: "weir::boot_guard",
+            "installer boot guard marker language mismatch; ignoring"
+        );
+        let _ = fs::remove_file(&path);
+        return false;
+    }
+    let from_version = marker.from_version.trim();
+    let prev_sha256 = marker.prev_sha256.trim().to_ascii_lowercase();
+    let already_armed = state.pending_version.as_deref() == Some(to_version)
+        && state
+            .pending_prev_sha256
+            .trim()
+            .eq_ignore_ascii_case(&prev_sha256)
+        && !state.healthy;
+    if !already_armed {
+        let baseline = if !from_version.is_empty() {
+            from_version.to_string()
+        } else if !state.current_version.is_empty() {
+            state.current_version.clone()
+        } else {
+            state.last_good_version.clone()
+        };
+        if !baseline.is_empty() {
+            state.current_version = baseline.clone();
+            state.last_good_version = baseline;
+        }
+        state.pending_from_version = from_version.to_string();
+        state.pending_version = Some(to_version.to_string());
+        state.pending_lang = weir_contract::build_info::LANG_CODE.to_string();
+        state.pending_since = None;
+        state.startup_crashes = 0;
+        state.pending_active = false;
+        state.pending_prev_sha256 = prev_sha256;
+        state.healthy = false;
+        state.rollback_failed = false;
+        state.rollback_notice = None;
+        tracing::info!(
+            target: "weir::boot_guard",
+            "installer overwrite armed boot guard rollback protection"
+        );
+    }
+    true
+}
+
+pub(crate) fn startup_check_with_replacer<F>(
     home: &Path,
     exe: &Path,
     version: &str,
@@ -116,6 +212,7 @@ where
     F: FnOnce(&Path) -> Result<(), String>,
 {
     let mut state = load_state(home);
+    let marker_present = arm_from_installer_marker(home, version, &mut state);
     if pending_matches(&state, version) && !state.healthy {
         if state.pending_active {
             state.startup_crashes = state.startup_crashes.saturating_add(1);
@@ -123,22 +220,45 @@ where
             state.pending_since = Some(now_unix());
         }
         if state.startup_crashes >= MAX_STARTUP_CRASHES {
-            return rollback_pending(home, exe, version, &mut state, replace);
+            if marker_present {
+                let _ = fs::remove_file(install_marker_path(home));
+            }
+            return rollback_pending(home, exe, &mut state, replace);
         }
         state.pending_active = true;
         let attempt = state.startup_crashes;
-        let _ = save_state(home, &state);
+        if save_state(home, &state).is_ok() && marker_present {
+            let _ = fs::remove_file(install_marker_path(home));
+        }
         return StartupOutcome::PendingAttempt { attempt };
     }
-
+    if marker_present {
+        let _ = fs::remove_file(install_marker_path(home));
+    }
+    let pending_fields_present = state.pending_version.is_some()
+        || !state.pending_lang.is_empty()
+        || !state.pending_from_version.is_empty()
+        || !state.pending_prev_sha256.is_empty()
+        || state.pending_active
+        || state.pending_since.is_some()
+        || state.startup_crashes > 0;
+    let pending_stale =
+        pending_fields_present && (state.healthy || !pending_matches(&state, version));
+    if pending_stale {
+        clear_pending_fields(&mut state);
+        state.rollback_failed = false;
+    }
     if state.current_version.is_empty()
         || (state.current_version != version && state.pending_version.as_deref() != Some(version))
     {
         state.current_version = version.to_string();
         state.last_good_version = version.to_string();
+        clear_pending_fields(&mut state);
+        state.rollback_failed = false;
         state.healthy = true;
-        state.pending_active = false;
-        state.pending_prev_sha256.clear();
+        let _ = save_state(home, &state);
+    } else if pending_stale {
+        state.healthy = true;
         let _ = save_state(home, &state);
     }
     StartupOutcome::Normal
@@ -146,10 +266,31 @@ where
 
 fn clear_pending_fields(state: &mut BootGuardState) {
     state.pending_version = None;
+    state.pending_lang.clear();
+    state.pending_from_version.clear();
     state.pending_since = None;
     state.startup_crashes = 0;
     state.pending_active = false;
     state.pending_prev_sha256.clear();
+}
+
+/// Clears pending rollout bookkeeping when replacement did not complete.
+pub fn clear_pending_update(home: &Path) {
+    let mut state = load_state(home);
+    if state.pending_version.is_none()
+        && state.pending_lang.is_empty()
+        && state.pending_from_version.is_empty()
+        && !state.pending_active
+        && state.pending_prev_sha256.is_empty()
+        && state.pending_since.is_none()
+        && state.startup_crashes == 0
+    {
+        return;
+    }
+    clear_pending_fields(&mut state);
+    state.rollback_failed = false;
+    state.healthy = true;
+    let _ = save_state(home, &state);
 }
 
 /// Reads `.prev` once into memory with a size bound and verifies its digest.
@@ -186,10 +327,40 @@ fn write_verified_staged(staged: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn clear_update_etags(home: &Path) {
+    let Ok(entries) = fs::read_dir(home.join("updater")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("etag-") && name.ends_with(".txt") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn rollback_failed(
+    home: &Path,
+    state: &mut BootGuardState,
+    reason: &str,
+    blacklist_bad: bool,
+) -> StartupOutcome {
+    let bad = state.pending_version.clone().unwrap_or_default();
+    if blacklist_bad && !bad.is_empty() && !state.blacklist.contains(&bad) {
+        state.blacklist.push(bad);
+    }
+    state.healthy = false;
+    state.rollback_failed = true;
+    let _ = save_state(home, state);
+    StartupOutcome::RollbackFailed {
+        reason: reason.to_string(),
+    }
+}
+
 fn rollback_pending<F>(
     home: &Path,
     exe: &Path,
-    version: &str,
     state: &mut BootGuardState,
     replace: F,
 ) -> StartupOutcome
@@ -201,16 +372,16 @@ where
     if expected_hash.is_empty() {
         tracing::error!(
             target: "weir::boot_guard",
-            "missing previous release hash; refusing rollback"
+            "missing previous release hash; rollback failed"
         );
-        clear_pending_fields(state);
-        let _ = save_state(home, state);
-        return StartupOutcome::Normal;
+        return rollback_failed(home, state, "missing previous release hash", true);
     }
     if !prev.is_file() {
-        clear_pending_fields(state);
-        let _ = save_state(home, state);
-        return StartupOutcome::Normal;
+        tracing::error!(
+            target: "weir::boot_guard",
+            "previous release backup is missing; rollback failed"
+        );
+        return rollback_failed(home, state, "previous release backup is missing", true);
     }
     let verified = match read_verified_prev(&prev, &expected_hash) {
         Ok(bytes) => bytes,
@@ -218,11 +389,14 @@ where
             tracing::error!(
                 target: "weir::boot_guard",
                 %err,
-                "previous release validation failed; refusing rollback"
+                "previous release validation failed; rollback failed"
             );
-            clear_pending_fields(state);
-            let _ = save_state(home, state);
-            return StartupOutcome::Normal;
+            return rollback_failed(
+                home,
+                state,
+                "previous release backup failed verification",
+                true,
+            );
         }
     };
     let staged = exe.with_file_name(format!("restore-{}-{}.exe", std::process::id(), now_unix()));
@@ -233,10 +407,7 @@ where
             %err,
             "cannot stage verified previous release"
         );
-        state.pending_active = true;
-        let attempt = state.startup_crashes;
-        let _ = save_state(home, state);
-        return StartupOutcome::PendingAttempt { attempt };
+        return rollback_failed(home, state, "cannot stage previous release", false);
     }
     if let Err(err) = replace(&staged) {
         let _ = fs::remove_file(&staged);
@@ -245,20 +416,22 @@ where
             %err,
             "self-replace rollback failed"
         );
-        state.pending_active = true;
-        let attempt = state.startup_crashes;
-        let _ = save_state(home, state);
-        return StartupOutcome::PendingAttempt { attempt };
+        return rollback_failed(home, state, "self-replace rollback failed", false);
     }
     let _ = fs::remove_file(&staged);
     let bad = state.pending_version.clone().unwrap_or_default();
+    let pending_from = state.pending_from_version.clone();
     if !bad.is_empty() && !state.blacklist.contains(&bad) {
         state.blacklist.push(bad.clone());
     }
-    let restored = if state.last_good_version.is_empty() {
-        version.to_string()
-    } else {
+    let restored = if !pending_from.is_empty() && pending_from != bad {
+        pending_from
+    } else if !state.last_good_version.is_empty() && state.last_good_version != bad {
         state.last_good_version.clone()
+    } else if !state.current_version.is_empty() && state.current_version != bad {
+        state.current_version.clone()
+    } else {
+        String::new()
     };
     let notice = RollbackNotice {
         from_version: bad,
@@ -267,14 +440,12 @@ where
     };
     state.current_version = restored.clone();
     state.last_good_version = restored;
-    state.pending_version = None;
-    state.pending_since = None;
-    state.startup_crashes = 0;
-    state.pending_active = false;
-    state.pending_prev_sha256.clear();
+    clear_pending_fields(state);
+    state.rollback_failed = false;
     state.healthy = true;
     state.rollback_notice = Some(notice.clone());
     let _ = save_state(home, state);
+    clear_update_etags(home);
     StartupOutcome::RolledBack(notice)
 }
 
@@ -285,15 +456,11 @@ pub fn mark_healthy_after(home: PathBuf, version: String) {
         .spawn(move || {
             std::thread::sleep(HEALTHY_AFTER);
             let mut state = load_state(&home);
-            if pending_matches(&state, &version) && !state.healthy {
+            if pending_matches(&state, &version) && !state.healthy && !state.rollback_failed {
                 state.current_version = version.clone();
                 state.last_good_version = version;
-                state.pending_version = None;
-                state.pending_lang.clear();
-                state.pending_since = None;
-                state.startup_crashes = 0;
-                state.pending_active = false;
-                state.pending_prev_sha256.clear();
+                clear_pending_fields(&mut state);
+                state.rollback_failed = false;
                 state.healthy = true;
                 let _ = save_state(&home, &state);
                 tracing::info!(target: "weir::boot_guard", "new version marked healthy after 15s");
@@ -316,6 +483,7 @@ pub fn record_pending_update(
     if state.current_version.is_empty() {
         state.current_version = from_version.to_string();
     }
+    state.pending_from_version = from_version.to_string();
     state.pending_version = Some(to_version.to_string());
     state.pending_lang = weir_contract::build_info::LANG_CODE.to_string();
     state.pending_since = None;
@@ -323,6 +491,7 @@ pub fn record_pending_update(
     state.pending_active = false;
     state.pending_prev_sha256 = prev_sha256.unwrap_or("").to_string();
     state.healthy = false;
+    state.rollback_failed = false;
     state.rollback_notice = None;
     save_state(home, &state)
 }
@@ -350,6 +519,12 @@ pub fn is_blacklisted(home: &Path, version: &str) -> bool {
         .blacklist
         .iter()
         .any(|entry| entry == version)
+}
+
+/// True when any version is blacklisted. Cached feed validators must not be
+/// replayed in this state because a 304 response carries no version to check.
+pub fn has_blacklist(home: &Path) -> bool {
+    !load_state(home).blacklist.is_empty()
 }
 
 #[cfg(test)]
@@ -434,14 +609,17 @@ mod tests {
             replaced.set(true);
             Err("replacement must not run".to_string())
         });
-        assert_eq!(outcome, StartupOutcome::Normal);
+        assert!(matches!(outcome, StartupOutcome::RollbackFailed { .. }));
         assert!(!replaced.get(), "empty hash must never reach replacement");
         assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
         assert_eq!(fs::read(prev_path_for(&exe)).unwrap(), prev_bytes);
         let state = load_state(&home);
-        assert!(state.pending_version.is_none());
+        assert_eq!(state.pending_version.as_deref(), Some("0.3.0"));
         assert!(state.pending_prev_sha256.is_empty());
-        assert!(state.blacklist.is_empty());
+        assert!(state.blacklist.contains(&"0.3.0".to_string()));
+        assert!(!state.healthy);
+        assert!(state.rollback_failed);
+        assert!(state.rollback_notice.is_none());
         assert_no_restore_artifacts(&home);
         let _ = fs::remove_dir_all(&home);
     }
@@ -459,7 +637,7 @@ mod tests {
             replaced.set(true);
             Err("replacement must not run".to_string())
         });
-        assert_eq!(outcome, StartupOutcome::Normal);
+        assert!(matches!(outcome, StartupOutcome::RollbackFailed { .. }));
         assert!(
             !replaced.get(),
             "tampered .prev must never reach replacement"
@@ -467,9 +645,11 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
         assert_eq!(fs::read(prev_path_for(&exe)).unwrap(), tampered_prev);
         let state = load_state(&home);
-        assert!(state.pending_version.is_none());
-        assert!(state.pending_prev_sha256.is_empty());
-        assert!(state.blacklist.is_empty());
+        assert_eq!(state.pending_version.as_deref(), Some("0.3.0"));
+        assert_eq!(state.pending_prev_sha256, expected);
+        assert!(state.blacklist.contains(&"0.3.0".to_string()));
+        assert!(!state.healthy);
+        assert!(state.rollback_failed);
         assert!(state.rollback_notice.is_none());
         assert_no_restore_artifacts(&home);
         let _ = fs::remove_dir_all(&home);
@@ -507,12 +687,213 @@ mod tests {
         assert_eq!(state.current_version, "0.2.0");
         assert_eq!(state.last_good_version, "0.2.0");
         assert!(state.healthy);
+        assert!(!state.rollback_failed);
         assert_eq!(
             state
                 .rollback_notice
                 .as_ref()
                 .map(|n| n.from_version.as_str()),
             Some("0.3.0")
+        );
+        assert_no_restore_artifacts(&home);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rollback_missing_prev_returns_rollback_failed_and_blacklists() {
+        let home = temp_guard_home("missing-prev");
+        let exe = home.join("Weir.exe");
+        let expected = crate::verify::sha256_hex(b"previous-good-exe");
+        let exe_bytes = b"current-broken-exe".to_vec();
+        fs::write(&exe, &exe_bytes).expect("write current exe");
+        record_pending_update(&home, "0.2.0", "0.3.0", Some(&expected)).expect("record pending");
+        let mut state = load_state(&home);
+        state.startup_crashes = MAX_STARTUP_CRASHES;
+        state.pending_active = true;
+        save_state(&home, &state).expect("seed crash count");
+        let replaced = std::cell::Cell::new(false);
+        let outcome = startup_check_with_replacer(&home, &exe, "0.3.0", |_| {
+            replaced.set(true);
+            Err("replacement must not run".to_string())
+        });
+        assert!(matches!(outcome, StartupOutcome::RollbackFailed { .. }));
+        assert!(!replaced.get());
+        assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
+        let state = load_state(&home);
+        assert_eq!(state.pending_version.as_deref(), Some("0.3.0"));
+        assert!(state.blacklist.contains(&"0.3.0".to_string()));
+        assert!(!state.healthy);
+        assert!(state.rollback_failed);
+        assert_no_restore_artifacts(&home);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn startups_with_non_pending_version_clear_stale_pending_fields() {
+        let home = temp_guard_home("switch-clears-pending");
+        let exe = home.join("Weir.exe");
+        record_pending_update(&home, "0.2.0", "0.3.0", Some("deadbeef")).expect("record pending");
+        let mut state = load_state(&home);
+        state.pending_since = Some(1);
+        state.startup_crashes = 1;
+        state.pending_active = true;
+        save_state(&home, &state).expect("seed pending state");
+        let outcome = startup_check_with_replacer(&home, &exe, "0.2.0", |_| {
+            Err("replacement must not run".to_string())
+        });
+        assert_eq!(outcome, StartupOutcome::Normal);
+        let state = load_state(&home);
+        assert!(state.pending_version.is_none());
+        assert!(state.pending_lang.is_empty());
+        assert!(state.pending_from_version.is_empty());
+        assert!(state.pending_since.is_none());
+        assert_eq!(state.startup_crashes, 0);
+        assert!(!state.pending_active);
+        assert!(state.pending_prev_sha256.is_empty());
+        assert!(!state.rollback_failed);
+        assert_eq!(state.current_version, "0.2.0");
+        assert_eq!(state.last_good_version, "0.2.0");
+        assert!(state.healthy);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn replace_failure_clears_pending_update() {
+        let home = temp_guard_home("clear-pending");
+        let exe = home.join("Weir.exe");
+        fs::write(&exe, b"current-good-exe").expect("write exe");
+        record_pending_update(&home, "0.2.0", "0.3.0", Some("deadbeef")).expect("record pending");
+        clear_pending_update(&home);
+        let state = load_state(&home);
+        assert!(state.pending_version.is_none());
+        assert!(state.pending_lang.is_empty());
+        assert!(state.pending_from_version.is_empty());
+        assert!(state.pending_since.is_none());
+        assert_eq!(state.startup_crashes, 0);
+        assert!(!state.pending_active);
+        assert!(state.pending_prev_sha256.is_empty());
+        assert!(state.healthy);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn installer_marker_arms_pending_rollback_and_cleans_marker() {
+        let home = temp_guard_home("installer-marker");
+        let exe = home.join("Weir.exe");
+        let prev_bytes = b"previous-good-exe".to_vec();
+        let bad_bytes = b"installer-new-exe".to_vec();
+        fs::write(&exe, &bad_bytes).expect("write current exe");
+        fs::write(prev_path_for(&exe), &prev_bytes).expect("write .prev");
+        let marker = serde_json::json!({
+            "schema": 1,
+            "from_version": "0.2.0",
+            "to_version": "0.3.0",
+            "prev_sha256": crate::verify::sha256_hex(&prev_bytes),
+            "lang": weir_contract::build_info::LANG_CODE,
+        });
+        fs::write(
+            install_marker_path(&home),
+            serde_json::to_vec(&marker).expect("serialize marker"),
+        )
+        .expect("write marker");
+        let first = startup_check_with_replacer(&home, &exe, "0.3.0", |_| {
+            Err("replacement must not run".to_string())
+        });
+        assert_eq!(first, StartupOutcome::PendingAttempt { attempt: 0 });
+        assert!(
+            !install_marker_path(&home).exists(),
+            "marker must be removed after arming pending state"
+        );
+        let state = load_state(&home);
+        assert_eq!(state.pending_version.as_deref(), Some("0.3.0"));
+        assert_eq!(state.pending_from_version, "0.2.0");
+        assert_eq!(
+            state.pending_prev_sha256,
+            crate::verify::sha256_hex(&prev_bytes)
+        );
+        assert_eq!(state.current_version, "0.2.0");
+        assert_eq!(state.last_good_version, "0.2.0");
+        assert!(!state.healthy);
+        let second = startup_check_with_replacer(&home, &exe, "0.3.0", |_| {
+            Err("replacement must not run".to_string())
+        });
+        assert_eq!(second, StartupOutcome::PendingAttempt { attempt: 1 });
+        let target = exe.clone();
+        let expected_prev = prev_bytes.clone();
+        let outcome = startup_check_with_replacer(&home, &exe, "0.3.0", move |staged| {
+            assert_eq!(
+                fs::read(staged).map_err(|err| err.to_string())?,
+                expected_prev
+            );
+            fs::rename(staged, &target).map_err(|err| err.to_string())
+        });
+        let notice = match outcome {
+            StartupOutcome::RolledBack(notice) => notice,
+            other => panic!("expected rollback outcome, got {other:?}"),
+        };
+        assert_eq!(notice.from_version, "0.3.0");
+        assert_eq!(notice.to_version, "0.2.0");
+        assert_eq!(fs::read(&exe).unwrap(), prev_bytes);
+        let state = load_state(&home);
+        assert!(state.blacklist.contains(&"0.3.0".to_string()));
+        assert!(state.pending_version.is_none());
+        assert!(state.healthy);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn installer_marker_for_other_version_is_preserved_until_target_launches() {
+        let home = temp_guard_home("installer-other-version");
+        let exe = home.join("Weir.exe");
+        let marker = serde_json::json!({
+            "schema": 1,
+            "from_version": "0.2.0",
+            "to_version": "0.3.0",
+            "prev_sha256": "deadbeef",
+            "lang": weir_contract::build_info::LANG_CODE,
+        });
+        fs::write(
+            install_marker_path(&home),
+            serde_json::to_vec(&marker).expect("serialize marker"),
+        )
+        .expect("write marker");
+        let outcome = startup_check_with_replacer(&home, &exe, "0.2.0", |_| {
+            Err("replacement must not run".to_string())
+        });
+        assert_eq!(outcome, StartupOutcome::Normal);
+        assert!(
+            install_marker_path(&home).exists(),
+            "marker must stay until the target release launches"
+        );
+        let state = load_state(&home);
+        assert!(state.pending_version.is_none());
+        assert_eq!(state.current_version, "0.2.0");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rollback_removes_cached_etag_validators() {
+        let home = temp_guard_home("etag-cleanup");
+        let exe = home.join("Weir.exe");
+        let prev_bytes = b"previous-good-exe".to_vec();
+        let expected = crate::verify::sha256_hex(&prev_bytes);
+        let exe_bytes = b"current-broken-exe".to_vec();
+        seed_pending_rollback(&home, &exe, &prev_bytes, Some(&expected), &exe_bytes);
+        let updater_dir = home.join("updater");
+        fs::create_dir_all(&updater_dir).expect("create updater dir");
+        fs::write(updater_dir.join("etag-stable.txt"), "\"stable\"").expect("write stable etag");
+        fs::write(updater_dir.join("etag-nightly.txt"), "\"nightly\"").expect("write nightly etag");
+        fs::write(updater_dir.join("status.json"), "{}").expect("write status");
+        let target = exe.clone();
+        let outcome = startup_check_with_replacer(&home, &exe, "0.3.0", move |staged| {
+            fs::rename(staged, &target).map_err(|err| err.to_string())
+        });
+        assert!(matches!(outcome, StartupOutcome::RolledBack(_)));
+        assert!(!updater_dir.join("etag-stable.txt").exists());
+        assert!(!updater_dir.join("etag-nightly.txt").exists());
+        assert!(
+            updater_dir.join("status.json").exists(),
+            "unrelated updater state must remain"
         );
         assert_no_restore_artifacts(&home);
         let _ = fs::remove_dir_all(&home);

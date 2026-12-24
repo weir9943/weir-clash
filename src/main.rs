@@ -199,8 +199,24 @@ fn main() {
         runtime::relaunch_shell();
         std::process::exit(0);
     }
+    let boot_failure_notice = match &boot {
+        weir_updater::StartupOutcome::RollbackFailed { reason } => {
+            tracing::error!(target: "weir::boot_guard", "rollback failed; keeping failure state and blacklist");
+            Some(format!(
+                weir_contract::weir_text!(
+                    "自动回滚失败：{}。当前版本已加入黑名单，请手动重新安装上一可用版本。",
+                    "Automatic rollback failed: {}. This version was blacklisted; reinstall the last working release manually."
+                ),
+                reason
+            ))
+        }
+        _ => None,
+    };
     weir_updater::boot_guard::mark_healthy_after(home.clone(), version.to_string());
     let mut launch = parse_args();
+    if let Some(message) = boot_failure_notice {
+        launch.rollback_notice = Some(message);
+    }
     if let Some(notice) = weir_updater::take_rollback_notice(&home) {
         launch.rollback_notice = Some(format!("v{} → v{}", notice.from_version, notice.to_version));
         tracing::warn!(target: "weir::boot_guard", from = %notice.from_version, to = %notice.to_version, "rollback notice surfaced to shell");
@@ -214,6 +230,12 @@ fn main() {
         cx.on_app_quit(move |_| {
             let quit_home = quit_home.clone();
             async move {
+                let notify_home = quit_home.clone();
+                let _ = smol::unblock(move || {
+                    let _ = notify_home;
+                    crate::runtime::notify_l1_session_end();
+                })
+                .await;
                 weir_updater::boot_guard::mark_clean_exit(&quit_home);
             }
         })

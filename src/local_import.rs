@@ -525,4 +525,28 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn provider_only_yaml_and_singbox_json_get_clear_classification() {
+        let provider_only = r#"proxy-providers:
+  airport:
+    type: http
+    url: https://providers.example.test/nodes.yaml
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [airport]
+rules:
+  - MATCH,PROXY
+"#;
+        let pending = pending_from_text(provider_only).expect("provider-only YAML recognized");
+        assert!(matches!(pending, PendingImport::Yaml { .. }));
+        assert!(!pending.summary().contains("providers.example.test"));
+
+        let singbox = r#"{"inbounds":[{"type":"mixed","tag":"mixed"}],"outbounds":[{"type":"vless","tag":"proxy","server":"a.example.test","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}],"route":{"rules":[]}}"#;
+        let err = pending_from_text(singbox).unwrap_err();
+        assert!(err.contains("Sing-box"));
+        assert!(!err.contains("a.example.test"));
+        assert!(!err.contains("11111111-2222-3333-4444-555555555555"));
+    }
 }

@@ -1,7 +1,7 @@
 //! Settings state, preference persistence, theme helpers and autostart
 //! orchestration for the shell.
 
-use gpui_kit::component::{WindowExt as _, notification::Notification};
+use gpui_kit::component::{WindowExt as _, input::InputState, notification::Notification};
 use gpui_kit::*;
 use weir_contract::AgentControl;
 use weir_contract::autostart::{self, AutostartMode, AutostartStatus, SystemBackend};
@@ -88,6 +88,30 @@ impl Default for SettingsState {
     }
 }
 
+/// Parses the compact fixed-port field: empty/auto clears the lock, otherwise
+/// requires a concrete 1024..=65535 listener port.
+pub(crate) fn parse_preferred_port_input(raw: &str) -> Result<Option<u16>, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "" | "auto" | "default" | "none" | "null") {
+        return Ok(None);
+    }
+    let port = trimmed.parse::<u16>().map_err(|_| {
+        weir_text!(
+            "端口需为 1024–65535 的整数，或留空使用自动默认端口",
+            "Port must be an integer from 1024 to 65535, or blank for automatic mode"
+        )
+        .to_string()
+    })?;
+    if !(1024..=65535).contains(&port) {
+        return Err(weir_text!(
+            "端口需为 1024–65535 的整数，或留空使用自动默认端口",
+            "Port must be an integer from 1024 to 65535, or blank for automatic mode"
+        )
+        .to_string());
+    }
+    Ok(Some(port))
+}
+
 /// Copies user-editable settings into persisted preferences. Unrelated saves
 /// must never claim the update channel was explicitly chosen.
 pub(crate) fn sync_prefs_from_settings(prefs: &mut StoredPrefs, settings: &SettingsState) {
@@ -152,6 +176,46 @@ impl WeirApp {
             crate::update::request_update_recheck();
             cx.notify();
         }
+    }
+
+    pub(crate) fn apply_preferred_mixed_port_input(
+        &mut self,
+        input: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = input.read(cx).value().to_string();
+        match parse_preferred_port_input(&raw) {
+            Ok(port) => self.send_preferred_mixed_port(port, cx),
+            Err(message) => {
+                self.tun_notice = None;
+                self.tun_error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn reset_preferred_mixed_port(&mut self, cx: &mut Context<Self>) {
+        self.send_preferred_mixed_port(None, cx);
+    }
+
+    fn send_preferred_mixed_port(&mut self, port: Option<u16>, cx: &mut Context<Self>) {
+        self.tun_error = None;
+        if self.mock_mode {
+            self.tun_notice = Some(
+                weir_text!(
+                    "演示预览不会修改真实本地端口",
+                    "Demo preview does not change the real local port"
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.tun_notice =
+            Some(weir_text!("正在应用本地代理端口…", "Applying local proxy port…").to_string());
+        self.bridge
+            .send(crate::bridge::BridgeCommand::SetPreferredMixedPort(port));
+        cx.notify();
     }
 
     pub(crate) fn set_dark(&mut self, dark: bool, _window: &mut Window, cx: &mut Context<Self>) {

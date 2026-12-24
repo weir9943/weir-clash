@@ -166,14 +166,7 @@ pub fn install_panic_hook(log_dir: PathBuf) {
             Local::now().format("%Y-%m-%d %H:%M:%S")
         );
         let clean = redact_text(&line);
-        let _ = fs::create_dir_all(&log_dir);
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_dir.join("panic.log"))
-        {
-            let _ = file.write_all(clean.as_bytes());
-        }
+        let _ = append_rotating(&log_dir.join("panic.log"), clean.as_bytes(), 1024 * 1024, 3);
     }));
 }
 
@@ -301,8 +294,29 @@ pub fn export_bundle(
         "weir-diagnostics-{}.json",
         Local::now().format("%Y%m%d-%H%M%S")
     ));
-    fs::write(&target, clean.as_bytes()).map_err(|e| e.to_string())?;
+    weir_contract::write_bytes_atomic(&target, clean.as_bytes()).map_err(|e| e.to_string())?;
+    prune_reports(out_dir, "weir-diagnostics-", 20);
     Ok(target)
+}
+
+fn prune_reports(dir: &Path, prefix: &str, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut reports: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            (name.starts_with(prefix) && name.ends_with(".json")).then_some((name, entry.path()))
+        })
+        .collect();
+    if reports.len() <= keep {
+        return;
+    }
+    reports.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in reports.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]

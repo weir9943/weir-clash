@@ -214,10 +214,12 @@ pub fn read_session(paths: &RuntimePaths) -> Option<TunSessionFile> {
 
 pub fn write_session(paths: &RuntimePaths, session: &TunSessionFile) -> std::io::Result<()> {
     let path = session_path(paths);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(session).unwrap_or_default())?;
-    let _ = protect_private_file(&tmp);
-    fs::rename(&tmp, &path)
+    let bytes = serde_json::to_vec_pretty(session).unwrap_or_default();
+    weir_contract::write_bytes_atomic_with(&path, &bytes, |staged| {
+        let _ = protect_private_file(staged);
+    })?;
+    let _ = protect_private_file(&path);
+    Ok(())
 }
 
 pub fn clear_session(paths: &RuntimePaths) {
@@ -472,7 +474,7 @@ fn sid_to_string(sid: *mut c_void) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn protect_with_sddl(path: &Path, sddl: &str) -> bool {
+fn protect_with_sddl(path: &Path, sddl: &str) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt as _;
     use win::*;
     let wide_path: Vec<u16> = path
@@ -491,7 +493,7 @@ fn protect_with_sddl(path: &Path, sddl: &str) -> bool {
         ) == 0
             || sd.is_null()
         {
-            return false;
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
         }
         let mut present = 0i32;
         let mut dacl: *mut c_void = std::ptr::null_mut();
@@ -501,7 +503,7 @@ fn protect_with_sddl(path: &Path, sddl: &str) -> bool {
             && !dacl.is_null();
         let result = if ok {
             // DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
-            SetNamedSecurityInfoW(
+            let code = SetNamedSecurityInfoW(
                 wide_path.as_ptr().cast_mut(),
                 1, // SE_FILE_OBJECT
                 0x0000_0004 | 0x8000_0000,
@@ -509,31 +511,166 @@ fn protect_with_sddl(path: &Path, sddl: &str) -> bool {
                 std::ptr::null_mut(),
                 dacl,
                 std::ptr::null_mut(),
-            ) == 0
+            );
+            if code == 0 { Ok(()) } else { Err(code) }
         } else {
-            false
+            Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32)
         };
         LocalFree(sd);
         result
     }
 }
 
-pub(crate) fn protect_private_file(path: &Path) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectPrivateOutcome {
+    Protected,
+    Unsupported,
+    Failed(u32),
+}
+
+impl ProtectPrivateOutcome {
+    pub fn is_protected(self) -> bool {
+        matches!(self, Self::Protected)
+    }
+
+    pub fn is_unsupported(self) -> bool {
+        matches!(self, Self::Unsupported)
+    }
+}
+
+static ACL_DEGRADED_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ACL_DEGRADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_acl_degraded() {
+    ACL_DEGRADED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !ACL_DEGRADED_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "{}",
+            weir_text!(
+                "当前运行目录文件系统不支持 NTFS 私有 ACL，已降级运行（TUN 需要 NTFS 分区）",
+                "The runtime filesystem does not support NTFS private ACLs; continuing in degraded mode (TUN requires an NTFS volume)"
+            )
+        );
+    }
+}
+
+pub fn private_acl_degraded() -> bool {
+    ACL_DEGRADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn classify_acl_error(code: u32) -> ProtectPrivateOutcome {
+    if matches!(code, 1 | 50) {
+        ProtectPrivateOutcome::Unsupported
+    } else {
+        ProtectPrivateOutcome::Failed(code)
+    }
+}
+
+pub fn protect_private_outcome(path: &Path) -> ProtectPrivateOutcome {
     #[cfg(target_os = "windows")]
     {
         match current_user_sid() {
             Some(sid) => {
                 let sddl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)");
-                protect_with_sddl(path, &sddl)
+                match protect_with_sddl(path, &sddl) {
+                    Ok(()) => ProtectPrivateOutcome::Protected,
+                    Err(code) => {
+                        let outcome = classify_acl_error(code);
+                        if outcome.is_unsupported() {
+                            note_acl_degraded();
+                        }
+                        outcome
+                    }
+                }
             }
-            None => false,
+            None => ProtectPrivateOutcome::Failed(1),
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = path;
+        protect_private_outcome_note_degraded()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn protect_private_outcome_note_degraded() -> ProtectPrivateOutcome {
+    note_acl_degraded();
+    ProtectPrivateOutcome::Unsupported
+}
+
+/// Best-effort Windows resolver cache flush. Loads `dnsapi.dll` dynamically so
+/// there is no static import; falls back to a hidden, bounded `ipconfig.exe
+/// /flushdns`. Failure is logged by callers and never blocks shutdown/TUN
+/// disable paths.
+pub fn flush_dns_cache() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt as _;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
+            fn FreeLibrary(module: *mut c_void) -> i32;
+        }
+        let wide: Vec<u16> = std::ffi::OsStr::new("dnsapi.dll")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if !module.is_null() {
+            let proc = unsafe { GetProcAddress(module, c"DnsFlushResolverCache".as_ptr()) };
+            if !proc.is_null() {
+                let flush: unsafe extern "system" fn() -> i32 =
+                    unsafe { std::mem::transmute(proc) };
+                let ok = unsafe { flush() } != 0;
+                unsafe {
+                    FreeLibrary(module);
+                }
+                if ok {
+                    return true;
+                }
+            } else {
+                unsafe {
+                    FreeLibrary(module);
+                }
+            }
+        }
+        let mut command = std::process::Command::new("ipconfig.exe");
+        command
+            .arg("/flushdns")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+        let Ok(mut child) = command.spawn() else {
+            return false;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(_) => return false,
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
         false
     }
+}
+
+pub(crate) fn protect_private_file(path: &Path) -> bool {
+    protect_private_outcome(path).is_protected()
 }
 
 /// Returns the current user SID and the owner token hex string, creating and
@@ -554,18 +691,10 @@ pub fn ensure_owner_token(paths: &RuntimePaths) -> Result<(String, String), TunE
     if !token_path.exists() {
         let mut raw = [0u8; 32];
         fill_random(&mut raw)?;
-        let tmp = token_path.with_extension("tmp");
-        fs::write(&tmp, raw).map_err(|e| {
-            TunError::new(
-                "TUN_SERVICE_UNAVAILABLE",
-                format!(
-                    weir_text!("无法写入所有者令牌: {e}", "Cannot write owner token: {e}"),
-                    e = e
-                ),
-            )
-        })?;
-        let _ = protect_private_file(&tmp);
-        fs::rename(&tmp, &token_path).map_err(|e| {
+        weir_contract::write_bytes_atomic_with(&token_path, &raw, |staged| {
+            let _ = protect_private_file(staged);
+        })
+        .map_err(|e| {
             TunError::new(
                 "TUN_SERVICE_UNAVAILABLE",
                 format!(
@@ -575,6 +704,15 @@ pub fn ensure_owner_token(paths: &RuntimePaths) -> Result<(String, String), TunE
             )
         })?;
         let _ = protect_private_file(&token_path);
+    }
+    if protect_private_outcome(&token_path).is_unsupported() {
+        return Err(TunError::new(
+            "TUN_NTFS_REQUIRED",
+            weir_text!(
+                "虚拟网卡 (TUN) 需要 NTFS 分区以启用受保护 ACL；请将运行目录移至 NTFS 磁盘后重试",
+                "The virtual adapter (TUN) requires an NTFS volume for protected ACLs; move the runtime directory to an NTFS disk and retry"
+            ),
+        ));
     }
     let bytes = fs::read(&token_path).map_err(|e| {
         TunError::new(
@@ -761,8 +899,8 @@ fn http_pipe_call_on_pipe(
                 ),
             ));
         }
-        let guard = HandleGuard(handle);
-        if !pipe_server_is_trusted(guard.0) {
+        let guard = PipeClientGuard::new(handle);
+        if !pipe_server_is_trusted(guard.raw()) {
             return Err(TunError::new(
                 "TUN_SERVICE_UNTRUSTED",
                 weir_text!(
@@ -783,8 +921,8 @@ fn http_pipe_call_on_pipe(
         request.push_str("\r\n");
         let mut request_bytes = request.into_bytes();
         request_bytes.extend_from_slice(body_bytes);
-        write_pipe_with_deadline(guard.0, &request_bytes, deadline)?;
-        let raw = read_pipe_with_deadline(guard.0, deadline)?;
+        write_pipe_with_deadline(guard.raw(), &request_bytes, deadline)?;
+        let raw = read_pipe_with_deadline(guard.raw(), deadline)?;
         parse_http_response(&raw)
     }
 }
@@ -1026,6 +1164,35 @@ impl Drop for HandleGuard {
         unsafe {
             win::CloseHandle(self.0);
         }
+    }
+}
+
+#[cfg(test)]
+static OPEN_PIPE_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TOTAL_PIPE_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct PipeClientGuard(HandleGuard);
+
+impl PipeClientGuard {
+    fn new(handle: Handle) -> Self {
+        #[cfg(test)]
+        {
+            OPEN_PIPE_CLIENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            TOTAL_PIPE_CLIENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Self(HandleGuard(handle))
+    }
+
+    fn raw(&self) -> Handle {
+        self.0.0
+    }
+}
+
+impl Drop for PipeClientGuard {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        OPEN_PIPE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1484,7 +1651,7 @@ pub fn start_clash(
     };
     if let Err(err) = write_session(paths, &session) {
         // Without the persisted proof a later stop could not authenticate.
-        let _ = stop_with_session(paths, &session);
+        let _ = stop_with_session(paths, &session, Duration::from_secs(40));
         return Err(TunError::new(
             "TUN_START_FAILED",
             format!(
@@ -1502,7 +1669,11 @@ pub fn start_clash(
     })
 }
 
-fn stop_with_session(paths: &RuntimePaths, session: &TunSessionFile) -> Result<(), TunError> {
+fn stop_with_session(
+    paths: &RuntimePaths,
+    session: &TunSessionFile,
+    timeout: Duration,
+) -> Result<(), TunError> {
     let creds = credentials_for(paths)?;
     let body = serde_json::to_vec(&AuthenticatedSessionRequest {
         credentials: creds,
@@ -1513,14 +1684,8 @@ fn stop_with_session(paths: &RuntimePaths, session: &TunSessionFile) -> Result<(
         payload: (),
     })
     .map_err(|e| TunError::new("TUN_STOP_FAILED", e.to_string()))?;
-    let response = http_pipe_call(
-        "DELETE",
-        "/clash/stop",
-        &[],
-        Some(&body),
-        Duration::from_secs(40),
-    )
-    .map_err(|err| TunError::new("TUN_STOP_FAILED", err.message))?;
+    let response = http_pipe_call("DELETE", "/clash/stop", &[], Some(&body), timeout)
+        .map_err(|err| TunError::new("TUN_STOP_FAILED", err.message))?;
     match parse_envelope::<Value>(&response) {
         Ok(_) => Ok(()),
         Err(err) => {
@@ -1536,6 +1701,10 @@ fn stop_with_session(paths: &RuntimePaths, session: &TunSessionFile) -> Result<(
 }
 
 pub fn stop_clash(paths: &RuntimePaths) -> Result<(), TunError> {
+    stop_clash_with_timeout(paths, Duration::from_secs(40))
+}
+
+pub fn stop_clash_with_timeout(paths: &RuntimePaths, timeout: Duration) -> Result<(), TunError> {
     let Some(session) = read_session(paths) else {
         if let Ok(status) = query_service_status(paths)
             && !status.is_active
@@ -1550,7 +1719,7 @@ pub fn stop_clash(paths: &RuntimePaths) -> Result<(), TunError> {
             ),
         ));
     };
-    let result = stop_with_session(paths, &session);
+    let result = stop_with_session(paths, &session, timeout);
     if result.is_ok() {
         clear_session(paths);
     }
@@ -2351,6 +2520,13 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[test]
+    fn acl_error_classification_distinguishes_unsupported_and_permission_failures() {
+        assert_eq!(classify_acl_error(1), ProtectPrivateOutcome::Unsupported);
+        assert_eq!(classify_acl_error(50), ProtectPrivateOutcome::Unsupported);
+        assert_eq!(classify_acl_error(5), ProtectPrivateOutcome::Failed(5));
+    }
+
     #[cfg(target_os = "windows")]
     mod pipe_tests {
         use super::*;
@@ -2386,8 +2562,6 @@ mod tests {
             fn WaitNamedPipeW(name: *const u16, timeout: u32) -> RawBool;
             fn CloseHandle(handle: RawHandle) -> RawBool;
             fn GetLastError() -> u32;
-            fn GetCurrentProcess() -> RawHandle;
-            fn GetProcessHandleCount(handle: RawHandle, count: *mut u32) -> RawBool;
         }
 
         const INVALID_HANDLE_VALUE: RawHandle = !0usize as RawHandle;
@@ -2464,14 +2638,6 @@ mod tests {
             Err("could not connect to the test named pipe".to_string())
         }
 
-        fn process_handle_count() -> u32 {
-            let mut count = 0u32;
-            unsafe {
-                GetProcessHandleCount(GetCurrentProcess(), &mut count);
-            }
-            count
-        }
-
         #[test]
         fn pipe_write_timeout_cancels_pending_io_and_releases_handle() -> Result<(), String> {
             let name = named_pipe_name("timeout");
@@ -2520,14 +2686,19 @@ mod tests {
                 Ok(())
             };
             probe_untrusted()?;
-            let before = process_handle_count();
-            for _ in 0..4 {
+            let before_total = TOTAL_PIPE_CLIENTS.load(std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..8 {
                 probe_untrusted()?;
+                assert_eq!(
+                    OPEN_PIPE_CLIENTS.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "untrusted early return leaked a pipe client handle"
+                );
             }
-            let after = process_handle_count();
-            assert!(
-                after <= before.saturating_add(1),
-                "untrusted early return leaked process handles"
+            assert_eq!(
+                TOTAL_PIPE_CLIENTS.load(std::sync::atomic::Ordering::SeqCst) - before_total,
+                8,
+                "each probe must construct a counted pipe guard"
             );
             Ok(())
         }

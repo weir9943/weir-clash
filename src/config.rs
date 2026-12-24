@@ -505,10 +505,7 @@ impl WeirApp {
             .name("weir-open-config".into())
             .spawn(move || {
                 if !path.exists() {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&path, "{\n}\n");
+                    let _ = weir_contract::write_bytes_atomic(&path, b"{\n}\n");
                 }
                 let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
             })

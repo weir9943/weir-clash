@@ -1062,11 +1062,25 @@ pub fn route(
                 applied_rules: final_rules,
                 applied_at: probe::now_string(),
             };
-            let tmp = state_path.with_extension("json.tmp");
-            if let Ok(text) = serde_json::to_string_pretty(&state)
-                && fs::write(&tmp, text).is_ok()
-            {
-                let _ = fs::rename(&tmp, &state_path);
+            match serde_json::to_string_pretty(&state) {
+                Ok(text) => {
+                    if let Err(err) =
+                        weir_contract::write_bytes_atomic(&state_path, text.as_bytes())
+                    {
+                        probe::append_log_line(
+                            home,
+                            "ai.log",
+                            &format!("ai.state_write_failed err={err}"),
+                        );
+                    }
+                }
+                Err(err) => {
+                    probe::append_log_line(
+                        home,
+                        "ai.log",
+                        &format!("ai.state_encode_failed err={err}"),
+                    );
+                }
             }
         }
     }

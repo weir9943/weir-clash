@@ -76,6 +76,24 @@ pub fn clear_stale_quit_marker() {
     let _ = std::fs::remove_file(paths.run.join(SHELL_QUIT_MARKER));
 }
 
+/// Best-effort notification to the L1 supervisor when the UI shell exits
+/// (including OS shutdown/logoff). Bounded so app quit never hangs.
+pub fn notify_l1_session_end() {
+    let paths = RuntimePaths::new(resolve_home());
+    let Some(info) = weir_contract::read_control_info(&paths.control_file) else {
+        return;
+    };
+    let _ = weir_contract::rpc_call_from(
+        info.port,
+        &info.token,
+        1,
+        "session_end",
+        serde_json::json!({}),
+        Duration::from_millis(1300),
+        "ui",
+    );
+}
+
 #[cfg(target_os = "windows")]
 fn close_weir_windows() {
     use std::ffi::c_void;

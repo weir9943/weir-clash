@@ -60,13 +60,8 @@ pub fn load_for(paths: &RuntimePaths) -> AppWhitelistConfig {
 
 pub fn save(home: &Path, cfg: &AppWhitelistConfig) -> Result<(), String> {
     let path = config_path(home);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    weir_contract::write_bytes_atomic(&path, &bytes).map_err(|e| e.to_string())
 }
 
 fn invalid_chars(value: &str) -> bool {

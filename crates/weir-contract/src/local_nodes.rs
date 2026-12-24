@@ -12,10 +12,49 @@ use crate::weir_text;
 /// Clipboard/input cap for local node lists. Keeps the JSON-line control RPC
 /// comfortably below the supervisor request line limit even after escaping.
 pub const LOCAL_IMPORT_MAX_BYTES: usize = 32 * 1024;
-/// Raw Clash YAML pasted from the clipboard may be much larger than a node
-/// list; matches the existing local-profile import ceiling.
-pub const LOCAL_DOCUMENT_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Raw Clash YAML or subscription document cap shared by clipboard detection,
+/// local file import and the subscription cleaner (4 MiB).
+pub const LOCAL_DOCUMENT_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const LOCAL_NODES_STORE_FILE: &str = "local-nodes.json";
+
+/// Strict text encoding failures; callers surface a bilingual message without
+/// ever falling back to lossy replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextDecodeError {
+    InvalidUtf8,
+    InvalidUtf16,
+}
+
+/// Decodes UTF-8 (optional BOM) or UTF-16 LE/BE with BOM strictly. Invalid
+/// byte sequences and odd-length UTF-16 payloads are rejected.
+pub fn decode_text_bytes(bytes: &[u8]) -> Result<String, TextDecodeError> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(bytes[3..].to_vec()).map_err(|_| TextDecodeError::InvalidUtf8);
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16_units(&bytes[2..], u16::from_le_bytes);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16_units(&bytes[2..], u16::from_be_bytes);
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| TextDecodeError::InvalidUtf8)
+}
+
+fn decode_utf16_units(
+    bytes: &[u8],
+    to_unit: fn([u8; 2]) -> u16,
+) -> Result<String, TextDecodeError> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(TextDecodeError::InvalidUtf16);
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| to_unit(*pair))
+        .collect();
+    String::from_utf16(&units).map_err(|_| TextDecodeError::InvalidUtf16)
+}
 
 #[derive(Clone, PartialEq)]
 pub enum ImportInput {
@@ -74,6 +113,7 @@ pub enum ImportError {
     Empty,
     TooLarge,
     Unsupported,
+    UnsupportedSingBox,
     InvalidNode { line: usize, reason: NodeError },
 }
 
@@ -86,13 +126,18 @@ impl ImportError {
             )
             .to_string(),
             Self::TooLarge => weir_text!(
-                "内容过大，请分批导入或改用本地 YAML 文件",
-                "Content is too large; import it in batches or use a local YAML file"
+                "内容过大（节点列表上限 32 KiB，订阅/YAML 上限 4 MiB），请精简后重试",
+                "Content is too large (node lists are limited to 32 KiB and subscriptions/YAML to 4 MiB); trim it and try again"
             )
             .to_string(),
             Self::Unsupported => weir_text!(
                 "无法识别：支持订阅链接、节点 URI（vless、vmess、trojan、ss、hysteria2、tuic、anytls）、Base64 节点列表或 Clash YAML",
                 "Unrecognized input: paste a subscription URL, node URIs (vless, vmess, trojan, ss, hysteria2, tuic, anytls), a Base64 node list, or Clash YAML"
+            )
+            .to_string(),
+            Self::UnsupportedSingBox => weir_text!(
+                "暂不支持 Sing-box JSON 配置；请转换为 Clash/mihomo YAML 后再导入",
+                "Sing-box JSON profiles are not supported; convert to Clash/mihomo YAML before importing"
             )
             .to_string(),
             Self::InvalidNode { line, reason } => format!(
@@ -107,7 +152,8 @@ impl ImportError {
 /// Classifies user input without touching the network. Remote URLs are only
 /// validated syntactically; actual fetching stays in the existing L1 path.
 pub fn detect_import(raw: &str) -> Result<ImportInput, ImportError> {
-    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed = without_bom.trim();
     if trimmed.is_empty() {
         return Err(ImportError::Empty);
     }
@@ -120,20 +166,28 @@ pub fn detect_import(raw: &str) -> Result<ImportInput, ImportError> {
     if looks_like_clash_yaml(trimmed) {
         return Ok(ImportInput::Yaml(trimmed.to_string()));
     }
+    if looks_like_singbox_json(trimmed) {
+        return Err(ImportError::UnsupportedSingBox);
+    }
     if trimmed.len() > LOCAL_IMPORT_MAX_BYTES {
         return Err(ImportError::TooLarge);
     }
-    if let Some(result) = parse_uri_block(trimmed) {
+    // Keep original line positions for mixed URI blocks.
+    if let Some(result) = parse_uri_block(without_bom) {
         return result.map(ImportInput::Nodes);
     }
     if let Some(decoded) = decode_base64_text(trimmed) {
-        let decoded = decoded.trim();
-        if !decoded.is_empty() && decoded != trimmed {
-            if let Some(result) = parse_uri_block(decoded) {
-                return result.map(ImportInput::Nodes);
+        let decoded_raw = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+        let decoded_trimmed = decoded_raw.trim();
+        if !decoded_trimmed.is_empty() && decoded_trimmed != trimmed {
+            if looks_like_clash_yaml(decoded_trimmed) {
+                return Ok(ImportInput::Yaml(decoded_trimmed.to_string()));
             }
-            if looks_like_clash_yaml(decoded) {
-                return Ok(ImportInput::Yaml(decoded.to_string()));
+            if looks_like_singbox_json(decoded_trimmed) {
+                return Err(ImportError::UnsupportedSingBox);
+            }
+            if let Some(result) = parse_uri_block(decoded_raw) {
+                return result.map(ImportInput::Nodes);
             }
         }
     }
@@ -238,29 +292,7 @@ pub fn local_profile_group_name() -> &'static str {
 /// existing cleaning pipeline.
 pub fn render_local_profile(nodes: &[Value]) -> String {
     let group = local_profile_group_name();
-    let (regular, informational): (Vec<&Value>, Vec<&Value>) = nodes.iter().partition(|node| {
-        !node
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(crate::is_informational_node)
-    });
-    let ordered: Vec<Value> = regular
-        .iter()
-        .chain(informational.iter())
-        .map(|node| (*node).clone())
-        .collect();
-    let mut members: Vec<Value> = regular
-        .iter()
-        .filter_map(|node| node.get("name").and_then(Value::as_str))
-        .map(|name| json!(name))
-        .collect();
-    members.push(json!("DIRECT"));
-    members.extend(
-        informational
-            .iter()
-            .filter_map(|node| node.get("name").and_then(Value::as_str))
-            .map(|name| json!(name)),
-    );
+    let (ordered, members) = ordered_nodes_and_members(nodes);
     let mut rules = vec![
         json!("DOMAIN-SUFFIX,local,DIRECT"),
         json!("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
@@ -295,6 +327,50 @@ pub fn render_local_profile(nodes: &[Value]) -> String {
     serde_json::to_string_pretty(&document).unwrap_or_default()
 }
 
+/// Renders parsed node objects as a minimal Clash/mihomo profile with a single
+/// `PROXY` select group and `MATCH` rule. Used to convert URI/Base64
+/// subscriptions before the regular security cleaner runs.
+pub fn render_clash_profile(nodes: &[Value]) -> String {
+    let (ordered, members) = ordered_nodes_and_members(nodes);
+    let document = json!({
+        "proxies": ordered,
+        "proxy-groups": [{
+            "name": "PROXY",
+            "type": "select",
+            "proxies": members,
+        }],
+        "rules": ["MATCH,PROXY"],
+    });
+    serde_json::to_string_pretty(&document).unwrap_or_default()
+}
+
+fn ordered_nodes_and_members(nodes: &[Value]) -> (Vec<Value>, Vec<Value>) {
+    let (regular, informational): (Vec<&Value>, Vec<&Value>) = nodes.iter().partition(|node| {
+        !node
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::is_informational_node)
+    });
+    let ordered: Vec<Value> = regular
+        .iter()
+        .chain(informational.iter())
+        .map(|node| (*node).clone())
+        .collect();
+    let mut members: Vec<Value> = regular
+        .iter()
+        .filter_map(|node| node.get("name").and_then(Value::as_str))
+        .map(|name| json!(name))
+        .collect();
+    members.push(json!("DIRECT"));
+    members.extend(
+        informational
+            .iter()
+            .filter_map(|node| node.get("name").and_then(Value::as_str))
+            .map(|name| json!(name)),
+    );
+    (ordered, members)
+}
+
 fn remote_url_candidate(input: &str) -> Option<String> {
     if input.len() > LOCAL_IMPORT_MAX_BYTES
         || input.lines().count() != 1
@@ -312,57 +388,163 @@ fn remote_url_candidate(input: &str) -> Option<String> {
     (!host.is_empty()).then(|| input.to_string())
 }
 
-fn looks_like_clash_yaml(text: &str) -> bool {
-    if text.lines().any(|line| {
-        let line = line.trim_start();
-        line.split_once(':')
-            .is_some_and(|(key, _)| key.trim() == "proxies")
-    }) {
-        return true;
-    }
-    text.starts_with('{') && text.contains("\"proxies\"")
+const CLASH_SECTION_KEYS: &[&str] = &[
+    "proxies",
+    "proxy-providers",
+    "proxy-groups",
+    "rule-providers",
+    "rules",
+];
+
+fn is_clash_section_key(key: &str) -> bool {
+    CLASH_SECTION_KEYS.contains(&key)
 }
 
-fn parse_uri_block(text: &str) -> Option<Result<Vec<Value>, ImportError>> {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect();
-    if lines.is_empty() {
-        return None;
+/// True when text is a JSON object shaped like a Sing-box profile; used to
+/// return an explicit unsupported message instead of a YAML parse error.
+pub fn looks_like_singbox_json(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if !trimmed.starts_with('{') {
+        return false;
     }
-    let supported = lines
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    else {
+        return false;
+    };
+    let is_array = |key: &str| map.get(key).is_some_and(serde_json::Value::is_array);
+    let is_object = |key: &str| map.get(key).is_some_and(serde_json::Value::is_object);
+    is_array("outbounds") || (is_array("inbounds") && is_object("route"))
+}
+
+/// Conservative Clash/mihomo profile classifier. Only top-level section keys
+/// with a plausible YAML shape (or a JSON object with those keys) are
+/// recognized; arbitrary prose that merely mentions a key stays unsupported.
+pub fn looks_like_clash_yaml(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{') {
+        return match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::Object(map)) => map.keys().any(|key| is_clash_section_key(key)),
+            _ => false,
+        };
+    }
+    let mut lines = trimmed.lines();
+    while let Some(raw_line) = lines.next() {
+        let line = raw_line.trim_end();
+        let leading = line.trim_start();
+        if leading.is_empty()
+            || leading.starts_with('#')
+            || leading == "---"
+            || leading == "..."
+            || line.starts_with(' ')
+            || line.starts_with('\t')
+        {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+        if !is_clash_section_key(key) {
+            continue;
+        }
+        let raw_value = raw_value.trim();
+        let value = if raw_value.starts_with('#') {
+            ""
+        } else {
+            raw_value.split(" #").next().unwrap_or(raw_value).trim()
+        };
+        if !value.is_empty() {
+            let inline_ok = if key == "rules" {
+                value.starts_with('[')
+            } else {
+                value.starts_with('[') || value.starts_with('{') || value.starts_with('&')
+            };
+            if inline_ok {
+                return true;
+            }
+            continue;
+        }
+        // An empty value must be followed by an indented or `- ` block item
+        // before the next top-level key; prose paragraphs fail this check.
+        let look = lines.clone();
+        for raw_candidate in look {
+            let candidate = raw_candidate.trim_end();
+            let candidate_trimmed = candidate.trim_start();
+            if candidate_trimmed.is_empty() || candidate_trimmed.starts_with('#') {
+                continue;
+            }
+            let block_item_ok = if key == "rules" {
+                candidate_trimmed.starts_with('-')
+            } else {
+                candidate_trimmed.starts_with('-') || candidate_trimmed.contains(':')
+            };
+            let indented = candidate.starts_with(' ') || candidate.starts_with('\t');
+            if block_item_ok && (indented || candidate_trimmed.starts_with('-')) {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// Parses a newline-separated node URI list without applying the clipboard
+/// size cap. Empty lines and `#` comments are ignored while original 1-based
+/// line numbers are preserved in errors.
+pub fn parse_node_list(text: &str) -> Result<Vec<Value>, ImportError> {
+    let mut entries: Vec<(usize, &str)> = Vec::new();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        entries.push((index + 1, line));
+    }
+    if entries.is_empty() {
+        return Err(ImportError::Unsupported);
+    }
+    let supported = entries
         .iter()
-        .filter(|line| scheme_of(line).is_some())
+        .filter(|(_, line)| scheme_of(line).is_some())
         .count();
     if supported == 0 {
-        return None;
+        return Err(ImportError::Unsupported);
     }
-    if supported != lines.len() {
-        let bad_line = lines
+    if supported != entries.len() {
+        let bad_line = entries
             .iter()
-            .position(|line| scheme_of(line).is_none())
-            .map(|ix| ix + 1)
+            .find(|(_, line)| scheme_of(line).is_none())
+            .map(|(line, _)| *line)
             .unwrap_or(1);
-        return Some(Err(ImportError::InvalidNode {
+        return Err(ImportError::InvalidNode {
             line: bad_line,
             reason: NodeError::UnsupportedScheme,
-        }));
+        });
     }
-    let mut nodes = Vec::with_capacity(lines.len());
-    for (ix, line) in lines.iter().enumerate() {
+    let mut nodes = Vec::with_capacity(entries.len());
+    for (line_no, line) in entries {
         match parse_node_uri(line) {
             Ok(node) => nodes.push(node),
             Err(reason) => {
-                return Some(Err(ImportError::InvalidNode {
-                    line: ix + 1,
+                return Err(ImportError::InvalidNode {
+                    line: line_no,
                     reason,
-                }));
+                });
             }
         }
     }
-    Some(Ok(ensure_unique_names(nodes)))
+    Ok(ensure_unique_names(nodes))
+}
+
+fn parse_uri_block(text: &str) -> Option<Result<Vec<Value>, ImportError>> {
+    match parse_node_list(text) {
+        Ok(nodes) => Some(Ok(nodes)),
+        Err(ImportError::Unsupported) => None,
+        Err(err) => Some(Err(err)),
+    }
 }
 
 fn scheme_of(uri: &str) -> Option<&'static str> {
@@ -1138,8 +1320,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ImportError, ImportInput, detect_import, merge_local_nodes, parse_node_uri,
-        protocol_counts, redacted_nodes_summary, redacted_remote_host, render_local_profile,
+        ImportError, ImportInput, decode_text_bytes, detect_import, looks_like_clash_yaml,
+        looks_like_singbox_json, merge_local_nodes, parse_node_list, parse_node_uri,
+        protocol_counts, redacted_nodes_summary, redacted_remote_host, render_clash_profile,
+        render_local_profile,
     };
     use crate::weir_text;
     use serde_json::Value;
@@ -1400,6 +1584,156 @@ mod tests {
                 .unwrap_or("")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn provider_only_and_policy_sections_classify_as_clash_yaml() {
+        let provider_only = r#"
+proxy-providers:
+  airport:
+    type: http
+    url: https://providers.example.test/nodes.yaml
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [airport]
+rules:
+  - MATCH,PROXY
+"#;
+        assert!(looks_like_clash_yaml(provider_only));
+        match detect_import(provider_only).expect("provider-only YAML recognized") {
+            ImportInput::Yaml(text) => assert!(text.contains("proxy-providers:")),
+            _ => panic!("expected provider-only YAML"),
+        }
+        for section in [
+            "proxies: []",
+            "proxy-providers: {}",
+            "proxy-groups:\n  - name: PROXY",
+            "rule-providers: {}",
+            "rules:\n  - MATCH,DIRECT",
+            "rules: [MATCH,DIRECT]",
+            "{\"proxy-providers\":{},\"rules\":[\"MATCH,DIRECT\"]}",
+        ] {
+            assert!(
+                looks_like_clash_yaml(section),
+                "section must be recognized: {section}"
+            );
+        }
+        for prose in [
+            "just some text",
+            "the proxies are unavailable today",
+            "rules: please be kind",
+            "proxies: are not available",
+            "{\"message\":\"contains \\\"proxies\\\" in a string\"}",
+            "  proxies:\n    are indented prose",
+            "proxies:\n  this is just prose",
+            "rules:\n  this is just prose",
+            "version: 1\nname: demo",
+        ] {
+            assert!(
+                !looks_like_clash_yaml(prose),
+                "arbitrary text must not be classified as Clash YAML: {prose}"
+            );
+        }
+    }
+
+    #[test]
+    fn singbox_json_reports_explicit_unsupported_message() {
+        let singbox = r#"{"log":{"level":"info"},"inbounds":[{"type":"mixed","tag":"mixed"}],"outbounds":[{"type":"vless","tag":"proxy","server":"a.example.test","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}],"route":{"rules":[]}}"#;
+        assert!(looks_like_singbox_json(singbox));
+        let err = detect_import(singbox).unwrap_err();
+        assert_eq!(err, ImportError::UnsupportedSingBox);
+        let message = err.message();
+        assert!(message.contains("Sing-box"), "message must name Sing-box");
+        for secret in ["a.example.test", "11111111-2222-3333-4444-555555555555"] {
+            assert!(!message.contains(secret), "message must stay redacted");
+        }
+    }
+
+    #[test]
+    fn parse_node_list_preserves_original_raw_line_numbers() {
+        let raw = "# header\n\ntrojan://pass@a.example.test:443#A\n\nnot-a-uri\n";
+        let err = parse_node_list(raw).unwrap_err();
+        assert_eq!(
+            err,
+            ImportError::InvalidNode {
+                line: 5,
+                reason: super::NodeError::UnsupportedScheme,
+            }
+        );
+        let raw_second = "# header\nnot-a-uri\ntrojan://pass@a.example.test:443#A\n";
+        let err = parse_node_list(raw_second).unwrap_err();
+        assert_eq!(
+            err,
+            ImportError::InvalidNode {
+                line: 2,
+                reason: super::NodeError::UnsupportedScheme,
+            }
+        );
+        let parsed = parse_node_list("# header\n\ntrojan://pass@a.example.test:443#A\n")
+            .expect("node list with comments and blank lines");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["name"], "A");
+    }
+
+    #[test]
+    fn base64_standard_url_safe_and_whitespace_node_lists_are_detected() {
+        let payload = "trojan://pass@a.example.test:443#\u{07ff}\u{07ff}\u{07ff}";
+        let standard = base64(payload);
+        assert!(
+            standard.contains('/') || standard.contains('+'),
+            "fixture must exercise the standard alphabet tail"
+        );
+        let url_safe = standard.replace('+', "-").replace('/', "_");
+        let wrapped = standard
+            .as_bytes()
+            .chunks(12)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n  ");
+        for candidate in [standard.as_str(), url_safe.as_str(), wrapped.as_str()] {
+            match detect_import(candidate).expect("base64 node list decoded") {
+                ImportInput::Nodes(nodes) => {
+                    assert_eq!(nodes.len(), 1);
+                    assert_eq!(nodes[0]["type"], "trojan");
+                }
+                _ => panic!("base64 URI list must become nodes"),
+            }
+        }
+    }
+
+    #[test]
+    fn strict_text_decoding_accepts_utf8_utf16_bom_and_rejects_lossy_bytes() {
+        assert_eq!(decode_text_bytes(b"plain"), Ok("plain".to_string()));
+        assert_eq!(
+            decode_text_bytes(b"\xEF\xBB\xBFproxies: []"),
+            Ok("proxies: []".to_string())
+        );
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in "proxies: []".encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_text_bytes(&utf16le), Ok("proxies: []".to_string()));
+        assert!(decode_text_bytes(&[0xFF, 0xFE, 0x00]).is_err());
+        assert!(decode_text_bytes(&[0xFF, 0x00]).is_err());
+    }
+
+    #[test]
+    fn rendered_clash_profile_is_cleanable_and_keeps_info_rows_last() {
+        let nodes = vec![
+            json!({"name": "剩余流量：120GB", "type": "trojan", "server": "a.test", "port": 443, "password": "p"}),
+            json!({"name": "Tokyo 01", "type": "trojan", "server": "b.test", "port": 443, "password": "p"}),
+        ];
+        let rendered = render_clash_profile(&nodes);
+        let doc: Value = serde_json::from_str(&rendered).expect("profile json");
+        assert_eq!(doc["proxies"][0]["name"], "Tokyo 01");
+        assert_eq!(doc["proxies"][1]["name"], "剩余流量：120GB");
+        assert_eq!(doc["proxy-groups"][0]["name"], "PROXY");
+        assert_eq!(doc["proxy-groups"][0]["type"], "select");
+        assert_eq!(doc["proxy-groups"][0]["proxies"][0], "Tokyo 01");
+        assert_eq!(doc["proxy-groups"][0]["proxies"][1], "DIRECT");
+        assert_eq!(doc["proxy-groups"][0]["proxies"][2], "剩余流量：120GB");
+        assert_eq!(doc["rules"][0], "MATCH,PROXY");
     }
 
     #[test]

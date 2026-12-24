@@ -525,6 +525,22 @@ pub fn delete_connection(api_port: u16, secret: &str, id: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::{Shutdown, TcpListener};
+    use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    // Socket I/O bound applied to every accepted mock connection.
+    const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
+    // Grace period to drain peer input after our write side is shut down.
+    const PEER_CLOSE_WAIT: Duration = Duration::from_millis(200);
+    // Poll interval while waiting for a mock listener to accept one connection.
+    const LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(5);
+    // Upper bound for a mock server waiting for one loopback connection.
+    const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+    // Sane caps for request headers and bodies read by mock servers.
+    const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
     #[test]
     fn decode_chunked_handles_multibyte_utf8_boundaries() {
@@ -544,23 +560,159 @@ mod tests {
         assert!(decode_chunked(b"2\r\nab\r\n5\r\nab").is_err());
     }
 
+    fn configure_test_stream(stream: TcpStream) -> std::io::Result<TcpStream> {
+        // Windows can inherit non-blocking state from a non-blocking listener.
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        Ok(stream)
+    }
+
+    fn read_test_request(stream: &mut TcpStream) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "empty HTTP request",
+            ));
+        }
+        let mut header_bytes = request_line.len();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line)?;
+            header_bytes += read;
+            if header_bytes > MAX_REQUEST_HEADER_BYTES {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "HTTP request headers exceed mock limit",
+                ));
+            }
+            if read == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().map_err(|_| {
+                    std::io::Error::new(ErrorKind::InvalidData, "invalid Content-Length")
+                })?;
+                if content_length > MAX_REQUEST_BODY_BYTES {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "HTTP request body exceeds mock limit",
+                    ));
+                }
+            }
+        }
+        let mut remaining = content_length;
+        let mut scratch = [0u8; 512];
+        while remaining > 0 {
+            let limit = remaining.min(scratch.len());
+            let read = reader.read(&mut scratch[..limit])?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "incomplete HTTP request body",
+                ));
+            }
+            remaining -= read;
+        }
+        Ok(())
+    }
+
+    fn drain_peer_close(stream: &mut TcpStream) {
+        let deadline = Instant::now() + PEER_CLOSE_WAIT;
+        let mut drain = [0u8; 64];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
+            match stream.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn write_test_response(
+        stream: &mut TcpStream,
+        status_line: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> std::io::Result<()> {
+        let mut head = format!("HTTP/1.1 {status_line}\r\n");
+        if let Some(content_type) = content_type {
+            head.push_str("Content-Type: ");
+            head.push_str(content_type);
+            head.push_str("\r\n");
+        }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        stream.flush()?;
+        let _ = stream.shutdown(Shutdown::Write);
+        drain_peer_close(stream);
+        Ok(())
+    }
+
+    fn serve_config_connection(
+        stream: TcpStream,
+        status_line: &str,
+        content_type: Option<&str>,
+        body: &str,
+        delay: Duration,
+    ) -> std::io::Result<()> {
+        let mut stream = configure_test_stream(stream)?;
+        read_test_request(&mut stream)?;
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        write_test_response(&mut stream, status_line, content_type, body)
+    }
+
     #[test]
     fn put_configs_waits_for_slow_core_reload() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::thread;
-
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind slow config API");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking slow config API");
         let port = listener.local_addr().expect("slow API address").port();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept reload request");
-            let mut request = [0_u8; 4096];
-            let _ = stream.read(&mut request);
-            thread::sleep(Duration::from_millis(2_700));
-            stream
-                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                .expect("write slow reload response");
-            stream.flush().expect("flush slow reload response");
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + ACCEPT_TIMEOUT;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        serve_config_connection(
+                            stream,
+                            "204 No Content",
+                            None,
+                            "",
+                            Duration::from_millis(2_700),
+                        )
+                        .expect("write slow reload response");
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(LISTENER_POLL_INTERVAL);
+                    }
+                    Err(_) => break,
+                }
+            }
         });
         let status = put_configs(port, "test-secret", "C:/weir/run/config.json")
             .expect("slow reload should not be rejected by a short client timeout");
@@ -568,38 +720,47 @@ mod tests {
         server.join().expect("slow config API thread");
     }
 
-    fn serve_once(response: String, delay: Duration) -> (u16, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::thread;
-
+    fn serve_once(
+        status_line: &'static str,
+        body: String,
+        delay: Duration,
+    ) -> (u16, JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake config API");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake config API");
         let port = listener.local_addr().expect("fake API address").port();
-        let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut request = [0_u8; 4096];
-                let _ = stream.read(&mut request);
-                if !delay.is_zero() {
-                    thread::sleep(delay);
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + ACCEPT_TIMEOUT;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = serve_config_connection(
+                            stream,
+                            status_line,
+                            Some("application/json"),
+                            &body,
+                            delay,
+                        );
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(LISTENER_POLL_INTERVAL);
+                    }
+                    Err(_) => break,
                 }
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
             }
         });
         (port, handle)
     }
 
-    fn http_response(status: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-    }
-
     #[test]
     fn put_configs_keeps_sanitized_core_message_for_http_400() {
         let body = r#"{"message":"listen tcp 0.0.0.0:53: bind: address already in use"}"#;
-        let (port, server) = serve_once(http_response("400 Bad Request", body), Duration::ZERO);
+        let (port, server) = serve_once("400 Bad Request", body.to_string(), Duration::ZERO);
         let err = put_configs(port, "test-secret", "C:/weir/run/config.json")
             .expect_err("HTTP 400 must be reported");
         server.join().expect("fake API thread");
@@ -612,10 +773,8 @@ mod tests {
 
     #[test]
     fn put_configs_reports_short_client_timeout_as_timeout() {
-        let (port, server) = serve_once(
-            http_response("204 No Content", ""),
-            Duration::from_millis(500),
-        );
+        let (port, server) =
+            serve_once("204 No Content", String::new(), Duration::from_millis(500));
         let err = put_configs_with_timeout(
             port,
             "test-secret",
@@ -633,8 +792,9 @@ mod tests {
 
     #[test]
     fn put_configs_reports_connection_refused_as_connect_failure() {
-        use std::net::TcpListener;
-
+        // The listener must be released so the port is closed for the connect
+        // attempt below; another process binding it in between is a small,
+        // bounded race accepted by this negative test.
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve closed port");
         let port = listener.local_addr().expect("reserved address").port();
         drop(listener);
@@ -651,7 +811,7 @@ mod tests {
     fn put_configs_redacts_urls_tokens_secrets_and_user_paths_in_core_body() {
         let message = "initial rule provider download failed: Get \"https://rules.example.test/rules.yaml?token=supersecrettoken\": dial tcp 127.0.0.1:9: connectex refused; secret=topsecretpassword; local C:\\Users\\alice\\Desktop\\weir\\config.json";
         let body = serde_json::json!({ "message": message }).to_string();
-        let (port, server) = serve_once(http_response("400 Bad Request", &body), Duration::ZERO);
+        let (port, server) = serve_once("400 Bad Request", body, Duration::ZERO);
         let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let err = put_configs(port, secret, "C:/weir/run/config.json")
             .expect_err("HTTP 400 must be reported");
@@ -694,7 +854,7 @@ mod tests {
     fn put_configs_bounds_long_core_error_bodies() {
         let long = "x".repeat(2_000);
         let body = serde_json::json!({ "message": long }).to_string();
-        let (port, server) = serve_once(http_response("400 Bad Request", &body), Duration::ZERO);
+        let (port, server) = serve_once("400 Bad Request", body, Duration::ZERO);
         let err = put_configs(port, "test-secret", "C:/weir/run/config.json")
             .expect_err("HTTP 400 must be reported");
         server.join().expect("fake API thread");

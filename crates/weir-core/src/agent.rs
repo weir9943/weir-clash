@@ -1122,6 +1122,7 @@ fn local_pipeline_config(
         log_level: crate::settings::effective_log_level(home),
         core_running: false,
         tun_enabled: false,
+        lock_mixed_port: false,
     }
 }
 
@@ -2106,7 +2107,7 @@ mod tests {
         let home = temp_home("settings");
         seed_settings(&home, "full");
         let listed = execute(&home, Source::Cli, "settings", Some("list"), &json!({})).unwrap();
-        assert_eq!(listed["count"], 12);
+        assert_eq!(listed["count"], 13);
         let got = execute(
             &home,
             Source::Cli,
@@ -2176,7 +2177,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(denied.code, "AGENT_READ_ONLY");
         let readable = execute(&home, Source::Cli, "settings", Some("list"), &json!({})).unwrap();
-        assert_eq!(readable["count"], 12);
+        assert_eq!(readable["count"], 13);
 
         seed_settings(&home, "off");
         let blocked =

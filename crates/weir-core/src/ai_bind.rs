@@ -632,20 +632,7 @@ fn safe_backup_path(backup_dir: &Path, backup_rel: &str) -> Option<PathBuf> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let tmp = path.with_file_name(format!(
-        "{}.weir-tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".to_string())
-    ));
-    std::fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        err.to_string()
-    })
+    weir_contract::write_bytes_atomic(path, bytes).map_err(|err| err.to_string())
 }
 
 fn plan_json(plans: &[PlannedFile]) -> Vec<Value> {
@@ -820,12 +807,12 @@ pub fn bind(
                         )
                     })?;
                 }
-                std::fs::write(&backup_path, &plan.before).map_err(|err| {
+                write_atomic(&backup_path, &plan.before).map_err(|err| {
                     AgentError::new(
                         "AI_BIND_FAILED",
                         format!(
                             weir_text!("写入备份失败: {}", "Failed to write backup: {}"),
-                            sanitize_external(&err.to_string(), 120)
+                            sanitize_external(&err, 120)
                         ),
                     )
                 })?;

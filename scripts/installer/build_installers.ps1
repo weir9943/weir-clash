@@ -1,6 +1,8 @@
 # Builds the per-user Weir NSIS setup executable for one language track.
 # The repository source stays ASCII/English-only; Simplified Chinese wizard
 # strings are generated from Unicode code points into a temporary include file.
+# The installer test hook /SKIP_PROCESS_CLOSE=1 is honored only when this
+# script is invoked with -EnableTestHooks (which defines WEIR_TEST_HOOKS=1).
 
 [CmdletBinding()]
 param(
@@ -18,7 +20,9 @@ param(
 
     [string]$NsisExe = "",
 
-    [string]$IconPath = ""
+    [string]$IconPath = "",
+
+    [switch]$EnableTestHooks
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,6 +74,31 @@ function ConvertFrom-CodePoints([int[]]$Points) {
         $chars[$index] = [char]$Points[$index]
     }
     return (-join $chars)
+}
+
+function Format-NsisDefine([string]$Name, [string]$Value) {
+    if ($Name -notmatch '^[A-Z0-9_]+$') {
+        throw "Unsupported NSIS define name: $Name"
+    }
+    if ($Value -match '[\r\n"]') {
+        throw "NSIS define contains unsupported characters: $Name"
+    }
+    if ($Value -match '\s') {
+        $escaped = $Value -replace '(\\+)$', '$1$1'
+        return ('/D{0}="{1}"' -f $Name, $escaped)
+    }
+    return ('/D{0}={1}' -f $Name, $Value)
+}
+
+function Format-NsisArgument([string]$Value) {
+    if ($Value -match '[\r\n"]') {
+        throw "NSIS argument contains unsupported characters."
+    }
+    if ($Value -match '\s') {
+        $escaped = $Value -replace '(\\+)$', '$1$1'
+        return ('"' + $escaped + '"')
+    }
+    return $Value
 }
 
 $nsisAbs = Resolve-Makensis $NsisExe
@@ -130,6 +159,8 @@ if ($Lang -eq "zh") {
     $strings["WEIR_STR_PURGE_RUNTIME_LABEL"] = ConvertFrom-CodePoints @(0x540C, 0x65F6, 0x5220, 0x9664, 0x0020, 0x0072, 0x0075, 0x006E, 0x0074, 0x0069, 0x006D, 0x0065, 0x0020, 0x6587, 0x4EF6, 0x5939, 0xFF08, 0x8BA2, 0x9605, 0x3001, 0x914D, 0x7F6E, 0x4E0E, 0x89C4, 0x5219, 0xFF09)
     $strings["WEIR_STR_CLOSE_WEIR"] = ConvertFrom-CodePoints @(0x0057, 0x0065, 0x0069, 0x0072, 0x0020, 0x4ECD, 0x5728, 0x8FD0, 0x884C, 0x3002, 0x8BF7, 0x5148, 0x5173, 0x95ED, 0x0020, 0x0057, 0x0065, 0x0069, 0x0072, 0x3001, 0x0077, 0x0065, 0x0069, 0x0072, 0x0020, 0x547D, 0x4EE4, 0x884C, 0x4E0E, 0x0020, 0x006D, 0x0069, 0x0068, 0x006F, 0x006D, 0x006F, 0x0020, 0x8FDB, 0x7A0B, 0xFF0C, 0x7136, 0x540E, 0x70B9, 0x51FB, 0x91CD, 0x8BD5, 0xFF0C, 0x6216, 0x70B9, 0x51FB, 0x53D6, 0x6D88, 0x9000, 0x51FA, 0x3002)
     $strings["WEIR_STR_TASK_CLEANUP_MANUAL"] = ConvertFrom-CodePoints @(0x68C0,0x6D4B,0x5230,0x6781,0x901F,0x81EA,0x542F,0x8BA1,0x5212,0x4EFB,0x52A1,0x0020,0x0057,0x0065,0x0069,0x0072,0x0041,0x0075,0x0074,0x006F,0x0053,0x0074,0x0061,0x0072,0x0074,0x0020,0x4ECD,0x5B58,0x5728,0xFF0C,0x4F46,0x5378,0x8F7D,0x7A0B,0x5E8F,0x6743,0x9650,0x4E0D,0x8DB3,0x65E0,0x6CD5,0x79FB,0x9664,0x3002,0x8BF7,0x5728,0x0020,0x0057,0x0065,0x0069,0x0072,0x0020,0x8BBE,0x7F6E,0x4E2D,0x5173,0x95ED,0x81EA,0x52A8,0x542F,0x52A8,0xFF0C,0x6216,0x4EE5,0x7BA1,0x7406,0x5458,0x8EAB,0x4EFD,0x8FD0,0x884C,0x201C,0x4EFB,0x52A1,0x8BA1,0x5212,0x7A0B,0x5E8F,0x201D,0x5220,0x9664,0x0020,0x0057,0x0065,0x0069,0x0072,0x0041,0x0075,0x0074,0x006F,0x0053,0x0074,0x0061,0x0072,0x0074,0x3002)
+    $strings["WEIR_STR_INSTALL_FAILED"] = ConvertFrom-CodePoints @(0x5B89,0x88C5,0x5931,0x8D25,0xFF1A,0x65E0,0x6CD5,0x66F4,0x65B0,0x0020,0x0057,0x0065,0x0069,0x0072,0x0020,0x7A0B,0x5E8F,0x6587,0x4EF6,0x3002,0x8BF7,0x5173,0x95ED,0x6B63,0x5728,0x8FD0,0x884C,0x7684,0x0020,0x0057,0x0065,0x0069,0x0072,0x0020,0x8FDB,0x7A0B,0x5E76,0x68C0,0x67E5,0x76EE,0x5F55,0x6743,0x9650,0x540E,0x91CD,0x8BD5,0x3002)
+    $strings["WEIR_STR_BOOTGUARD_FAILED"] = ConvertFrom-CodePoints @(0x5B89,0x88C5,0x5931,0x8D25,0xFF1A,0x65E0,0x6CD5,0x5199,0x5165,0x66F4,0x65B0,0x56DE,0x6EDA,0x4FDD,0x62A4,0x6807,0x8BB0,0x3002,0x8BF7,0x68C0,0x67E5,0x76EE,0x5F55,0x6743,0x9650,0x540E,0x91CD,0x8BD5,0x3002)
 } else {
     $strings["WEIR_STR_OPTIONS_TITLE"] = "Install options"
     $strings["WEIR_STR_OPTIONS_SUBTITLE"] = "Choose optional shortcuts."
@@ -141,6 +172,8 @@ if ($Lang -eq "zh") {
     $strings["WEIR_STR_PURGE_RUNTIME_LABEL"] = "Also remove the runtime folder (subscriptions, settings, and rules)"
     $strings["WEIR_STR_CLOSE_WEIR"] = "Weir is still running. Close Weir, the weir CLI, and mihomo processes, then click Retry, or click Cancel to exit."
     $strings["WEIR_STR_TASK_CLEANUP_MANUAL"] = "The WeirAutoStart scheduled task is still registered but could not be removed without administrator rights. Turn off fast autostart in Weir Settings, or delete WeirAutoStart in Task Scheduler as administrator."
+    $strings["WEIR_STR_INSTALL_FAILED"] = "Installation failed: could not update the Weir program files. Close any running Weir processes, check folder permissions, and try again."
+    $strings["WEIR_STR_BOOTGUARD_FAILED"] = "Installation failed: could not write the update rollback protection marker. Check folder permissions and try again."
 }
 
 $stringLines = New-Object System.Collections.Generic.List[string]
@@ -171,19 +204,39 @@ try {
     if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
     if (Test-Path -LiteralPath $outAbs) { Remove-Item -LiteralPath $outAbs -Force }
 
-    $nsisArgs = @(
-        "/DWEIR_LANG=$Lang",
-        "/DWEIR_VERSION=$Version",
-        "/DWEIR_VERSION_QUAD=$versionQuad",
-        "/DWEIR_PAYLOAD_KB=$payloadKb",
-        "/DSTAGE_DIR=$stageAbs",
-        "/DOUTFILE=$outAbs",
-        "/DICON_FILE=$iconAbs",
-        (Join-Path $buildDir "weir-installer.nsi")
-    )
-    & $nsisAbs @nsisArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "NSIS compilation failed with exit code $LASTEXITCODE."
+    $nsisArgs = New-Object System.Collections.Generic.List[string]
+    $nsisArgs.Add((Format-NsisDefine "WEIR_LANG" $Lang))
+    $nsisArgs.Add((Format-NsisDefine "WEIR_VERSION" $Version))
+    $nsisArgs.Add((Format-NsisDefine "WEIR_VERSION_QUAD" $versionQuad))
+    $nsisArgs.Add((Format-NsisDefine "WEIR_PAYLOAD_KB" ([string]$payloadKb)))
+    $nsisArgs.Add((Format-NsisDefine "STAGE_DIR" $stageAbs))
+    $nsisArgs.Add((Format-NsisDefine "OUTFILE" $outAbs))
+    $nsisArgs.Add((Format-NsisDefine "ICON_FILE" $iconAbs))
+    if ($EnableTestHooks) {
+        $nsisArgs.Add((Format-NsisDefine "WEIR_TEST_HOOKS" "1"))
+    }
+    $nsisArgs.Add((Format-NsisArgument (Join-Path $buildDir "weir-installer.nsi")))
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $nsisAbs
+    $startInfo.Arguments = ($nsisArgs.ToArray() -join " ")
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        throw "Failed to start makensis."
+    }
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    $stdout = $process.StandardOutput.ReadToEnd()
+    $process.WaitForExit()
+    $stderr = $stderrTask.Result
+    if ($stdout) { Write-Output $stdout.TrimEnd() }
+    if ($stderr) { [Console]::Error.WriteLine($stderr.TrimEnd()) }
+    if ($process.ExitCode -ne 0) {
+        throw "NSIS compilation failed with exit code $($process.ExitCode)."
     }
     if (-not (Test-Path -LiteralPath $outAbs -PathType Leaf)) {
         throw "NSIS did not produce the expected installer."

@@ -9,7 +9,10 @@ mod tests {
     use gpui_kit::Modifiers;
     use serde_json::json;
 
-    use crate::app::{Page, SettingsState};
+    use crate::app::{
+        Page, SettingsState, SubscriptionNoticeAction, parse_preferred_port_input,
+        subscription_notice_action,
+    };
     use crate::app::{mark_update_channel_selected, sync_prefs_from_settings};
     use crate::command::{command_list_max_height, system_proxy_command_state, tun_command_state};
     use crate::config::{
@@ -563,5 +566,63 @@ mod tests {
             )
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smoke_12_subscription_notice_cursor_prevents_replay_and_emits_new_once() {
+        let message = "Subscription updated · 3 nodes";
+        assert_eq!(
+            subscription_notice_action(None, 2, message, false),
+            SubscriptionNoticeAction::Baseline(2),
+            "reopening against a live supervisor must baseline without replay"
+        );
+        assert_eq!(
+            subscription_notice_action(Some(2), 2, message, false),
+            SubscriptionNoticeAction::Consume(2),
+            "core-ready snapshots with the same cursor stay silent"
+        );
+        assert_eq!(
+            subscription_notice_action(Some(2), 3, message, false),
+            SubscriptionNoticeAction::Show {
+                seq: 3,
+                message: message.to_string(),
+                error: false,
+            },
+            "a new successful import emits exactly once"
+        );
+        assert_eq!(
+            subscription_notice_action(Some(3), 3, message, false),
+            SubscriptionNoticeAction::Consume(3),
+            "x dismiss and later snapshots never replay the same notice"
+        );
+        assert_eq!(
+            subscription_notice_action(Some(5), 0, "", false),
+            SubscriptionNoticeAction::Baseline(0),
+            "restarted supervisor resets the baseline"
+        );
+        assert_eq!(
+            subscription_notice_action(Some(1), 2, "", false),
+            SubscriptionNoticeAction::Consume(2)
+        );
+        assert_eq!(
+            subscription_notice_action(Some(1), 2, "boom", true),
+            SubscriptionNoticeAction::Show {
+                seq: 2,
+                message: "boom".to_string(),
+                error: true,
+            }
+        );
+    }
+
+    #[test]
+    fn smoke_13_preferred_mixed_port_parser_accepts_fixed_and_auto_only() {
+        assert_eq!(parse_preferred_port_input("54134").unwrap(), Some(54134));
+        assert_eq!(parse_preferred_port_input(" 17890 ").unwrap(), Some(17890));
+        assert_eq!(parse_preferred_port_input("").unwrap(), None);
+        assert_eq!(parse_preferred_port_input("auto").unwrap(), None);
+        assert_eq!(parse_preferred_port_input("default").unwrap(), None);
+        assert!(parse_preferred_port_input("1023").is_err());
+        assert!(parse_preferred_port_input("65536").is_err());
+        assert!(parse_preferred_port_input("abc").is_err());
     }
 }

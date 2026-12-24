@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use weir_contract::AgentControl;
 use weir_contract::autostart::AutostartMode;
-use weir_contract::config_schema;
 use weir_updater::UpdateTrack;
 
 use crate::config::runtime_home;
@@ -67,25 +66,11 @@ fn default_update_channel() -> String {
     default_update_channel_for(weir_contract::build_info::BUILD_CHANNEL).to_string()
 }
 
-fn default_speed_concurrency() -> u32 {
-    config_schema::SPEED_TEST_CONCURRENCY_DEFAULT
-}
-
-fn default_speed_timeout_ms() -> u32 {
-    config_schema::SPEED_TEST_TIMEOUT_MS_DEFAULT
-}
-
-fn default_speed_test_url() -> String {
-    config_schema::SPEED_TEST_URL_DEFAULT.to_string()
-}
-
-fn default_log_level() -> String {
-    config_schema::LOG_LEVEL_DEFAULT.to_string()
-}
-
 /// Every field is optional (`#[serde(default)]`) and unknown keys are kept on
 /// disk, so v0.2.0 and preview builds can move back and forth without losing
-/// configuration.
+/// configuration. UI-owned fields only: advanced keys written by CLI/console
+/// (`preferred_mixed_port`, `speed_test_*`, `log_level`, ...) are intentionally
+/// not mirrored here so an unrelated UI save never overwrites them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredPrefs {
     /// Appearance choice persisted across restarts: `false` = Paper, `true` = Ink.
@@ -124,18 +109,6 @@ pub struct StoredPrefs {
     /// land directly on the empty overview with the Ctrl+V hint.
     #[serde(default)]
     pub onboarding_skipped: bool,
-    /// Latency probe worker bound (1..=32); read live per test batch.
-    #[serde(default = "default_speed_concurrency")]
-    pub speed_test_concurrency: u32,
-    /// Per-node latency probe timeout in milliseconds (1000..=30000).
-    #[serde(default = "default_speed_timeout_ms")]
-    pub speed_test_timeout_ms: u32,
-    /// HTTP(S) URL probed for latency tests.
-    #[serde(default = "default_speed_test_url")]
-    pub speed_test_url: String,
-    /// mihomo log level (`error` | `warning` | `info` | `debug`).
-    #[serde(default = "default_log_level")]
-    pub log_level: String,
 }
 
 impl Default for StoredPrefs {
@@ -153,10 +126,6 @@ impl Default for StoredPrefs {
             agent_control: AgentControl::ReadOnly,
             show_dev_bug_button: true,
             onboarding_skipped: false,
-            speed_test_concurrency: default_speed_concurrency(),
-            speed_test_timeout_ms: default_speed_timeout_ms(),
-            speed_test_url: default_speed_test_url(),
-            log_level: default_log_level(),
         }
     }
 }
@@ -262,24 +231,6 @@ impl StoredPrefs {
             UpdateChannel::Stable => "stable".to_string(),
             UpdateChannel::Preview => "nightly".to_string(),
         };
-        self.speed_test_concurrency = self.speed_test_concurrency.clamp(
-            config_schema::SPEED_TEST_CONCURRENCY_MIN,
-            config_schema::SPEED_TEST_CONCURRENCY_MAX,
-        );
-        self.speed_test_timeout_ms = self.speed_test_timeout_ms.clamp(
-            config_schema::SPEED_TEST_TIMEOUT_MS_MIN,
-            config_schema::SPEED_TEST_TIMEOUT_MS_MAX,
-        );
-        self.speed_test_url = config_schema::normalize_value(
-            config_schema::setting_spec("speed_test_url").expect("speed_test_url spec"),
-            &serde_json::Value::String(self.speed_test_url.clone()),
-        )
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(default_speed_test_url);
-        self.log_level =
-            config_schema::normalize_enum(&self.log_level, config_schema::LOG_LEVEL_VALUES)
-                .unwrap_or_else(default_log_level);
     }
 
     pub fn save(&self) {
@@ -321,7 +272,6 @@ impl StoredPrefs {
 mod tests {
     use super::{StoredPrefs, UpdateChannel};
     use weir_contract::autostart::AutostartMode;
-    use weir_contract::config_schema;
     use weir_updater::UpdateTrack;
 
     #[test]
@@ -357,16 +307,6 @@ mod tests {
         assert!(prefs.reduce_motion);
         assert_eq!(prefs.effective_autostart_mode(), AutostartMode::Off);
         assert_eq!(prefs.effective_update_channel(), UpdateChannel::Stable);
-        assert_eq!(
-            prefs.speed_test_concurrency,
-            config_schema::SPEED_TEST_CONCURRENCY_DEFAULT
-        );
-        assert_eq!(
-            prefs.speed_test_timeout_ms,
-            config_schema::SPEED_TEST_TIMEOUT_MS_DEFAULT
-        );
-        assert_eq!(prefs.speed_test_url, config_schema::SPEED_TEST_URL_DEFAULT);
-        assert_eq!(prefs.log_level, config_schema::LOG_LEVEL_DEFAULT);
     }
 
     #[test]
@@ -526,42 +466,51 @@ mod tests {
         let mut prefs = StoredPrefs {
             autostart_mode: "Elevated".into(),
             update_channel: "preview".into(),
-            speed_test_concurrency: 4,
-            speed_test_timeout_ms: 2_500,
-            speed_test_url: "https://probe.example/204".into(),
-            log_level: "INFO".into(),
             ..StoredPrefs::default()
         };
         prefs.normalize();
         assert_eq!(prefs.autostart_mode, "elevated");
         assert_eq!(prefs.update_channel, "preview");
-        assert_eq!(prefs.log_level, "info");
         let bytes = serde_json::to_vec(&prefs).expect("serialize");
         let restored = StoredPrefs::from_json_bytes(&bytes).expect("reload");
         assert_eq!(restored.effective_autostart_mode(), AutostartMode::Elevated);
         assert_eq!(restored.effective_update_channel(), UpdateChannel::Preview);
         assert!(restored.launch_at_login);
         assert_eq!(restored.update_track, "nightly");
-        assert_eq!(restored.speed_test_concurrency, 4);
-        assert_eq!(restored.speed_test_timeout_ms, 2_500);
-        assert_eq!(restored.speed_test_url, "https://probe.example/204");
-        assert_eq!(restored.log_level, "info");
     }
 
     #[test]
-    fn out_of_range_advanced_prefs_are_clamped_or_reset() {
-        let raw = br#"{"speed_test_concurrency":999,"speed_test_timeout_ms":5,"speed_test_url":"ftp://bad","log_level":"trace"}"#;
-        let prefs = StoredPrefs::from_json_bytes(raw).expect("parse noisy prefs");
-        assert_eq!(
-            prefs.speed_test_concurrency,
-            config_schema::SPEED_TEST_CONCURRENCY_MAX
-        );
-        assert_eq!(
-            prefs.speed_test_timeout_ms,
-            config_schema::SPEED_TEST_TIMEOUT_MS_MIN
-        );
-        assert_eq!(prefs.speed_test_url, config_schema::SPEED_TEST_URL_DEFAULT);
-        assert_eq!(prefs.log_level, config_schema::LOG_LEVEL_DEFAULT);
+    fn ui_save_never_overwrites_cli_owned_advanced_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-prefs-advanced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"speed_test_concurrency":16,"speed_test_timeout_ms":2500,"speed_test_url":"https://probe.example/204","log_level":"info","preferred_mixed_port":54134,"dark":false}"#,
+        )
+        .unwrap();
+        let mut prefs = StoredPrefs::from_json_bytes(&std::fs::read(&path).unwrap())
+            .expect("load existing settings");
+        prefs.dark = true;
+        prefs.reduce_motion = true;
+        prefs.save_to(&path);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["dark"], true);
+        assert_eq!(saved["reduce_motion"], true);
+        assert_eq!(saved["speed_test_concurrency"], 16);
+        assert_eq!(saved["speed_test_timeout_ms"], 2500);
+        assert_eq!(saved["speed_test_url"], "https://probe.example/204");
+        assert_eq!(saved["log_level"], "info");
+        assert_eq!(saved["preferred_mixed_port"], 54134);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -576,12 +525,15 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        std::fs::write(&path, br#"{"future_key":{"keep":1},"dark":true}"#).unwrap();
-        let mut prefs = StoredPrefs {
+        std::fs::write(
+            &path,
+            br#"{"future_key":{"keep":1},"speed_test_concurrency":16,"dark":true}"#,
+        )
+        .unwrap();
+        let prefs = StoredPrefs {
             dark: false,
             ..StoredPrefs::default()
         };
-        prefs.speed_test_concurrency = 16;
         prefs.save_to(&path);
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

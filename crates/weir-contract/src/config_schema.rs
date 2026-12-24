@@ -35,6 +35,7 @@ pub enum SettingKind {
     Bool,
     Enum(&'static [&'static str]),
     U32 { min: u32, max: u32 },
+    OptionalU32 { min: u32, max: u32 },
     Url,
 }
 
@@ -44,6 +45,7 @@ impl SettingKind {
             Self::Bool => "boolean",
             Self::Enum(_) => "enum",
             Self::U32 { .. } => "integer",
+            Self::OptionalU32 { .. } => "integer",
             Self::Url => "string",
         }
     }
@@ -69,6 +71,11 @@ pub const SPEED_TEST_TIMEOUT_MS_MAX: u32 = 30_000;
 pub const SPEED_TEST_URL_DEFAULT: &str = "https://www.gstatic.com/generate_204";
 pub const LOG_LEVEL_DEFAULT: &str = "warning";
 pub const LOG_LEVEL_VALUES: &[&str] = &["error", "warning", "info", "debug"];
+pub const DEFAULT_MIXED_PORT: u16 = 17890;
+pub const MIXED_PORT_RANGE_START: u16 = 17890;
+pub const MIXED_PORT_RANGE_END: u16 = 17990;
+pub const PREFERRED_MIXED_PORT_MIN: u32 = 1024;
+pub const PREFERRED_MIXED_PORT_MAX: u32 = 65535;
 
 const AUTOSTART_VALUES: &[&str] = &["off", "user", "elevated"];
 const UPDATE_CHANNEL_VALUES: &[&str] = &["stable", "preview"];
@@ -171,6 +178,17 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         description: "HTTP(S) URL probed for node latency tests.",
     },
     SettingSpec {
+        key: "preferred_mixed_port",
+        kind: SettingKind::OptionalU32 {
+            min: PREFERRED_MIXED_PORT_MIN,
+            max: PREFERRED_MIXED_PORT_MAX,
+        },
+        default: "",
+        effect: SettingEffect::CoreRestart,
+        group: "network",
+        description: "Optional fixed local mixed proxy port (1024-65535); null/auto uses the stable default 17890 with deterministic fallback on conflict.",
+    },
+    SettingSpec {
         key: "log_level",
         kind: SettingKind::Enum(LOG_LEVEL_VALUES),
         default: LOG_LEVEL_DEFAULT,
@@ -188,6 +206,11 @@ pub fn default_json(spec: &SettingSpec) -> Value {
     match spec.kind {
         SettingKind::Bool => Value::Bool(spec.default == "true"),
         SettingKind::U32 { .. } => json!(spec.default.parse::<u32>().unwrap_or(0)),
+        SettingKind::OptionalU32 { .. } => spec
+            .default
+            .parse::<u32>()
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null),
         SettingKind::Enum(_) | SettingKind::Url => Value::String(spec.default.to_string()),
     }
 }
@@ -253,6 +276,21 @@ pub fn normalize_value(spec: &SettingSpec, value: &Value) -> Result<Value, Strin
             }
             Ok(json!(number))
         }
+        SettingKind::OptionalU32 { min, max } => {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("`{}` must be an integer or null", spec.key))?;
+            if number < u64::from(min) || number > u64::from(max) {
+                return Err(format!(
+                    "`{}` must be between {} and {}",
+                    spec.key, min, max
+                ));
+            }
+            Ok(json!(number))
+        }
         SettingKind::Url => {
             let raw = value
                 .as_str()
@@ -275,6 +313,19 @@ pub fn parse_cli_value(spec: &SettingSpec, raw: &str) -> Result<Value, String> {
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("`{}` must be a non-negative integer", spec.key))?;
+            normalize_value(spec, &json!(parsed))
+        }
+        SettingKind::OptionalU32 { .. } => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if matches!(
+                trimmed.as_str(),
+                "" | "auto" | "default" | "none" | "null" | "off"
+            ) {
+                return Ok(Value::Null);
+            }
+            let parsed = trimmed
+                .parse::<u64>()
+                .map_err(|_| format!("`{}` must be an integer or auto", spec.key))?;
             normalize_value(spec, &json!(parsed))
         }
         SettingKind::Enum(_) => normalize_value(spec, &Value::String(raw.to_string())),
@@ -301,6 +352,11 @@ pub fn settings_schema_json() -> Value {
             if let SettingKind::U32 { min, max } = spec.kind {
                 entry["min"] = json!(min);
                 entry["max"] = json!(max);
+            }
+            if let SettingKind::OptionalU32 { min, max } = spec.kind {
+                entry["min"] = json!(min);
+                entry["max"] = json!(max);
+                entry["nullable"] = json!(true);
             }
             if matches!(spec.kind, SettingKind::Url) {
                 entry["format"] = json!("url");
@@ -341,6 +397,7 @@ mod tests {
             "speed_test_concurrency",
             "speed_test_timeout_ms",
             "speed_test_url",
+            "preferred_mixed_port",
             "log_level",
         ] {
             let spec = setting_spec(key).unwrap_or_else(|| panic!("missing spec for {key}"));
@@ -392,6 +449,13 @@ mod tests {
             parse_cli_value(channel, "Preview").unwrap(),
             Value::String("preview".into())
         );
+        let preferred = setting_spec("preferred_mixed_port").unwrap();
+        assert_eq!(default_json(preferred), Value::Null);
+        assert_eq!(parse_cli_value(preferred, "54134").unwrap(), json!(54134));
+        assert_eq!(parse_cli_value(preferred, "auto").unwrap(), Value::Null);
+        assert_eq!(parse_cli_value(preferred, "").unwrap(), Value::Null);
+        assert!(parse_cli_value(preferred, "1023").is_err());
+        assert!(parse_cli_value(preferred, "65536").is_err());
     }
 
     #[test]

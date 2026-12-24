@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use weir_contract::CONTRACT_VERSION;
 
-use crate::boot_guard::{is_blacklisted, prev_path_for, record_pending_update};
+use crate::boot_guard::{has_blacklist, is_blacklisted, prev_path_for, record_pending_update};
 use crate::model::{
     TrackRelease, UpdateManifest, UpdateMode, UpdateTrack, version_differs, version_is_newer,
 };
@@ -209,8 +209,10 @@ impl UpdateEngine {
             ));
         };
         // A channel switch must always fetch the full signed manifest: replaying
-        // a stored validator could answer 304 and hide the switch.
-        let etag = if channel_switch {
+        // a stored validator could answer 304 and hide the switch. A non-empty
+        // blacklist likewise disables validators because a 304 carries no
+        // version that could be checked against the blacklist.
+        let etag = if channel_switch || has_blacklist(&self.home) {
             None
         } else {
             fs::read_to_string(self.etag_path(track))
@@ -227,6 +229,18 @@ impl UpdateEngine {
             }
         };
         if response.status == 304 {
+            if has_blacklist(&self.home) {
+                self.clear_etag(track);
+                self.record_status(
+                    track,
+                    "error",
+                    "cached validator cannot mask a blacklisted update",
+                );
+                return CheckOutcome::Error(CheckError::new(
+                    CheckErrorKind::SourceRejected,
+                    "feed answered 304 while a version is blacklisted",
+                ));
+            }
             self.record_status(track, "not_modified", &self.current_version);
             return CheckOutcome::NotModified;
         }
@@ -313,9 +327,9 @@ impl UpdateEngine {
         // response can never leave an ETag that turns a later check into 304.
         if let Some(next_etag) = response.etag.as_deref()
             && !next_etag.trim().is_empty()
+            && !has_blacklist(&self.home)
         {
-            let _ = fs::create_dir_all(self.dir());
-            let _ = fs::write(self.etag_path(track), next_etag);
+            let _ = weir_contract::write_bytes_atomic(&self.etag_path(track), next_etag.as_bytes());
         }
         // Same-channel checks keep the strict anti-downgrade gate. An explicit
         // cross-channel switch may move to any different release, including a
@@ -403,7 +417,8 @@ impl UpdateEngine {
         let prev = prev_path_for(&self.exe);
         let current_bytes =
             fs::read(&self.exe).map_err(|e| format!("cannot read current exe: {e}"))?;
-        fs::write(&prev, &current_bytes).map_err(|e| format!("cannot backup .prev: {e}"))?;
+        weir_contract::write_bytes_atomic(&prev, &current_bytes)
+            .map_err(|e| format!("cannot backup .prev: {e}"))?;
         let prev_hash = sha256_hex(&current_bytes);
         let staged = self.exe.with_file_name(format!(
             "{}.download",
@@ -412,7 +427,8 @@ impl UpdateEngine {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| weir_contract::UI_EXE_NAME.to_string())
         ));
-        fs::write(&staged, &bytes).map_err(|e| format!("cannot stage update: {e}"))?;
+        weir_contract::write_bytes_atomic(&staged, &bytes)
+            .map_err(|e| format!("cannot stage update: {e}"))?;
         record_pending_update(
             &self.home,
             &self.current_version,
@@ -421,6 +437,7 @@ impl UpdateEngine {
         )?;
         if let Err(err) = replace(&staged) {
             let _ = fs::remove_file(&staged);
+            crate::boot_guard::clear_pending_update(&self.home);
             return Err(format!("self-replace failed: {err}"));
         }
         let _ = fs::remove_file(&staged);
@@ -464,7 +481,7 @@ impl UpdateEngine {
         let binary = slot_dir.join("mihomo.exe");
         let staged = slot_dir.join("mihomo-pending.exe");
         let _ = fs::remove_file(&staged);
-        fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
+        weir_contract::write_bytes_atomic(&staged, &bytes).map_err(|e| e.to_string())?;
         let mut preflight_cmd = Command::new(&staged);
         preflight_cmd
             .arg("-t")
@@ -544,9 +561,9 @@ impl UpdateEngine {
             "detail": detail,
             "checked_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         });
-        let _ = fs::write(
-            self.dir().join("status.json"),
-            serde_json::to_vec_pretty(&payload).unwrap_or_default(),
+        let _ = weir_contract::write_bytes_atomic(
+            &self.dir().join("status.json"),
+            &serde_json::to_vec_pretty(&payload).unwrap_or_default(),
         );
     }
 }
@@ -2794,6 +2811,196 @@ mod tests {
             CheckOutcome::NotModified
         );
         assert_eq!(feed.if_none_match_headers(), vec![stable_etag.clone()]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rollback_blocks_next_auto_check_by_blacklist_even_with_stale_etag() {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let (pair, public_key) = test_keypair();
+        let feed = MockFeed::start(|_| HashMap::new());
+        let original = b"stable-ui-0.3.0-original".to_vec();
+        let bad_ui = b"stable-ui-0.3.1-bad".to_vec();
+        publish_release(&feed, &pair, lang, "stable", "0.3.1", &bad_ui);
+
+        let home = fresh_home("rollback-blacklist");
+        let exe = seed_exe(&home, &original);
+        let engine = engine_for(
+            &feed,
+            lang,
+            &home,
+            &exe,
+            &public_key,
+            "0.3.0",
+            Some(UpdateTrack::Stable),
+        );
+        let outcome = engine.check_with_installer(
+            UpdateTrack::Stable,
+            UpdateMode::Auto,
+            None,
+            simulated_replace(&exe),
+        );
+        assert_eq!(
+            outcome,
+            CheckOutcome::Ready {
+                version: "0.3.1".into(),
+                channel_switch: false,
+            }
+        );
+        assert_eq!(fs::read(&exe).expect("installed bad exe"), bad_ui);
+        assert_eq!(
+            fs::read(prev_path_for(&exe)).expect("prev backup"),
+            original
+        );
+        assert!(engine.etag_path(UpdateTrack::Stable).exists());
+
+        let first = crate::boot_guard::startup_check_with_replacer(&home, &exe, "0.3.1", |_| {
+            Err("replacement must not run".to_string())
+        });
+        assert_eq!(
+            first,
+            crate::boot_guard::StartupOutcome::PendingAttempt { attempt: 0 }
+        );
+        let second = crate::boot_guard::startup_check_with_replacer(&home, &exe, "0.3.1", |_| {
+            Err("replacement must not run".to_string())
+        });
+        assert_eq!(
+            second,
+            crate::boot_guard::StartupOutcome::PendingAttempt { attempt: 1 }
+        );
+        let rolled_back = crate::boot_guard::startup_check_with_replacer(
+            &home,
+            &exe,
+            "0.3.1",
+            simulated_replace(&exe),
+        );
+        assert!(
+            matches!(
+                rolled_back,
+                crate::boot_guard::StartupOutcome::RolledBack(_)
+            ),
+            "third launch must roll back the bad version: {rolled_back:?}"
+        );
+        assert_eq!(fs::read(&exe).expect("restored exe"), original);
+        assert!(
+            !engine.etag_path(UpdateTrack::Stable).exists(),
+            "rollback must remove cached validators"
+        );
+        let guard = crate::boot_guard::load_state(&home);
+        assert!(guard.blacklist.iter().any(|entry| entry == "0.3.1"));
+        assert!(guard.pending_version.is_none());
+
+        feed.clear_requests();
+        let blocked = engine.check_with_installer(
+            UpdateTrack::Stable,
+            UpdateMode::Auto,
+            None,
+            simulated_replace(&exe),
+        );
+        assert_eq!(
+            blocked,
+            CheckOutcome::UpToDate {
+                latest: "0.3.1".into(),
+            }
+        );
+        assert_eq!(read_status_json(&home)["status"], "blacklisted");
+        assert!(
+            feed.requests()
+                .iter()
+                .all(|path| !path.starts_with("/assets/")),
+            "blacklisted version must not be downloaded again: {:?}",
+            feed.requests()
+        );
+        assert_eq!(fs::read(&exe).expect("exe stays restored"), original);
+
+        let manifest = feed
+            .routes
+            .lock()
+            .unwrap()
+            .get(&format!("/stable/update-manifest-{lang}.json"))
+            .cloned()
+            .expect("stable manifest route");
+        let stale_etag = mock_etag(&manifest);
+        fs::create_dir_all(home.join("updater")).expect("create updater dir");
+        fs::write(engine.etag_path(UpdateTrack::Stable), &stale_etag).expect("seed stale ETag");
+        feed.clear_requests();
+        let blocked_with_etag = engine.check_with_installer(
+            UpdateTrack::Stable,
+            UpdateMode::Auto,
+            None,
+            simulated_replace(&exe),
+        );
+        assert_eq!(
+            blocked_with_etag,
+            CheckOutcome::UpToDate {
+                latest: "0.3.1".into(),
+            },
+            "a stale validator returning 304 must not mask the blacklist"
+        );
+        let headers = feed.if_none_match_headers();
+        assert!(
+            headers.iter().all(|value| value.is_empty()),
+            "blacklisted updates must not replay cached validators: {headers:?}"
+        );
+        assert_eq!(read_status_json(&home)["status"], "blacklisted");
+        assert!(
+            feed.requests()
+                .iter()
+                .all(|path| !path.starts_with("/assets/")),
+            "stale ETag variant must not download assets: {:?}",
+            feed.requests()
+        );
+        assert_eq!(fs::read(&exe).expect("exe stays restored"), original);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn failed_replace_clears_pending_update_fields() {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let (pair, public_key) = test_keypair();
+        let feed = MockFeed::start(|_| HashMap::new());
+        let original = b"stable-ui-0.3.0-original".to_vec();
+        let candidate_ui = b"stable-ui-0.3.1-candidate".to_vec();
+        publish_release(&feed, &pair, lang, "stable", "0.3.1", &candidate_ui);
+
+        let home = fresh_home("replace-failure");
+        let exe = seed_exe(&home, &original);
+        let engine = engine_for(
+            &feed,
+            lang,
+            &home,
+            &exe,
+            &public_key,
+            "0.3.0",
+            Some(UpdateTrack::Stable),
+        );
+        let outcome =
+            engine.check_with_installer(UpdateTrack::Stable, UpdateMode::Auto, None, |_staged| {
+                Err("simulated replace failure".to_string())
+            });
+        assert!(matches!(outcome, CheckOutcome::Error(_)));
+        assert_eq!(fs::read(&exe).expect("exe remains"), original);
+        let guard = crate::boot_guard::load_state(&home);
+        assert!(guard.pending_version.is_none());
+        assert!(guard.pending_lang.is_empty());
+        assert!(guard.pending_from_version.is_empty());
+        assert!(guard.pending_prev_sha256.is_empty());
+        assert!(!guard.pending_active);
+        assert_eq!(guard.startup_crashes, 0);
+        assert!(guard.healthy);
+        let status = read_status_json(&home);
+        assert_eq!(status["track"], "stable");
+        assert_eq!(status["status"], "error");
+        let leftovers: Vec<String> = fs::read_dir(&home)
+            .expect("read temp home")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".download") || name.starts_with("restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed replace must not leave staged downloads: {leftovers:?}"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 }

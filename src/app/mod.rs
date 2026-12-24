@@ -50,6 +50,8 @@ gpui_kit::actions!(
 mod settings;
 mod view;
 
+#[cfg(test)]
+pub(crate) use settings::parse_preferred_port_input;
 pub use settings::{LaunchOptions, SettingsState};
 #[cfg(test)]
 pub(crate) use settings::{mark_update_channel_selected, sync_prefs_from_settings};
@@ -91,6 +93,43 @@ struct SystemProxyPending {
 }
 
 /// Overview master-switch pill copy for every core/takeover/pause combination.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SubscriptionNoticeAction {
+    Baseline(u64),
+    Consume(u64),
+    Show {
+        seq: u64,
+        message: String,
+        error: bool,
+    },
+}
+
+/// Pure cursor transition for one-shot subscription notices. A fresh mount
+/// baselines the supervisor cursor without replaying history; an increasing
+/// cursor emits exactly once unless the notice is empty.
+pub(crate) fn subscription_notice_action(
+    previous: Option<u64>,
+    seq: u64,
+    message: &str,
+    error: bool,
+) -> SubscriptionNoticeAction {
+    match previous {
+        None => SubscriptionNoticeAction::Baseline(seq),
+        Some(prev) if seq < prev => SubscriptionNoticeAction::Baseline(seq),
+        Some(prev) if seq > prev => {
+            if message.is_empty() {
+                SubscriptionNoticeAction::Consume(seq)
+            } else {
+                SubscriptionNoticeAction::Show {
+                    seq,
+                    message: message.to_string(),
+                    error,
+                }
+            }
+        }
+        Some(_) => SubscriptionNoticeAction::Consume(seq),
+    }
+}
 pub(crate) fn master_pill_text(
     testing_active: bool,
     core_ready: bool,
@@ -104,13 +143,19 @@ pub(crate) fn master_pill_text(
     if core_ready {
         if tun_enabled {
             weir_text!(
-                "虚拟网卡中 · 点击暂停",
-                "Virtual adapter on · click to pause"
+                "已通过 TUN 接管流量 · 点击暂停",
+                "TUN takeover active · click to pause"
             )
         } else if system_proxy_on {
-            weir_text!("系统代理中 · 点击暂停", "System proxy on · click to pause")
+            weir_text!(
+                "已通过系统代理接管流量 · 点击暂停",
+                "System proxy takeover active · click to pause"
+            )
         } else {
-            weir_text!("核心就绪 · 点击暂停", "Core ready · click to pause")
+            weir_text!(
+                "核心已就绪 · 未接管流量",
+                "Core ready · not taking over traffic"
+            )
         }
     } else {
         match remembered {
@@ -325,6 +370,7 @@ pub struct WeirApp {
     pub(crate) feedback_status: Option<String>,
     pub(crate) onboarding_url_input: Entity<InputState>,
     pub(crate) subscription_url_input: Entity<InputState>,
+    pub(crate) mixed_port_input: Entity<InputState>,
     pub(crate) whitelist_path_input: Entity<InputState>,
     pub(crate) pending_import: Option<crate::local_import::PendingImport>,
     pub(crate) import_notice: Option<String>,
@@ -340,6 +386,8 @@ pub struct WeirApp {
     pub(crate) uwp: crate::uwp_ui::UwpUiState,
     pub(crate) uwp_search: Entity<InputState>,
     last_subscription_notice: String,
+    last_subscription_notice_seq: Option<u64>,
+    port_conflict_notice_fp: Option<u16>,
     last_subscription_busy: bool,
     pub(crate) pending_profile_notice_seq: Option<u64>,
     _subscriptions: Vec<Subscription>,
@@ -549,6 +597,10 @@ impl WeirApp {
                 "输入应用名、.exe 或目录路径…",
                 "App name, .exe or folder path…"
             ))
+        });
+        let mixed_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(weir_text!("固定端口，如 54134", "Fixed port, e.g. 54134"))
         });
         let uwp_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(weir_text!(
@@ -768,6 +820,7 @@ impl WeirApp {
             feedback_status: None,
             onboarding_url_input,
             subscription_url_input,
+            mixed_port_input,
             whitelist_path_input,
             pending_import: None,
             import_notice: None,
@@ -783,6 +836,8 @@ impl WeirApp {
             uwp: crate::uwp_ui::UwpUiState::default(),
             uwp_search,
             last_subscription_notice: String::new(),
+            last_subscription_notice_seq: None,
+            port_conflict_notice_fp: None,
             last_subscription_busy: false,
             pending_profile_notice_seq: None,
             _subscriptions: subscriptions,
@@ -1406,6 +1461,17 @@ impl WeirApp {
                 }
             }
             "subscription_clear_notice" => {}
+            "set_preferred_mixed_port" => {
+                if ok {
+                    self.tun_error = None;
+                    self.tun_notice = None;
+                    self.config.validating = false;
+                } else {
+                    self.tun_notice = None;
+                    self.tun_error = Some(message);
+                }
+                cx.notify();
+            }
             "set_app_whitelist" => {
                 self.whitelist_pending_view = None;
                 if ok {
@@ -1523,21 +1589,49 @@ impl WeirApp {
                 self.external_notice_fp = None;
             }
         }
+        if let Some(conflict) = snapshot.mixed_port_conflict {
+            if self.port_conflict_notice_fp != Some(conflict) {
+                self.port_conflict_notice_fp = Some(conflict);
+                self.tun_error = None;
+                self.tun_notice = Some(format!(
+                    weir_text!(
+                        "指定端口 {} 已被占用，当前本地代理已回退到 127.0.0.1:{}；请释放该端口或改设其他固定端口",
+                        "Requested port {} is occupied; local proxy fell back to 127.0.0.1:{}. Free the port or choose another fixed port"
+                    ),
+                    conflict, snapshot.mixed_port
+                ));
+            }
+        } else {
+            self.port_conflict_notice_fp = None;
+        }
         self.supervisor = Some(snapshot);
         if let Some(supervisor) = self.supervisor.as_ref() {
             let subs = &supervisor.subscriptions;
-            let became_idle = self.last_subscription_busy && !subs.busy;
             self.last_subscription_busy = subs.busy;
-            let notice_changed = subs.last_notice != self.last_subscription_notice;
-            if notice_changed || became_idle {
-                self.last_subscription_notice = subs.last_notice.clone();
-                if notice_changed && !subs.last_notice.is_empty() {
-                    if subs.last_notice_error {
+            match subscription_notice_action(
+                self.last_subscription_notice_seq,
+                subs.notice_seq,
+                &subs.last_notice,
+                subs.last_notice_error,
+            ) {
+                SubscriptionNoticeAction::Baseline(seq)
+                | SubscriptionNoticeAction::Consume(seq) => {
+                    self.last_subscription_notice_seq = Some(seq);
+                    self.last_subscription_notice = subs.last_notice.clone();
+                }
+                SubscriptionNoticeAction::Show {
+                    seq,
+                    message,
+                    error,
+                } => {
+                    self.last_subscription_notice_seq = Some(seq);
+                    self.last_subscription_notice = message.clone();
+                    if error {
                         self.tun_notice = None;
-                        self.tun_error = Some(subs.last_notice.clone());
+                        self.tun_error = Some(message);
                     } else {
                         self.tun_error = None;
-                        self.tun_notice = Some(subs.last_notice.clone());
+                        self.tun_notice = Some(message);
                     }
                 }
             }
@@ -1545,16 +1639,6 @@ impl WeirApp {
                 && supervisor.config.seq != base_seq
             {
                 self.pending_profile_notice_seq = None;
-                if !subs.last_notice.is_empty() {
-                    if subs.last_notice_error {
-                        self.tun_notice = None;
-                        self.tun_error = Some(subs.last_notice.clone());
-                    } else {
-                        self.tun_error = None;
-                        self.tun_notice = Some(subs.last_notice.clone());
-                    }
-                    self.last_subscription_notice = subs.last_notice.clone();
-                }
             }
             if self.whitelist_pending_view.as_ref() == Some(&supervisor.app_whitelist) {
                 self.whitelist_pending_view = None;
@@ -2568,18 +2652,24 @@ mod tests {
         );
         assert_eq!(
             master_pill_text(false, true, false, false, None),
-            weir_text!("核心就绪 · 点击暂停", "Core ready · click to pause")
+            weir_text!(
+                "核心已就绪 · 未接管流量",
+                "Core ready · not taking over traffic"
+            )
         );
         assert_eq!(
             master_pill_text(false, true, true, false, None),
             weir_text!(
-                "虚拟网卡中 · 点击暂停",
-                "Virtual adapter on · click to pause"
+                "已通过 TUN 接管流量 · 点击暂停",
+                "TUN takeover active · click to pause"
             )
         );
         assert_eq!(
             master_pill_text(false, true, false, true, None),
-            weir_text!("系统代理中 · 点击暂停", "System proxy on · click to pause")
+            weir_text!(
+                "已通过系统代理接管流量 · 点击暂停",
+                "System proxy takeover active · click to pause"
+            )
         );
         assert_eq!(
             master_pill_text(true, true, true, false, None),

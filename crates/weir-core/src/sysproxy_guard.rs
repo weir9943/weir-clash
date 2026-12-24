@@ -1,5 +1,4 @@
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
@@ -23,6 +22,11 @@ pub struct RawProxySnapshot {
     pub captured_at: String,
     pub owned: bool,
     pub restored_at: Option<String>,
+    /// Endpoint Weir actually wrote while owning the system proxy. Keeping it
+    /// on the receipt lets port changes and startup reconciliation recognize
+    /// our own previous endpoint instead of mistaking it for a foreign proxy.
+    #[serde(default)]
+    pub owned_endpoint: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -62,6 +66,7 @@ fn read_raw_os() -> Result<RawProxySnapshot, String> {
         captured_at: now(),
         owned: true,
         restored_at: None,
+        owned_endpoint: None,
     })
 }
 
@@ -147,15 +152,7 @@ pub fn read_receipt(path: &Path) -> Option<RawProxySnapshot> {
 }
 
 fn write_synced_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    weir_contract::write_bytes_atomic(path, bytes).map_err(|e| e.to_string())
 }
 
 fn write_receipt(path: &Path, snap: &RawProxySnapshot) -> Result<(), String> {
@@ -171,7 +168,24 @@ fn capture_direct_snapshot(mut raw: RawProxySnapshot) -> RawProxySnapshot {
     raw.proxy_override = None;
     raw.owned = true;
     raw.restored_at = None;
+    raw.owned_endpoint = None;
     raw
+}
+
+fn endpoint_port(endpoint: &str) -> Option<u16> {
+    endpoint
+        .trim()
+        .rsplit(':')
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port > 0)
+}
+
+fn receipt_owned_port(snap: &RawProxySnapshot, fallback: u16) -> u16 {
+    snap.owned_endpoint
+        .as_deref()
+        .and_then(endpoint_port)
+        .unwrap_or(fallback)
 }
 
 fn bounded_endpoint_detail(endpoints: &[String]) -> String {
@@ -200,7 +214,14 @@ fn snapshot_with_backend(
         .as_ref()
         .and_then(|r| r.proxy_server.clone())
         .unwrap_or_default();
-    let ownership = match (raw.as_ref(), weir_port) {
+    let receipt = read_receipt(receipt_path);
+    let visible_port = receipt
+        .as_ref()
+        .filter(|receipt| receipt.owned)
+        .and_then(|receipt| receipt.owned_endpoint.as_deref())
+        .and_then(endpoint_port)
+        .or(weir_port);
+    let ownership = match (raw.as_ref(), visible_port) {
         (Some(raw), Some(port)) => classify_system_proxy(
             raw.proxy_enable,
             raw.proxy_server.as_deref(),
@@ -286,6 +307,7 @@ fn enable_with_backend(
     };
     original.owned = true;
     original.restored_at = None;
+    original.owned_endpoint = Some(format!("127.0.0.1:{port}"));
     write_receipt(receipt_path, &original)?;
 
     backend.apply_enable("127.0.0.1", port, WEIR_PROXY_BYPASS)?;
@@ -332,6 +354,66 @@ pub fn enable_system_proxy(
     enable_with_backend(receipt_path, endpoint, port, &WindowsProxyBackend)
 }
 
+fn refresh_owned_endpoint_with_backend(
+    receipt_path: &Path,
+    endpoint: &str,
+    new_port: u16,
+    backend: &dyn ProxyBackend,
+) -> Result<bool, String> {
+    let Some(mut snap) = read_receipt(receipt_path) else {
+        return Ok(false);
+    };
+    if !snap.owned {
+        return Ok(false);
+    }
+    let old_port = receipt_owned_port(&snap, new_port);
+    let current = backend.read_raw()?;
+    let ownership = classify_system_proxy(
+        current.proxy_enable,
+        current.proxy_server.as_deref(),
+        current.auto_config_url.as_deref(),
+        old_port,
+    );
+    if !ownership.owned_by_weir {
+        return Ok(false);
+    }
+    backend.apply_enable("127.0.0.1", new_port, WEIR_PROXY_BYPASS)?;
+    let raw = backend.read_raw()?;
+    let expected_server = format!("127.0.0.1:{new_port}");
+    if raw.proxy_enable != 1 || raw.proxy_server.as_deref() != Some(expected_server.as_str()) {
+        let mut synced = raw;
+        synced.proxy_enable = 1;
+        synced.proxy_server = Some(expected_server.clone());
+        synced.proxy_override = Some(WEIR_PROXY_BYPASS.to_string());
+        backend.write_raw_exact(&synced)?;
+        backend.apply_enable("127.0.0.1", new_port, WEIR_PROXY_BYPASS)?;
+    }
+    let verify = backend.read_raw()?;
+    let after = classify_system_proxy(
+        verify.proxy_enable,
+        verify.proxy_server.as_deref(),
+        verify.auto_config_url.as_deref(),
+        new_port,
+    );
+    if !after.owned_by_weir {
+        return Err("system proxy did not follow the new Weir endpoint".to_string());
+    }
+    snap.owned_endpoint = Some(endpoint.to_string());
+    write_receipt(receipt_path, &snap)?;
+    Ok(true)
+}
+
+/// Re-points a Weir-owned system proxy to the new listener port while keeping
+/// the original snapshot intact. Returns false when Weir no longer owns the
+/// current system proxy (external takeover is always left untouched).
+pub fn refresh_owned_endpoint(
+    receipt_path: &Path,
+    endpoint: &str,
+    new_port: u16,
+) -> Result<bool, String> {
+    refresh_owned_endpoint_with_backend(receipt_path, endpoint, new_port, &WindowsProxyBackend)
+}
+
 fn restore_from_receipt_with_backend(
     receipt_path: &Path,
     weir_port: u16,
@@ -350,15 +432,17 @@ fn restore_from_receipt_with_backend(
     }
 
     let current = backend.read_raw()?;
+    let owned_port = receipt_owned_port(&snap, weir_port);
     let ownership = classify_system_proxy(
         current.proxy_enable,
         current.proxy_server.as_deref(),
         current.auto_config_url.as_deref(),
-        weir_port,
+        owned_port,
     );
     if !ownership.owned_by_weir {
         snap.owned = false;
         snap.restored_at = Some(now());
+        snap.owned_endpoint = None;
         let _ = write_receipt(receipt_path, &snap);
         return Ok(RestoreOutcome {
             restored: false,
@@ -382,6 +466,7 @@ fn restore_from_receipt_with_backend(
     backend.write_raw_exact(&snap)?;
     snap.owned = false;
     snap.restored_at = Some(now());
+    snap.owned_endpoint = None;
     write_receipt(receipt_path, &snap)?;
     Ok(RestoreOutcome {
         restored: true,
@@ -483,6 +568,7 @@ mod tests {
                     captured_at: String::new(),
                     owned: true,
                     restored_at: None,
+                    owned_endpoint: None,
                 }),
                 writes: RefCell::new(Vec::new()),
             }
@@ -498,6 +584,10 @@ mod tests {
 
         fn force_server(&self, server: Option<&str>) {
             self.state.borrow_mut().proxy_server = server.map(str::to_string);
+        }
+
+        fn set_proxy_enable(&self, enable: u32) {
+            self.state.borrow_mut().proxy_enable = enable;
         }
 
         fn set_auto_config_url(&self, url: Option<&str>) {
@@ -563,6 +653,7 @@ mod tests {
             captured_at: String::new(),
             owned: true,
             restored_at: None,
+            owned_endpoint: None,
         };
         write_receipt(&path, &snap).unwrap();
         assert!(receipt_backup(&path).is_file());
@@ -610,6 +701,74 @@ mod tests {
         assert!(!second.restored);
         assert_eq!(second.detail, "already restored");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_change_refreshes_owned_endpoint_and_restore_stays_clean() {
+        let (dir, path) = temp_receipt("port-change");
+        let backend = MemoryBackend::new(0, None);
+        enable_with_backend(&path, "127.0.0.1:17890", 17890, &backend).unwrap();
+        assert_eq!(
+            read_receipt(&path).unwrap().owned_endpoint.as_deref(),
+            Some("127.0.0.1:17890")
+        );
+
+        let refreshed =
+            refresh_owned_endpoint_with_backend(&path, "127.0.0.1:17891", 17891, &backend).unwrap();
+        assert!(refreshed);
+        assert_eq!(
+            backend.snapshot_state().proxy_server.as_deref(),
+            Some("127.0.0.1:17891")
+        );
+        assert_eq!(
+            read_receipt(&path).unwrap().owned_endpoint.as_deref(),
+            Some("127.0.0.1:17891")
+        );
+
+        // Restore uses the receipt's owned endpoint even when the caller's
+        // current runtime port drifted to a different value.
+        let outcome = restore_from_receipt_with_backend(&path, 17999, &backend).unwrap();
+        assert!(outcome.restored);
+        assert_eq!(backend.snapshot_state().proxy_enable, 0);
+        assert!(backend.snapshot_state().proxy_server.is_none());
+        assert!(read_receipt(&path).unwrap().owned_endpoint.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_change_refresh_leaves_foreign_proxy_and_pac_untouched() {
+        let (dir, path) = temp_receipt("refresh-foreign");
+        let backend = MemoryBackend::new(0, None);
+        enable_with_backend(&path, "127.0.0.1:17890", 17890, &backend).unwrap();
+        backend.force_server(Some("127.0.0.1:7890"));
+        let writes_before = backend.write_count();
+        let refreshed =
+            refresh_owned_endpoint_with_backend(&path, "127.0.0.1:17891", 17891, &backend).unwrap();
+        assert!(!refreshed);
+        assert_eq!(backend.write_count(), writes_before);
+        assert_eq!(
+            backend.snapshot_state().proxy_server.as_deref(),
+            Some("127.0.0.1:7890")
+        );
+
+        let pac_dir = temp_receipt("refresh-pac");
+        let pac_backend = MemoryBackend::new(0, None);
+        enable_with_backend(&pac_dir.1, "127.0.0.1:17890", 17890, &pac_backend).unwrap();
+        pac_backend.force_server(None);
+        pac_backend.set_proxy_enable(0);
+        pac_backend.set_auto_config_url(Some("http://pac.example.test/proxy.pac"));
+        let pac_writes = pac_backend.write_count();
+        let refreshed =
+            refresh_owned_endpoint_with_backend(&pac_dir.1, "127.0.0.1:17891", 17891, &pac_backend)
+                .unwrap();
+        assert!(!refreshed);
+        assert_eq!(pac_backend.write_count(), pac_writes);
+        assert_eq!(
+            pac_backend.snapshot_state().auto_config_url.as_deref(),
+            Some("http://pac.example.test/proxy.pac")
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&pac_dir.0);
     }
 
     #[test]
@@ -676,6 +835,7 @@ mod tests {
             captured_at: String::new(),
             owned: true,
             restored_at: None,
+            owned_endpoint: Some("127.0.0.1:47890".to_string()),
         };
         write_receipt(&path, &receipt).unwrap();
         let writes_before = backend.write_count();

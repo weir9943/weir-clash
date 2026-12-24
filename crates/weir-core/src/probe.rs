@@ -2473,8 +2473,30 @@ pub fn write_redacted_report(home: &Path, dir: &str, prefix: &str, data: &Value)
     let name = format!("{prefix}-{}.json", stamp_compact());
     let text = serde_json::to_string_pretty(data).ok()?;
     let clean = weir_diagnostics::redact_text(&text);
-    std::fs::write(out_dir.join(&name), clean.as_bytes()).ok()?;
+    let target = out_dir.join(&name);
+    weir_contract::write_bytes_atomic(&target, clean.as_bytes()).ok()?;
+    prune_reports(&out_dir, &format!("{prefix}-"), 20);
     Some(format!("runtime\\{dir}\\{name}"))
+}
+
+fn prune_reports(dir: &Path, prefix: &str, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut reports: Vec<(String, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            (name.starts_with(prefix) && name.ends_with(".json")).then_some((name, entry.path()))
+        })
+        .collect();
+    if reports.len() <= keep {
+        return;
+    }
+    reports.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in reports.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub fn append_log_line(home: &Path, log_name: &str, line: &str) {
@@ -3260,6 +3282,24 @@ mod tests {
                 "blocked url case {index} must reject"
             );
         }
+    }
+
+    #[test]
+    fn audit_reports_are_pruned_to_bounded_count() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-report-prune-{}-{}",
+            std::process::id(),
+            super::stamp_compact()
+        ));
+        let audit = root.join("audit");
+        std::fs::create_dir_all(&audit).unwrap();
+        for index in 0..25 {
+            std::fs::write(audit.join(format!("weir-audit-{index:02}.json")), b"{}").unwrap();
+        }
+        super::prune_reports(&audit, "weir-audit-", 20);
+        let remaining = std::fs::read_dir(&audit).unwrap().count();
+        assert_eq!(remaining, 20);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

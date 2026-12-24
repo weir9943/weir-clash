@@ -1626,20 +1626,10 @@ fn cache_entry(
 }
 
 fn write_cache(path: &Path, entries: &Map<String, Value>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let mut payload = json!({ "schema": 1, "entries": entries });
     mask_json_ips(&mut payload);
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(&payload).unwrap_or_default(),
-    )
-    .is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    let _ = weir_contract::write_bytes_atomic(path, &bytes);
 }
 
 fn check_ip(

@@ -3,6 +3,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     dialog::DialogEntrance,
     h_flex,
+    input::Input,
     scroll::ScrollableElement as _,
     switch::Switch,
     v_flex,
@@ -563,12 +564,124 @@ impl WeirApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.settings_card(p)
+            .child(self.settings_mixed_port_row(p, compact, cx))
+            .child(row_divider(p))
             .child(self.settings_tun_row(p, compact, cx))
             .child(row_divider(p))
             .child(self.settings_subscriptions_row(p, compact, cx))
             .child(row_divider(p))
             .child(self.settings_whitelist_row(p, compact, cx))
             .into_any_element()
+    }
+
+    fn settings_mixed_port_row(
+        &self,
+        p: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current = if self.config.local_proxy.is_empty() {
+            format!(
+                "127.0.0.1:{}",
+                weir_contract::config_schema::DEFAULT_MIXED_PORT
+            )
+        } else {
+            self.config.local_proxy.clone()
+        };
+        let mut description = format!(
+            weir_text!(
+                "当前监听 {} · 默认 17890",
+                "Listening on {} · default 17890"
+            ),
+            current
+        );
+        if let Some(snapshot) = self.supervisor.as_ref() {
+            if snapshot.security_degraded {
+                description.push_str(" · ");
+                description.push_str(weir_text!(
+                    "当前磁盘不支持 NTFS 私有 ACL（TUN 需 NTFS 分区）",
+                    "Current volume lacks NTFS private ACLs (TUN requires NTFS)"
+                ));
+            }
+            if snapshot.mixed_port_fallback {
+                description.push_str(" · ");
+                if let Some(conflict) = snapshot.mixed_port_conflict {
+                    description.push_str(&format!(
+                        weir_text!(
+                            "指定端口 {} 被占用，当前已回退到 {}",
+                            "Requested port {} is occupied; currently using fallback {}"
+                        ),
+                        conflict, snapshot.mixed_port
+                    ));
+                } else {
+                    description.push_str(&format!(
+                        weir_text!(
+                            "默认端口 17890 被占用，已顺延到 {}",
+                            "Default port 17890 is occupied; using {}"
+                        ),
+                        snapshot.mixed_port
+                    ));
+                }
+            } else if let Some(preferred) = snapshot.preferred_mixed_port {
+                description.push_str(" · ");
+                description.push_str(&format!(
+                    weir_text!("已固定到 {}", "Fixed at {}"),
+                    preferred
+                ));
+            }
+        }
+        let weak_apply = cx.weak_entity();
+        let weak_reset = cx.weak_entity();
+        let input = self.mixed_port_input.clone();
+        let input_for_click = input.clone();
+        let control = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div().w(px(if compact { 84. } else { 100. })).child(
+                    Input::new(&input)
+                        .w_full()
+                        .h(px(28.))
+                        .aria_label(weir_text!("固定本地代理端口", "Fixed local proxy port")),
+                ),
+            )
+            .child(
+                Button::new("settings-mixed-port-apply")
+                    .small()
+                    .outline()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .label(weir_text!("固定", "Fix"))
+                    .on_click(move |_, _window, cx| {
+                        let _ = weak_apply.update(cx, |app, cx| {
+                            app.apply_preferred_mixed_port_input(input_for_click.clone(), cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("settings-mixed-port-reset")
+                    .small()
+                    .ghost()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .label(weir_text!("默认", "Default"))
+                    .on_click(move |_, _window, cx| {
+                        let _ = weak_reset.update(cx, |app, cx| {
+                            app.reset_preferred_mixed_port(cx);
+                        });
+                    }),
+            );
+        setting_row(
+            weir_text!("本地代理端口", "Local proxy port"),
+            description,
+            p,
+            compact,
+            control,
+        )
+        .into_any_element()
     }
 
     fn render_settings_footer(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {

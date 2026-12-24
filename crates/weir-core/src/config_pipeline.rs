@@ -121,6 +121,9 @@ pub struct PipelineConfig {
     pub log_level: String,
     pub core_running: bool,
     pub tun_enabled: bool,
+    /// When true, `overrides.mixed-port` cannot override `mixed_port`; the
+    /// supervisor has already selected the stable/fallback listener port.
+    pub lock_mixed_port: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -537,6 +540,12 @@ fn hot_reload_attribution(paths: &RuntimePaths) -> String {
         .unwrap_or_else(|| "config.json".to_string())
 }
 
+fn log_config_warning(paths: &RuntimePaths, message: &str) {
+    let line = weir_diagnostics::redact_text(&format!("[config] {message}\n"));
+    let _ =
+        weir_diagnostics::append_rotating(&paths.supervisor_log, line.as_bytes(), 1024 * 1024, 3);
+}
+
 fn commit_composed_named(
     paths: &RuntimePaths,
     composed_text: &str,
@@ -547,23 +556,13 @@ fn commit_composed_named(
     if let Ok(Value::Object(composed)) = serde_json::from_str::<Value>(composed_text) {
         ensure_provider_dirs(&[paths.run.as_path()], &composed);
     }
-    let staged = paths.run.join(format!(
-        "config.json.tmp-{}-{}",
-        std::process::id(),
-        next_temp_nonce()
-    ));
-    if let Err(err) = fs::write(&staged, composed_text.as_bytes()) {
-        return failed(issue(
-            file_name,
-            1,
-            1,
-            "cannot stage composed config".to_string(),
-            err.to_string(),
-        ));
-    }
-    let _ = crate::tun::protect_private_file(&staged);
-    if let Err(err) = fs::rename(&staged, &paths.effective_config) {
-        let _ = fs::remove_file(&staged);
+    if let Err(err) = weir_contract::write_bytes_atomic_with(
+        &paths.effective_config,
+        composed_text.as_bytes(),
+        |staged| {
+            let _ = crate::tun::protect_private_file(staged);
+        },
+    ) {
         return failed(issue(
             file_name,
             1,
@@ -591,7 +590,18 @@ fn commit_composed_named(
                 // the running core was never asked to drop its old config.
                 match previous {
                     Some(bytes) => {
-                        let _ = fs::write(&paths.effective_config, bytes);
+                        if let Err(restore_err) = weir_contract::write_bytes_atomic_with(
+                            &paths.effective_config,
+                            &bytes,
+                            |staged| {
+                                let _ = crate::tun::protect_private_file(staged);
+                            },
+                        ) {
+                            log_config_warning(
+                                paths,
+                                &format!("effective config rollback failed: {restore_err}"),
+                            );
+                        }
                     }
                     None => {
                         let _ = fs::remove_file(&paths.effective_config);
@@ -608,7 +618,15 @@ fn commit_composed_named(
         }
     }
 
-    let _ = fs::write(&paths.last_good_config, composed_text.as_bytes());
+    if let Err(err) = weir_contract::write_bytes_atomic_with(
+        &paths.last_good_config,
+        composed_text.as_bytes(),
+        |staged| {
+            let _ = crate::tun::protect_private_file(staged);
+        },
+    ) {
+        log_config_warning(paths, &format!("last-good config write failed: {err}"));
+    }
     let _ = crate::tun::protect_private_file(&paths.last_good_config);
     PipelineResult {
         issue: None,
@@ -1047,7 +1065,11 @@ fn compose_and_preflight(
     share_preflight_geodata(paths);
     Ok(PreparedConfig {
         text: composed_text,
-        mixed_port: doc.overrides.mixed_port,
+        mixed_port: if cfg.lock_mixed_port {
+            Some(cfg.mixed_port)
+        } else {
+            doc.overrides.mixed_port
+        },
     })
 }
 
@@ -1088,6 +1110,7 @@ fn apply_geodata_defaults(
 /// on restricted networks. Copy geodata files into the runtime data dir after
 /// a successful preflight (best-effort, atomic replace).
 fn share_preflight_geodata(paths: &RuntimePaths) {
+    let _ = fs::create_dir_all(&paths.run);
     for name in GEODATA_FILES {
         let src = paths.preflight_data.join(name);
         let Ok(meta) = fs::metadata(&src) else {
@@ -1103,14 +1126,15 @@ fn share_preflight_geodata(paths: &RuntimePaths) {
         let tmp = paths
             .run
             .join(format!("{name}.share-tmp-{}", next_temp_nonce()));
-        if fs::copy(&src, &tmp).is_err() {
-            continue;
-        }
-        if fs::rename(&tmp, &dst).is_err() {
-            let _ = fs::remove_file(&dst);
-            if fs::rename(&tmp, &dst).is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
+        let staged = (|| -> std::io::Result<()> {
+            fs::copy(&src, &tmp)?;
+            let file = fs::OpenOptions::new().write(true).open(&tmp)?;
+            file.sync_all()?;
+            drop(file);
+            weir_contract::replace_path_atomic(&tmp, &dst)
+        })();
+        if staged.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
@@ -1454,6 +1478,9 @@ pub(crate) fn compose_config(
         cfg.mixed_port,
         cfg.api_port,
     )?;
+    if cfg.lock_mixed_port {
+        composed.insert("mixed-port".into(), json!(cfg.mixed_port));
+    }
     Ok(composed)
 }
 
@@ -1675,6 +1702,21 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::thread::JoinHandle;
+
+    // Socket I/O bound applied to every accepted mock connection.
+    const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
+    // Grace period to drain peer input after our write side is shut down.
+    const PEER_CLOSE_WAIT: Duration = Duration::from_millis(200);
+    // Poll interval while a non-blocking listener waits for connections.
+    const LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(5);
+    // Upper bound for one-shot mock servers waiting for a connection.
+    const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+    // Sane caps for request headers and bodies read by mock servers.
+    const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
     fn test_cfg() -> PipelineConfig {
         PipelineConfig {
@@ -1685,6 +1727,7 @@ mod tests {
             log_level: "warning".to_string(),
             core_running: false,
             tun_enabled: false,
+            lock_mixed_port: false,
         }
     }
 
@@ -2626,26 +2669,135 @@ mod tests {
         cfg
     }
 
-    fn spawn_fake_api(
-        status_line: &'static str,
-        body: String,
-    ) -> (u16, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
+    fn configure_test_stream(stream: TcpStream) -> std::io::Result<TcpStream> {
+        // Windows can inherit non-blocking state from a non-blocking listener.
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        Ok(stream)
+    }
 
+    fn read_test_request_path(stream: &mut TcpStream) -> Option<String> {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).ok()? == 0 {
+            return None;
+        }
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .to_string();
+        let mut header_bytes = request_line.len();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).ok()?;
+            header_bytes += read;
+            if header_bytes > MAX_REQUEST_HEADER_BYTES {
+                return None;
+            }
+            if read == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok()?;
+                if content_length > MAX_REQUEST_BODY_BYTES {
+                    return None;
+                }
+            }
+        }
+        let mut remaining = content_length;
+        let mut scratch = [0u8; 512];
+        while remaining > 0 {
+            let limit = remaining.min(scratch.len());
+            let read = reader.read(&mut scratch[..limit]).ok()?;
+            if read == 0 {
+                return None;
+            }
+            remaining -= read;
+        }
+        Some(path)
+    }
+
+    fn drain_peer_close(stream: &mut TcpStream) {
+        let deadline = Instant::now() + PEER_CLOSE_WAIT;
+        let mut drain = [0u8; 64];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
+            match stream.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn write_test_response(
+        stream: &mut TcpStream,
+        status_line: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> std::io::Result<()> {
+        let mut head = format!("HTTP/1.1 {status_line}\r\n");
+        if let Some(content_type) = content_type {
+            head.push_str("Content-Type: ");
+            head.push_str(content_type);
+            head.push_str("\r\n");
+        }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        stream.flush()?;
+        let _ = stream.shutdown(Shutdown::Write);
+        drain_peer_close(stream);
+        Ok(())
+    }
+
+    fn serve_fake_api_connection(stream: TcpStream, status_line: &str, body: &str) {
+        let Ok(mut stream) = configure_test_stream(stream) else {
+            return;
+        };
+        if read_test_request_path(&mut stream).is_some() {
+            let _ = write_test_response(&mut stream, status_line, Some("application/json"), body);
+        }
+    }
+
+    fn spawn_fake_api(status_line: &'static str, body: String) -> (u16, JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake core API");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake core API");
         let port = listener.local_addr().expect("fake API addr").port();
         let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut request = [0_u8; 8192];
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.read(&mut request);
-                let response = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
+            let deadline = Instant::now() + ACCEPT_TIMEOUT;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        serve_fake_api_connection(stream, status_line, &body);
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(LISTENER_POLL_INTERVAL);
+                    }
+                    Err(_) => break,
+                }
             }
         });
         (port, handle)
@@ -2896,21 +3048,24 @@ mod tests {
         candidate.is_file().then_some(candidate)
     }
 
-    fn free_loopback_port() -> u16 {
-        std::net::TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve free loopback port")
-            .local_addr()
-            .expect("free port address")
-            .port()
+    fn free_loopback_port_pair() -> (u16, u16) {
+        // Real mihomo must bind these ports itself, so both reservations are
+        // released before spawning it; holding them simultaneously keeps the
+        // pair distinct and leaves only a small, bounded reuse race.
+        let mixed = TcpListener::bind(("127.0.0.1", 0)).expect("reserve mixed loopback port");
+        let api = TcpListener::bind(("127.0.0.1", 0)).expect("reserve api loopback port");
+        let mixed_port = mixed.local_addr().expect("mixed port address").port();
+        let api_port = api.local_addr().expect("api port address").port();
+        drop(mixed);
+        drop(api);
+        (mixed_port, api_port)
     }
 
     fn real_core_cfg() -> PipelineConfig {
         let mut cfg = test_cfg();
-        cfg.mixed_port = free_loopback_port();
-        cfg.api_port = free_loopback_port();
-        while cfg.api_port == cfg.mixed_port {
-            cfg.api_port = free_loopback_port();
-        }
+        let (mixed_port, api_port) = free_loopback_port_pair();
+        cfg.mixed_port = mixed_port;
+        cfg.api_port = api_port;
         cfg.tun_enabled = false;
         cfg.core_running = false;
         cfg
@@ -3045,65 +3200,53 @@ mod tests {
         mode: std::sync::Arc<std::sync::Mutex<ProviderMode>>,
         requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
+        handle: Option<JoinHandle<()>>,
+        connections: std::sync::Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
     }
 
     impl TestProviderServer {
         fn start() -> Self {
-            use std::io::{Read, Write};
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::{Arc, Mutex};
 
-            let listener =
-                std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test provider server");
-            let port = listener.local_addr().expect("provider addr").port();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test provider server");
             listener
                 .set_nonblocking(true)
                 .expect("nonblocking provider");
+            let port = listener.local_addr().expect("provider addr").port();
             let mode = Arc::new(Mutex::new(ProviderMode::Ok));
             let requests = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
+            let connections: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
             let mode_thread = mode.clone();
             let requests_thread = requests.clone();
             let stop_thread = stop.clone();
+            let connections_thread = connections.clone();
             let handle = std::thread::spawn(move || {
                 while !stop_thread.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((mut stream, _)) => {
+                        Ok((stream, _)) => {
                             let mode_conn = mode_thread.clone();
                             let requests_conn = requests_thread.clone();
-                            std::thread::spawn(move || {
-                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                                let mut request = Vec::new();
-                                let mut buf = [0_u8; 2048];
-                                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                                    match stream.read(&mut buf) {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => request.extend_from_slice(&buf[..n]),
-                                    }
-                                }
-                                let text = String::from_utf8_lossy(&request);
-                                let path =
-                                    text.split_whitespace().nth(1).unwrap_or("/").to_string();
-                                requests_conn
+                            let spawned = std::thread::Builder::new()
+                                .name("test-provider-conn".into())
+                                .spawn(move || {
+                                    handle_test_provider_connection(
+                                        stream,
+                                        mode_conn,
+                                        requests_conn,
+                                    )
+                                });
+                            match spawned {
+                                Ok(connection) => connections_thread
                                     .lock()
-                                    .expect("requests lock")
-                                    .push(path.clone());
-                                let current = *mode_conn.lock().expect("mode lock");
-                                let response = match current {
-                                    ProviderMode::Fail500 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\nprovider error".to_string(),
-                                    ProviderMode::Slow(ms) => {
-                                        std::thread::sleep(Duration::from_millis(ms));
-                                        provider_ok_response(&path)
-                                    }
-                                    ProviderMode::Ok => provider_ok_response(&path),
-                                };
-                                let _ = stream.write_all(response.as_bytes());
-                                let _ = stream.flush();
-                            });
+                                    .expect("connections lock")
+                                    .push(connection),
+                                Err(_) => break,
+                            }
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(LISTENER_POLL_INTERVAL);
                         }
                         Err(_) => break,
                     }
@@ -3115,6 +3258,7 @@ mod tests {
                 requests,
                 stop,
                 handle: Some(handle),
+                connections,
             }
         }
 
@@ -3133,22 +3277,52 @@ mod tests {
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for connection in connections.drain(..) {
+                let _ = connection.join();
+            }
         }
     }
 
-    fn provider_ok_response(path: &str) -> String {
-        let body = if path.contains("ads") {
+    fn handle_test_provider_connection(
+        stream: TcpStream,
+        mode: std::sync::Arc<std::sync::Mutex<ProviderMode>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let Ok(mut stream) = configure_test_stream(stream) else {
+            return;
+        };
+        let Some(path) = read_test_request_path(&mut stream) else {
+            return;
+        };
+        requests.lock().expect("requests lock").push(path.clone());
+        let current = *mode.lock().expect("mode lock");
+        let (status_line, content_type, body) = match current {
+            ProviderMode::Fail500 => (
+                "500 Internal Server Error",
+                "text/plain; charset=utf-8",
+                "provider error".to_string(),
+            ),
+            ProviderMode::Slow(ms) => {
+                std::thread::sleep(Duration::from_millis(ms));
+                ("200 OK", "text/yaml", provider_ok_body(&path).to_string())
+            }
+            ProviderMode::Ok => ("200 OK", "text/yaml", provider_ok_body(&path).to_string()),
+        };
+        let _ = write_test_response(&mut stream, status_line, Some(content_type), &body);
+    }
+
+    fn provider_ok_body(path: &str) -> &'static str {
+        if path.contains("ads") {
             "payload:\n  - '+.ads.example.test'\n"
         } else if path.contains("proxy") {
             "payload:\n  - '+.proxy.example.test'\n"
         } else {
             "payload:\n  - 'DOMAIN-SUFFIX,cn.example.test'\n"
-        };
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
+        }
     }
 
     /// Test-only rewrite of fixture provider URLs to the loopback provider

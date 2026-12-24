@@ -13,6 +13,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use weir_contract::local_nodes::{
+    self as parser, ImportInput, LOCAL_DOCUMENT_MAX_BYTES, decode_text_bytes,
+};
 use weir_contract::{SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage, weir_text};
 
 use crate::app::WeirApp;
@@ -20,7 +23,8 @@ use crate::bridge::BridgeCommand;
 use crate::theme::{MONO_FAMILY, Palette, palette};
 use crate::widgets::{flat_card, sans_title};
 
-const LOCAL_YAML_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Shared with clipboard detection, remote fetch and the cleaner (4 MiB).
+const LOCAL_YAML_MAX_BYTES: u64 = LOCAL_DOCUMENT_MAX_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalYamlReadError {
@@ -41,7 +45,37 @@ pub(crate) fn read_local_yaml_file(path: &std::path::Path) -> Result<String, Loc
     if bytes.len() as u64 > LOCAL_YAML_MAX_BYTES {
         return Err(LocalYamlReadError::TooLarge);
     }
-    String::from_utf8(bytes).map_err(|_| LocalYamlReadError::InvalidUtf8)
+    let text = decode_text_bytes(&bytes).map_err(|_| LocalYamlReadError::InvalidUtf8)?;
+    if text.len() as u64 > LOCAL_YAML_MAX_BYTES {
+        return Err(LocalYamlReadError::TooLarge);
+    }
+    Ok(text)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocalFileImport {
+    Yaml { name: String, yaml: String },
+    Nodes { text: String },
+}
+
+/// Routes a local file through the shared import classifier so URI/Base64
+/// node lists, provider-only Clash YAML and Sing-box JSON are handled with the
+/// same rules as clipboard paste and remote subscriptions.
+pub(crate) fn route_local_file_import(name: &str, text: &str) -> Result<LocalFileImport, String> {
+    match parser::detect_import(text).map_err(|err| err.message())? {
+        ImportInput::Yaml(yaml) => Ok(LocalFileImport::Yaml {
+            name: name.to_string(),
+            yaml,
+        }),
+        ImportInput::Nodes(_) => Ok(LocalFileImport::Nodes {
+            text: text.to_string(),
+        }),
+        ImportInput::RemoteUrl(_) => Err(weir_text!(
+            "该文件包含订阅链接；请将链接粘贴到订阅输入框导入",
+            "This file contains a subscription URL; paste the link into the subscription input instead"
+        )
+        .to_string()),
+    }
 }
 
 /// Single-flight guard for native file pickers: returns false while a dialog
@@ -179,28 +213,54 @@ impl WeirApp {
             .map(|stem| stem.to_string_lossy().to_string())
             .unwrap_or_default();
         match read_local_yaml_file(&path) {
-            Ok(yaml) => {
-                self.tun_error = None;
-                self.tun_notice = Some(
-                    weir_text!(
-                        "正在清洗并校验本地配置…",
-                        "Cleaning and validating local profile…"
-                    )
-                    .to_string(),
-                );
-                self.bridge
-                    .send(BridgeCommand::SubscriptionImportYaml { name, yaml });
-                cx.notify();
-            }
+            Ok(text) => match route_local_file_import(&name, &text) {
+                Ok(LocalFileImport::Yaml { name, yaml }) => {
+                    self.tun_error = None;
+                    self.tun_notice = Some(
+                        weir_text!(
+                            "正在清洗并校验本地配置…",
+                            "Cleaning and validating local profile…"
+                        )
+                        .to_string(),
+                    );
+                    self.bridge
+                        .send(BridgeCommand::SubscriptionImportYaml { name, yaml });
+                    cx.notify();
+                }
+                Ok(LocalFileImport::Nodes { text }) => {
+                    self.tun_error = None;
+                    self.tun_notice = Some(
+                        weir_text!(
+                            "正在校验并写入本地自建配置…",
+                            "Validating and saving local nodes…"
+                        )
+                        .to_string(),
+                    );
+                    self.pending_profile_notice_seq = self
+                        .supervisor
+                        .as_ref()
+                        .map(|supervisor| supervisor.config.seq);
+                    self.bridge.send(BridgeCommand::LocalNodesImport { text });
+                    cx.notify();
+                }
+                Err(message) => {
+                    self.tun_notice = None;
+                    self.tun_error = Some(message);
+                    cx.notify();
+                }
+            },
             Err(err) => {
                 self.tun_notice = None;
                 self.tun_error = Some(
                     match err {
                         LocalYamlReadError::TooLarge => {
-                            weir_text!("文件过大，最大 8 MB", "File is too large (max 8 MB)")
+                            weir_text!("文件过大，最大 4 MiB", "File is too large (max 4 MiB)")
                         }
                         LocalYamlReadError::InvalidUtf8 => {
-                            weir_text!("文件不是有效的 UTF-8 文本", "File is not valid UTF-8 text")
+                            weir_text!(
+                                "文件不是有效的 UTF-8/UTF-16 文本",
+                                "File is not valid UTF-8/UTF-16 text"
+                            )
                         }
                         LocalYamlReadError::Unreadable => {
                             weir_text!("无法读取所选文件", "Could not read the selected file")
@@ -773,7 +833,11 @@ fn subscription_entry_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalYamlReadError, read_local_yaml_file, subscription_onboarding_needed};
+    use super::{
+        LOCAL_YAML_MAX_BYTES, LocalFileImport, LocalYamlReadError, read_local_yaml_file,
+        route_local_file_import, subscription_onboarding_needed,
+    };
+    use weir_contract::weir_text;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -838,5 +902,119 @@ mod tests {
         assert!(!subscription_onboarding_needed(
             false, false, false, true, false
         ));
+    }
+
+    fn base64_encode(input: &str) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = input.as_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                chunk.get(1).copied().unwrap_or(0),
+                chunk.get(2).copied().unwrap_or(0),
+            ];
+            out.push(TABLE[(b[0] >> 2) as usize] as char);
+            out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b[2] & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn local_file_routes_provider_yaml_singbox_uri_base64_and_rejects_urls() {
+        let provider_yaml = r#"proxy-providers:
+  airport:
+    type: http
+    url: https://providers.example.test/nodes.yaml
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [airport]
+rules:
+  - MATCH,PROXY
+"#;
+        match route_local_file_import("provider.yaml", provider_yaml).expect("provider YAML route")
+        {
+            LocalFileImport::Yaml { name, yaml } => {
+                assert_eq!(name, "provider.yaml");
+                assert!(yaml.contains("proxy-providers:"));
+            }
+            _ => panic!("provider YAML must route to YAML import"),
+        }
+
+        let singbox = r#"{"inbounds":[{"type":"mixed","tag":"mixed"}],"outbounds":[{"type":"vless","tag":"proxy","server":"a.example.test","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}],"route":{"rules":[]}}"#;
+        let err = route_local_file_import("singbox.json", singbox).unwrap_err();
+        assert!(err.contains("Sing-box"), "message must name Sing-box");
+        assert!(!err.contains("a.example.test"));
+        assert!(!err.contains("11111111-2222-3333-4444-555555555555"));
+
+        let uri_file = "# comment\n\ntrojan://file-secret@a.example.test:443#Node\n";
+        match route_local_file_import("nodes.txt", uri_file).expect("URI route") {
+            LocalFileImport::Nodes { text } => assert_eq!(text, uri_file),
+            _ => panic!("URI file must route to local nodes"),
+        }
+        let encoded = base64_encode(uri_file);
+        match route_local_file_import("nodes.b64", &encoded).expect("Base64 route") {
+            LocalFileImport::Nodes { text } => assert_eq!(text, encoded),
+            _ => panic!("Base64 file must route to local nodes"),
+        }
+        let mixed = "\n\n# comment\n\ntrojan://hidden-pass@a.example.test:443#Ok\n\nnot-a-uri\n";
+        let err = route_local_file_import("mixed.txt", mixed).unwrap_err();
+        assert!(
+            err.contains('7'),
+            "raw line number must be preserved: {err}"
+        );
+        assert!(!err.contains("hidden-pass"));
+        assert!(!err.contains("a.example.test"));
+
+        let err = route_local_file_import(
+            "url.txt",
+            "https://sub.example.test/path?token=local-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains(weir_text!("订阅链接", "subscription URL")));
+        assert!(!err.contains("local-secret"));
+        assert!(!err.contains("sub.example.test"));
+    }
+
+    #[test]
+    fn local_yaml_reader_enforces_shared_limit_and_decodes_utf16_bom() {
+        let dir = temp_dir("yaml-limits");
+        let boundary = dir.join("boundary.yaml");
+        std::fs::write(&boundary, vec![b'#'; LOCAL_YAML_MAX_BYTES as usize]).unwrap();
+        let text = read_local_yaml_file(&boundary).expect("exact limit is accepted");
+        assert_eq!(text.len() as u64, LOCAL_YAML_MAX_BYTES);
+
+        let over = dir.join("over.yaml");
+        std::fs::write(&over, vec![b'#'; LOCAL_YAML_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            read_local_yaml_file(&over),
+            Err(LocalYamlReadError::TooLarge)
+        );
+
+        let yaml = "proxies:\n  - { name: A, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in yaml.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let utf16_path = dir.join("utf16.yaml");
+        std::fs::write(&utf16_path, utf16).unwrap();
+        let decoded = read_local_yaml_file(&utf16_path).expect("UTF-16 BOM decoded");
+        assert_eq!(decoded, yaml);
+        assert!(matches!(
+            route_local_file_import("utf16.yaml", &decoded),
+            Ok(LocalFileImport::Yaml { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

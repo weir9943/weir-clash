@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use sha2::{Digest, Sha256};
+use weir_contract::local_nodes::{
+    ImportError as LocalImportError, TextDecodeError, decode_text_bytes, looks_like_clash_yaml,
+    looks_like_singbox_json, parse_node_list, render_clash_profile,
+};
 use weir_contract::{
     RuntimePaths, SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage,
     is_informational_node, register_redacted_url, weir_text,
@@ -22,8 +26,9 @@ use crate::probe;
 
 pub const SUBSCRIPTION_UA: &str = "clash.meta mihomo/1.19.35 (Weir)";
 pub const SUBSCRIPTION_FETCH_TIMEOUT_MS: u64 = 15_000;
-pub const SUBSCRIPTION_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const SUBSCRIPTION_MAX_BYTES: usize = weir_contract::local_nodes::LOCAL_DOCUMENT_MAX_BYTES;
 pub const AUTO_UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const AUTO_REFRESH_BACKOFF_SECS: [u64; 4] = [300, 900, 3600, 21_600];
 const STORE_FILE: &str = "subscriptions.json";
 const SUB_DIR: &str = "subscriptions";
 const RECOVERED_PROFILE_ID: &str = "recovered-profile";
@@ -46,6 +51,10 @@ struct StoredSubscription {
     #[serde(default)]
     last_success_unix: u64,
     #[serde(default)]
+    last_auto_attempt_unix: u64,
+    #[serde(default)]
+    auto_failures: u32,
+    #[serde(default)]
     skipped_nodes: u32,
     #[serde(default)]
     total_nodes: u32,
@@ -65,6 +74,32 @@ struct SubscriptionStore {
 
 fn store_version() -> u32 {
     1
+}
+
+fn auto_refresh_backoff_secs(failures: u32) -> u64 {
+    let index = match failures {
+        0 | 1 => 0,
+        2 => 1,
+        3 => 2,
+        _ => 3,
+    };
+    AUTO_REFRESH_BACKOFF_SECS[index]
+}
+
+fn auto_refresh_due(entry: &StoredSubscription, now: u64) -> bool {
+    if !entry.auto_update {
+        return false;
+    }
+    let stale = entry.last_success_unix == 0
+        || now.saturating_sub(entry.last_success_unix) >= AUTO_UPDATE_INTERVAL_SECS;
+    if !stale {
+        return false;
+    }
+    if entry.last_auto_attempt_unix == 0 {
+        return true;
+    }
+    now.saturating_sub(entry.last_auto_attempt_unix)
+        >= auto_refresh_backoff_secs(entry.auto_failures)
 }
 
 impl Default for SubscriptionStore {
@@ -128,6 +163,7 @@ pub struct SubscriptionManager {
     busy_action: String,
     last_notice: String,
     last_notice_error: bool,
+    notice_seq: u64,
     last_auto_sweep: Instant,
 }
 
@@ -144,8 +180,15 @@ impl SubscriptionManager {
             busy_action: String::new(),
             last_notice: String::new(),
             last_notice_error: false,
+            notice_seq: 0,
             last_auto_sweep: Instant::now(),
         }
+    }
+
+    fn publish_notice(&mut self, notice: String, error: bool) {
+        self.last_notice = notice;
+        self.last_notice_error = error;
+        self.notice_seq = self.notice_seq.wrapping_add(1);
     }
 
     pub fn snapshot(&self) -> SubscriptionSnapshot {
@@ -180,6 +223,7 @@ impl SubscriptionManager {
             },
             last_notice: self.last_notice.clone(),
             last_notice_error: self.last_notice_error,
+            notice_seq: self.notice_seq,
         }
     }
 
@@ -262,14 +306,14 @@ impl SubscriptionManager {
             .store
             .entries
             .iter()
-            .find(|entry| {
-                entry.auto_update
-                    && (entry.last_success_unix == 0
-                        || now.saturating_sub(entry.last_success_unix) >= AUTO_UPDATE_INTERVAL_SECS)
-            })
+            .find(|entry| auto_refresh_due(entry, now))
             .cloned()?;
         register_redacted_url(&due.url);
         let id = due.id.clone();
+        if let Some(entry) = self.store.entries.iter_mut().find(|e| e.id == id) {
+            entry.last_auto_attempt_unix = now;
+        }
+        let _ = save_store(&self.paths.home, &self.store);
         let job = PendingJob {
             id: due.id,
             url: due.url,
@@ -318,11 +362,18 @@ impl SubscriptionManager {
 
     /// Called after `mihomo -t` and hot reload succeeded. Persists the cleaned
     /// YAML as this subscription's last-good snapshot and makes it active.
-    pub fn commit_success(&mut self, job: &PendingJob, fetched: FetchedSubscription) {
-        let _ = write_saved(&self.paths.home, &job.id, &fetched.cleaned.yaml);
+    pub fn commit_success(
+        &mut self,
+        job: &PendingJob,
+        fetched: FetchedSubscription,
+    ) -> Result<(), String> {
+        let saved = saved_path(&self.paths.home, &job.id);
+        let previous_saved = fs::read(&saved).ok();
+        write_saved(&self.paths.home, &job.id, &fetched.cleaned.yaml)
+            .map_err(|err| err.to_string())?;
         let now = timestamp();
-        let entry = if let Some(entry) = self
-            .store
+        let mut candidate = self.store.clone();
+        let entry = if let Some(entry) = candidate
             .entries
             .iter_mut()
             .find(|entry| entry.id == job.id)
@@ -333,6 +384,8 @@ impl SubscriptionManager {
             entry.last_attempt_at = now;
             entry.last_error.clear();
             entry.last_success_unix = now_unix();
+            entry.auto_failures = 0;
+            entry.last_auto_attempt_unix = 0;
             entry.skipped_nodes = fetched.cleaned.skipped_count();
             entry.total_nodes = fetched.cleaned.total_proxies as u32;
             entry.usage = fetched.usage.clone();
@@ -348,22 +401,37 @@ impl SubscriptionManager {
                 last_attempt_at: now,
                 last_error: String::new(),
                 last_success_unix: now_unix(),
+                last_auto_attempt_unix: 0,
+                auto_failures: 0,
                 skipped_nodes: fetched.cleaned.skipped_count(),
                 total_nodes: fetched.cleaned.total_proxies as u32,
                 usage: fetched.usage.clone(),
             };
-            self.store.entries.push(entry.clone());
+            candidate.entries.push(entry.clone());
             entry
         };
         if job.kind == JobKind::Add
-            || self.store.active_id == entry.id
-            || self.store.active_id.is_empty()
+            || candidate.active_id == entry.id
+            || candidate.active_id.is_empty()
         {
-            self.store.active_id = entry.id.clone();
+            candidate.active_id = entry.id.clone();
         }
-        self.last_notice = skipped_notice(entry.skipped_nodes, entry.total_nodes);
-        self.last_notice_error = false;
-        let _ = save_store(&self.paths.home, &self.store);
+        let notice = skipped_notice(entry.skipped_nodes, entry.total_nodes);
+        if let Err(err) = save_store(&self.paths.home, &candidate) {
+            match previous_saved {
+                Some(bytes) => {
+                    let _ =
+                        write_saved(&self.paths.home, &job.id, &String::from_utf8_lossy(&bytes));
+                }
+                None => {
+                    let _ = fs::remove_file(&saved);
+                }
+            }
+            return Err(err);
+        }
+        self.store = candidate;
+        self.publish_notice(notice, false);
+        Ok(())
     }
 
     pub fn record_failure(&mut self, job: Option<&PendingJob>, error: String) {
@@ -377,21 +445,22 @@ impl SubscriptionManager {
             {
                 entry.last_attempt_at = now;
                 entry.last_error = error.clone();
+                if job.kind == JobKind::AutoRefresh {
+                    entry.auto_failures = entry.auto_failures.saturating_add(1);
+                    entry.last_auto_attempt_unix = now_unix();
+                }
             }
             let _ = save_store(&self.paths.home, &self.store);
         }
-        self.last_notice = error;
-        self.last_notice_error = true;
+        self.publish_notice(error, true);
     }
 
     pub fn note_local_success(&mut self, skipped: u32, total: u32) {
-        self.last_notice = skipped_notice(skipped, total);
-        self.last_notice_error = false;
+        self.publish_notice(skipped_notice(skipped, total), false);
     }
 
     pub fn note_error(&mut self, error: String) {
-        self.last_notice = error;
-        self.last_notice_error = true;
+        self.publish_notice(error, true);
     }
 
     /// Returns cleaned YAML for an existing saved subscription. The caller
@@ -410,13 +479,20 @@ impl SubscriptionManager {
         })
     }
 
-    pub fn commit_select(&mut self, id: &str) {
-        self.store.active_id = id.to_string();
-        if let Some(entry) = self.store.entries.iter().find(|entry| entry.id == id) {
-            self.last_notice = skipped_notice(entry.skipped_nodes, entry.total_nodes);
-            self.last_notice_error = false;
+    pub fn commit_select(&mut self, id: &str) -> Result<(), String> {
+        let mut candidate = self.store.clone();
+        candidate.active_id = id.to_string();
+        let notice = candidate
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| skipped_notice(entry.skipped_nodes, entry.total_nodes));
+        save_store(&self.paths.home, &candidate)?;
+        self.store = candidate;
+        if let Some(notice) = notice {
+            self.publish_notice(notice, false);
         }
-        let _ = save_store(&self.paths.home, &self.store);
+        Ok(())
     }
 
     /// Removes a subscription and its saved YAML. Returns the next active
@@ -426,8 +502,28 @@ impl SubscriptionManager {
         let Some(pos) = self.store.entries.iter().position(|entry| entry.id == id) else {
             return Err(weir_text!("订阅不存在", "Subscription not found").to_string());
         };
-        let was_active = self.store.active_id == id;
-        self.store.entries.remove(pos);
+        let mut candidate = self.store.clone();
+        let was_active = candidate.active_id == id;
+        candidate.entries.remove(pos);
+        let next_yaml = if !was_active {
+            None
+        } else if let Some(next) = candidate
+            .entries
+            .iter()
+            .find(|entry| saved_path(&self.paths.home, &entry.id).is_file())
+            .map(|entry| entry.id.clone())
+        {
+            candidate.active_id = next.clone();
+            Some((
+                next.clone(),
+                fs::read_to_string(saved_path(&self.paths.home, &next)).ok(),
+            ))
+        } else {
+            candidate.active_id.clear();
+            None
+        };
+        save_store(&self.paths.home, &candidate)?;
+        self.store = candidate;
         let _ = fs::remove_file(saved_path(&self.paths.home, id));
         if id == "local-nodes" {
             let _ = fs::remove_file(
@@ -437,24 +533,16 @@ impl SubscriptionManager {
             );
         }
         if !was_active {
-            let _ = save_store(&self.paths.home, &self.store);
             return Ok(None);
         }
-        if let Some(next) = self
-            .store
-            .entries
-            .iter()
-            .find(|entry| saved_path(&self.paths.home, &entry.id).is_file())
-            .map(|entry| entry.id.clone())
-        {
-            self.store.active_id = next.clone();
-            let _ = save_store(&self.paths.home, &self.store);
-            let yaml = fs::read_to_string(saved_path(&self.paths.home, &next))
-                .map_err(|e| e.to_string())?;
+        if let Some((next, yaml)) = next_yaml {
+            let yaml = match yaml {
+                Some(yaml) => yaml,
+                None => fs::read_to_string(saved_path(&self.paths.home, &next))
+                    .map_err(|e| e.to_string())?,
+            };
             return Ok(Some(yaml));
         }
-        self.store.active_id.clear();
-        let _ = save_store(&self.paths.home, &self.store);
         let profile = self.paths.profile_yaml.clone();
         if profile.exists() {
             let last_good_sub = self.paths.run.join("last-good-subscription.yaml");
@@ -500,8 +588,11 @@ impl SubscriptionManager {
         } else {
             name.trim().to_string()
         };
-        let _ = write_saved(&self.paths.home, &id, &cleaned.yaml);
-        if let Some(entry) = self.store.entries.iter_mut().find(|e| e.id == id) {
+        let saved = saved_path(&self.paths.home, &id);
+        let previous_saved = fs::read(&saved).ok();
+        write_saved(&self.paths.home, &id, &cleaned.yaml).map_err(|err| err.to_string())?;
+        let mut candidate = self.store.clone();
+        if let Some(entry) = candidate.entries.iter_mut().find(|e| e.id == id) {
             entry.name = entry_name;
             entry.updated_at = now.clone();
             entry.last_attempt_at = now;
@@ -511,7 +602,7 @@ impl SubscriptionManager {
             entry.total_nodes = cleaned.total_proxies as u32;
             entry.url.clear();
         } else {
-            self.store.entries.push(StoredSubscription {
+            candidate.entries.push(StoredSubscription {
                 id: id.clone(),
                 name: entry_name,
                 url: String::new(),
@@ -521,15 +612,29 @@ impl SubscriptionManager {
                 last_attempt_at: now,
                 last_error: String::new(),
                 last_success_unix: now_unix(),
+                last_auto_attempt_unix: 0,
+                auto_failures: 0,
                 skipped_nodes: cleaned.skipped_count(),
                 total_nodes: cleaned.total_proxies as u32,
                 usage: SubscriptionUsage::default(),
             });
         }
-        self.store.active_id = id;
-        self.last_notice = skipped_notice(cleaned.skipped_count(), cleaned.total_proxies as u32);
-        self.last_notice_error = false;
-        save_store(&self.paths.home, &self.store)
+        candidate.active_id = id.clone();
+        let notice = skipped_notice(cleaned.skipped_count(), cleaned.total_proxies as u32);
+        if let Err(err) = save_store(&self.paths.home, &candidate) {
+            match previous_saved {
+                Some(bytes) => {
+                    let _ = write_saved(&self.paths.home, &id, &String::from_utf8_lossy(&bytes));
+                }
+                None => {
+                    let _ = fs::remove_file(&saved);
+                }
+            }
+            return Err(err);
+        }
+        self.store = candidate;
+        self.publish_notice(notice, false);
+        Ok(())
     }
 
     /// Cleans and validates a locally generated self-built node profile. DNS
@@ -575,15 +680,18 @@ impl SubscriptionManager {
                 last_attempt_at: now,
                 last_error: String::new(),
                 last_success_unix: now_unix(),
+                last_auto_attempt_unix: 0,
+                auto_failures: 0,
                 skipped_nodes: cleaned.skipped_count(),
                 total_nodes: cleaned.total_proxies as u32,
                 usage: SubscriptionUsage::default(),
             });
         }
         self.store.active_id = id;
-        self.last_notice = skipped_notice(cleaned.skipped_count(), cleaned.total_proxies as u32);
-        self.last_notice_error = false;
-        save_store(&self.paths.home, &self.store)
+        let notice = skipped_notice(cleaned.skipped_count(), cleaned.total_proxies as u32);
+        save_store(&self.paths.home, &self.store)?;
+        self.publish_notice(notice, false);
+        Ok(())
     }
 
     /// Ensures the active subscription is still backed by its last-good saved
@@ -766,6 +874,8 @@ fn recovered_saved_entry(home: &Path, id: &str) -> StoredSubscription {
         last_attempt_at: updated_at,
         last_error: String::new(),
         last_success_unix: updated_unix,
+        last_auto_attempt_unix: 0,
+        auto_failures: 0,
         skipped_nodes: 0,
         total_nodes,
         usage: SubscriptionUsage::default(),
@@ -1160,13 +1270,187 @@ fn fetch_subscription_policy(
         )
         .to_string());
     }
-    let raw = String::from_utf8_lossy(&response.body);
-    let cleaned = clean_subscription(&raw)?;
+    let raw = decode_text_bytes(&response.body).map_err(subscription_decode_error)?;
+    let cleaned = clean_remote_subscription(&raw)?;
     let usage = response
         .header("subscription-userinfo")
         .map(parse_userinfo)
         .unwrap_or_default();
     Ok(FetchedSubscription { cleaned, usage })
+}
+
+fn subscription_decode_error(err: TextDecodeError) -> String {
+    match err {
+        TextDecodeError::InvalidUtf8 => weir_text!(
+            "订阅内容不是有效的 UTF-8 文本；已保留上一份可用配置",
+            "Subscription content is not valid UTF-8 text; the last-good profile was kept"
+        )
+        .to_string(),
+        TextDecodeError::InvalidUtf16 => weir_text!(
+            "订阅内容不是有效的 UTF-16 文本；已保留上一份可用配置",
+            "Subscription content is not valid UTF-16 text; the last-good profile was kept"
+        )
+        .to_string(),
+    }
+}
+
+fn base64_symbol(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Controlled Base64 decoder for remote subscriptions: standard and URL-safe
+/// alphabets, ASCII whitespace ignored, optional padding, 4 MiB decoded cap
+/// and strict rejection of any other byte.
+fn decode_subscription_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut symbols = 0usize;
+    let mut padding = false;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding = true;
+            continue;
+        }
+        if padding {
+            return None;
+        }
+        let value = u32::from(base64_symbol(byte)?);
+        symbols += 1;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if out.len() >= SUBSCRIPTION_MAX_BYTES {
+                return None;
+            }
+            out.push(((buffer >> bits) & 0xFF) as u8);
+            if bits == 0 {
+                buffer = 0;
+            } else {
+                buffer &= (1 << bits) - 1;
+            }
+        }
+    }
+    if symbols == 0 || symbols % 4 == 1 {
+        return None;
+    }
+    if bits > 0 && (buffer & ((1 << bits) - 1)) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_yaml_mapping_text(raw: &str) -> bool {
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    matches!(
+        serde_yaml::from_str::<YamlValue>(stripped),
+        Ok(YamlValue::Mapping(_))
+    )
+}
+
+fn singbox_subscription_error() -> String {
+    weir_text!(
+        "订阅内容是 Sing-box JSON 配置，暂不支持；请转换为 Clash/mihomo YAML 后再导入；已保留上一份可用配置",
+        "Subscription content is a Sing-box JSON profile, which is not supported; convert it to Clash/mihomo YAML before importing; the last-good profile was kept"
+    )
+    .to_string()
+}
+
+fn decoded_base64_unsupported_error() -> String {
+    weir_text!(
+        "订阅 Base64 解码后的内容无法识别（仅支持节点 URI 列表或 Clash YAML）；已保留上一份可用配置",
+        "Decoded subscription Base64 content is not recognized (only node URI lists or Clash YAML are supported); the last-good profile was kept"
+    )
+    .to_string()
+}
+
+/// Cleans a remote subscription payload: valid Clash YAML mappings go straight
+/// to the security cleaner; otherwise a bounded Base64 payload is decoded and
+/// converted from supported URI lists through the shared local parser.
+fn clean_remote_subscription(raw: &str) -> Result<CleanOutcome, String> {
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if stripped.trim().is_empty() {
+        return Err(weir_text!(
+            "订阅内容为空；已保留上一份可用配置",
+            "Subscription response was empty; the last-good profile was kept"
+        )
+        .to_string());
+    }
+    if looks_like_singbox_json(stripped) {
+        return Err(singbox_subscription_error());
+    }
+    if looks_like_clash_yaml(stripped) {
+        return clean_subscription(stripped);
+    }
+    // Only parse generic YAML mappings after the bounded alias/quote precheck
+    // so malformed input cannot trigger an unchecked YAML parser pass.
+    if yaml_precheck(stripped).is_ok() && is_yaml_mapping_text(stripped) {
+        return clean_subscription(stripped);
+    }
+    let Some(decoded_bytes) = decode_subscription_base64(stripped) else {
+        return Err(weir_text!(
+            "订阅内容既不是有效的 Clash YAML，也不是受支持的 Base64 节点列表；已保留上一份可用配置",
+            "Subscription content is neither valid Clash YAML nor a supported Base64 node list; the last-good profile was kept"
+        )
+        .to_string());
+    };
+    if decoded_bytes.len() > SUBSCRIPTION_MAX_BYTES {
+        return Err(weir_text!(
+            "订阅内容超过 4 MiB 上限；已保留上一份可用配置",
+            "Subscription response exceeded the 4 MiB limit; the last-good profile was kept"
+        )
+        .to_string());
+    }
+    let decoded = match String::from_utf8(decoded_bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return Err(weir_text!(
+                "订阅 Base64 解码后的内容不是有效文本；已保留上一份可用配置",
+                "Decoded subscription Base64 content is not valid text; the last-good profile was kept"
+            )
+            .to_string());
+        }
+    };
+    let decoded = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+    let decoded_trimmed = decoded.trim();
+    if decoded_trimmed.is_empty() {
+        return Err(decoded_base64_unsupported_error());
+    }
+    if looks_like_singbox_json(decoded_trimmed) {
+        return Err(singbox_subscription_error());
+    }
+    match parse_node_list(decoded_trimmed) {
+        Ok(nodes) if !nodes.is_empty() => {
+            let yaml = render_clash_profile(&nodes);
+            return clean_subscription(&yaml);
+        }
+        Ok(_) => {}
+        Err(LocalImportError::Unsupported) => {}
+        Err(err) => {
+            return Err(format!(
+                weir_text!(
+                    "订阅 Base64 解码后的节点列表无法解析：{}；已保留上一份可用配置",
+                    "Decoded subscription Base64 node list could not be parsed: {}; the last-good profile was kept"
+                ),
+                err.message()
+            ));
+        }
+    }
+    if looks_like_clash_yaml(decoded_trimmed) {
+        return clean_subscription(decoded_trimmed);
+    }
+    Err(decoded_base64_unsupported_error())
 }
 
 const SUPPORTED_TYPES: &[&str] = &[
@@ -1707,6 +1991,71 @@ pub fn clean_local_import(raw: &str) -> Result<CleanOutcome, String> {
     clean_subscription_with(raw, CleanMode::LocalImport)
 }
 
+/// Cleans each policy group's `use` list against the validated
+/// `proxy-providers` map so dangling or unsafe provider references are
+/// removed while valid provider-backed groups keep working.
+fn sanitize_group_provider_uses(
+    root: &mut serde_yaml::Mapping,
+    proxy_providers: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(groups) = root
+        .get_mut(yaml_key("proxy-groups"))
+        .and_then(YamlValue::as_sequence_mut)
+    else {
+        return;
+    };
+    for group in groups.iter_mut() {
+        let Some(map) = group.as_mapping_mut() else {
+            continue;
+        };
+        let Some(raw_use) = map.get(yaml_key("use")).cloned() else {
+            continue;
+        };
+        match raw_use {
+            YamlValue::Sequence(items) => {
+                let before = items.len();
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                let mut kept: Vec<YamlValue> = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(name) = item.as_str().map(str::trim) else {
+                        continue;
+                    };
+                    if proxy_providers.contains(name) && seen.insert(name.to_string()) {
+                        kept.push(YamlValue::String(name.to_string()));
+                    }
+                }
+                if kept.len() != before {
+                    warnings.push(
+                        "removed dangling proxy-provider references from proxy-group `use`"
+                            .to_string(),
+                    );
+                }
+                if kept.is_empty() {
+                    map.remove(yaml_key("use"));
+                } else {
+                    map.insert(yaml_key("use"), YamlValue::Sequence(kept));
+                }
+            }
+            _ => {
+                map.remove(yaml_key("use"));
+                warnings.push("removed non-list proxy-group `use` references".to_string());
+            }
+        }
+    }
+}
+
+fn group_has_provider_use(map: &serde_yaml::Mapping, proxy_providers: &BTreeSet<String>) -> bool {
+    map.get(yaml_key("use"))
+        .and_then(YamlValue::as_sequence)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(YamlValue::as_str)
+                .any(|name| proxy_providers.contains(name.trim()))
+        })
+}
+
 fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, String> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     yaml_precheck(raw)?;
@@ -1734,50 +2083,73 @@ fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, S
         .to_string());
     };
     strip_remote_top_level(root, &mut warnings, mode);
-    let Some(proxies_value) = root.get_mut(yaml_key("proxies")) else {
+    let proxy_providers: BTreeSet<String> = root
+        .get(yaml_key("proxy-providers"))
+        .and_then(YamlValue::as_mapping)
+        .map(|providers| {
+            providers
+                .keys()
+                .filter_map(YamlValue::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    sanitize_group_provider_uses(root, &proxy_providers, &mut warnings);
+    let mut kept: Vec<YamlValue> = Vec::new();
+    let mut valid_names: BTreeSet<String> = BTreeSet::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut total_proxies = 0usize;
+    if root
+        .get(yaml_key("proxies"))
+        .is_some_and(YamlValue::is_null)
+        && !proxy_providers.is_empty()
+    {
+        // Provider-only profiles sometimes keep an empty `proxies:` scalar.
+        root.remove(yaml_key("proxies"));
+    }
+    if let Some(proxies_value) = root.get_mut(yaml_key("proxies")) {
+        let Some(proxies) = proxies_value.as_sequence_mut() else {
+            return Err(weir_text!(
+                "订阅的 proxies 必须是列表",
+                "Subscription `proxies` must be a list"
+            )
+            .to_string());
+        };
+        kept.reserve(proxies.len());
+        for (index, proxy) in proxies.iter().enumerate() {
+            match inspect_proxy(proxy, index) {
+                Ok(name) => {
+                    if valid_names.insert(name.clone()) {
+                        kept.push(proxy.clone());
+                    } else {
+                        skipped.push(name);
+                    }
+                }
+                Err(name) => skipped.push(name),
+            }
+        }
+        if kept.is_empty() && proxy_providers.is_empty() {
+            return Err(weir_text!(
+                "订阅中没有可用的代理节点；已保留上一份可用配置",
+                "Subscription contains no usable proxy nodes; the last-good profile was kept"
+            )
+            .to_string());
+        }
+        kept.sort_by_key(|proxy| {
+            proxy
+                .as_mapping()
+                .and_then(|map| map_str(map, "name"))
+                .is_some_and(is_informational_node)
+        });
+        total_proxies = kept.len();
+        *proxies = kept;
+    } else if proxy_providers.is_empty() {
         return Err(weir_text!(
             "订阅缺少 proxies 节点列表",
             "Subscription has no `proxies` list"
         )
         .to_string());
-    };
-    let Some(proxies) = proxies_value.as_sequence_mut() else {
-        return Err(weir_text!(
-            "订阅的 proxies 必须是列表",
-            "Subscription `proxies` must be a list"
-        )
-        .to_string());
-    };
-    let mut kept: Vec<YamlValue> = Vec::with_capacity(proxies.len());
-    let mut valid_names: BTreeSet<String> = BTreeSet::new();
-    let mut skipped: Vec<String> = Vec::new();
-    for (index, proxy) in proxies.iter().enumerate() {
-        match inspect_proxy(proxy, index) {
-            Ok(name) => {
-                if valid_names.insert(name.clone()) {
-                    kept.push(proxy.clone());
-                } else {
-                    skipped.push(name);
-                }
-            }
-            Err(name) => skipped.push(name),
-        }
     }
-    if kept.is_empty() {
-        return Err(weir_text!(
-            "订阅中没有可用的代理节点；已保留上一份可用配置",
-            "Subscription contains no usable proxy nodes; the last-good profile was kept"
-        )
-        .to_string());
-    }
-    kept.sort_by_key(|proxy| {
-        proxy
-            .as_mapping()
-            .and_then(|map| map_str(map, "name"))
-            .is_some_and(is_informational_node)
-    });
-    let total_proxies = kept.len();
-    *proxies = kept;
     let mut group_names: BTreeSet<String> = BTreeSet::new();
     if let Some(groups) = root
         .get(yaml_key("proxy-groups"))
@@ -1814,11 +2186,12 @@ fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, S
             let Some(name) = map_str(map, "name") else {
                 continue;
             };
+            let uses_providers = group_has_provider_use(map, &proxy_providers);
             let list = map
                 .get(yaml_key("proxies"))
                 .and_then(YamlValue::as_sequence);
             let empty = list.is_none_or(|items| items.is_empty());
-            let mut has_non_group = empty;
+            let mut has_non_group = empty || uses_providers;
             let mut member_groups: BTreeMap<String, usize> = BTreeMap::new();
             if let Some(items) = list {
                 for member in items {
@@ -1829,6 +2202,10 @@ fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, S
                         has_non_group = true;
                     } else if group_names.contains(member) {
                         *member_groups.entry(member.to_string()).or_insert(0) += 1;
+                    } else if uses_providers && !member.trim().is_empty() {
+                        // Provider-backed members are resolved at runtime; keep
+                        // them and treat the group as anchored.
+                        has_non_group = true;
                     }
                 }
             }
@@ -1896,6 +2273,7 @@ fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, S
             let Some(map) = group.as_mapping_mut() else {
                 continue;
             };
+            let uses_providers = group_has_provider_use(map, &proxy_providers);
             let Some(list) = map
                 .get_mut(yaml_key("proxies"))
                 .and_then(YamlValue::as_sequence_mut)
@@ -1909,7 +2287,10 @@ fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, S
                 };
                 let allowed = valid_names.contains(member)
                     || builtin(member)
-                    || (group_names.contains(member) && !dropped_groups.contains(member));
+                    || (group_names.contains(member) && !dropped_groups.contains(member))
+                    || (uses_providers
+                        && !group_names.contains(member)
+                        && !member.trim().is_empty());
                 allowed && unique_members.insert(member.to_string())
             });
             list.sort_by_key(|member| member.as_str().is_some_and(is_informational_node));
@@ -1965,8 +2346,226 @@ pub fn usage_json(usage: &SubscriptionUsage) -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+
+    const MOCK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+    const MOCK_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
+    const MOCK_PEER_CLOSE_WAIT: Duration = Duration::from_millis(200);
+    const MOCK_LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(5);
+    const MAX_MOCK_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_MOCK_BODY_BYTES: usize = 1024 * 1024;
+
+    struct MockServerHandle {
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<String>>,
+    }
+
+    impl MockServerHandle {
+        fn join(mut self) -> std::thread::Result<String> {
+            self.stop.store(true, Ordering::SeqCst);
+            match self.handle.take() {
+                Some(handle) => handle.join(),
+                None => Ok(String::new()),
+            }
+        }
+    }
+
+    impl Drop for MockServerHandle {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn configure_mock_stream(stream: &TcpStream) -> io::Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(MOCK_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(MOCK_IO_TIMEOUT))?;
+        Ok(())
+    }
+
+    fn accept_mock_stream(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
+        let deadline = Instant::now() + MOCK_ACCEPT_TIMEOUT;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(MOCK_LISTENER_POLL_INTERVAL);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn spawn_mock_connection<F>(handler: F) -> (u16, MockServerHandle)
+    where
+        F: FnOnce(&mut TcpStream) -> String + Send + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock subscription server");
+        let port = listener
+            .local_addr()
+            .expect("mock subscription address")
+            .port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking mock subscription listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let Some(mut stream) = accept_mock_stream(&listener, &thread_stop) else {
+                return String::new();
+            };
+            configure_mock_stream(&stream).expect("configure mock subscription stream");
+            handler(&mut stream)
+        });
+        (
+            port,
+            MockServerHandle {
+                stop,
+                handle: Some(handle),
+            },
+        )
+    }
+
+    fn read_mock_request(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+            if request.len() >= MAX_MOCK_HEADER_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "mock request headers exceed limit",
+                ));
+            }
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "mock request closed before headers completed",
+                ));
+            }
+            request.extend_from_slice(&chunk[..read]);
+            if request.len() > MAX_MOCK_HEADER_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "mock request headers exceed limit",
+                ));
+            }
+        };
+        let content_length = parse_mock_content_length(&request[..header_end])?;
+        let received_body = request.len() - header_end;
+        if received_body > content_length {
+            request.truncate(header_end + content_length);
+        }
+        let mut remaining = content_length.saturating_sub(received_body);
+        while remaining > 0 {
+            let limit = remaining.min(chunk.len());
+            let read = stream.read(&mut chunk[..limit])?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "mock request closed before body completed",
+                ));
+            }
+            request.extend_from_slice(&chunk[..read]);
+            remaining -= read;
+        }
+        Ok(request)
+    }
+
+    fn parse_mock_content_length(head: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(head);
+        let mut content_length = 0usize;
+        for line in text.split("\r\n").skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if !name.trim().eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            let length = value.trim().parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid mock request Content-Length",
+                )
+            })?;
+            if length > MAX_MOCK_BODY_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "mock request body exceeds limit",
+                ));
+            }
+            content_length = length;
+        }
+        Ok(content_length)
+    }
+
+    fn drain_mock_peer(stream: &mut TcpStream) {
+        let deadline = Instant::now() + MOCK_PEER_CLOSE_WAIT;
+        let mut drain = [0u8; 64];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
+            match stream.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn write_mock_response(
+        stream: &mut TcpStream,
+        status_line: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> io::Result<()> {
+        let mut head = format!("HTTP/1.1 {status_line}\r\n");
+        for (name, value) in extra_headers {
+            if name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("content-length")
+            {
+                continue;
+            }
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        let write_result = stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(body));
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+        drain_mock_peer(stream);
+        write_result
+    }
 
     #[test]
     fn parses_subscription_userinfo_header() {
@@ -2052,24 +2651,25 @@ rules:
 
     #[test]
     fn fetch_uses_clash_compatible_ua_and_keeps_userinfo() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 4096];
-            let n = stream.read(&mut request).unwrap();
-            let text = String::from_utf8_lossy(&request[..n]).to_string();
+        let body = "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n  - { name: bad, type: ss, server: a.test, port: 99999 }\n";
+        let (port, handle) = spawn_mock_connection(move |stream| {
+            let request = read_mock_request(stream).expect("read subscription request");
+            let text = String::from_utf8_lossy(&request).to_string();
             assert!(
                 text.to_ascii_lowercase().contains("user-agent: clash.meta"),
                 "request must send the Clash-compatible User-Agent"
             );
-            let body = "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n  - { name: bad, type: ss, server: a.test, port: 99999 }\n";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSubscription-Userinfo: upload=1; download=2; total=10; expire=2000000000\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
+            write_mock_response(
+                stream,
+                "200 OK",
+                &[(
+                    "Subscription-Userinfo",
+                    "upload=1; download=2; total=10; expire=2000000000",
+                )],
+                body.as_bytes(),
+            )
+            .expect("write subscription response");
+            text
         });
         let url = format!("http://127.0.0.1:{port}/sub?token=local-secret");
         register_redacted_url(&url);
@@ -2083,15 +2683,10 @@ rules:
 
     #[test]
     fn fetch_failure_keeps_previous_store_without_error_url() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 2048];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
-                .unwrap();
+        let (port, handle) = spawn_mock_connection(|stream| {
+            let _request = read_mock_request(stream).expect("read subscription request");
+            write_mock_response(stream, "503 Unavailable", &[], b"").expect("write 503 response");
+            String::new()
         });
         let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
         let err = fetch_subscription_for_test(&url, None).unwrap_err();
@@ -2142,46 +2737,31 @@ rules:
             "fakeip-proxy.example.test",
             &["198.18.0.10".parse().unwrap()],
         );
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let proxy_port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 1024];
-            while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                let n = stream.read(&mut chunk).unwrap();
-                assert!(n > 0, "proxy connection closed before CONNECT headers");
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            let connect = String::from_utf8_lossy(&buf);
+        let (proxy_port, handle) = spawn_mock_connection(|stream| {
+            let connect_request =
+                read_mock_request(stream).expect("proxy connection closed before CONNECT headers");
+            let connect = String::from_utf8_lossy(&connect_request).to_string();
             assert!(
                 connect.starts_with("CONNECT fakeip-proxy.example.test:80 "),
-                "{connect}"
+                "CONNECT request must use the tunnel authority form"
             );
+            // A 2xx CONNECT response must not carry Content-Length and must keep
+            // the tunnel open for the tunneled GET request below.
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .unwrap();
-            buf.clear();
-            while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                let n = stream.read(&mut chunk).unwrap();
-                assert!(n > 0, "proxy connection closed before GET headers");
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            let request = String::from_utf8_lossy(&buf);
+                .expect("write CONNECT response");
+            stream.flush().expect("flush CONNECT response");
+            let get_request =
+                read_mock_request(stream).expect("proxy connection closed before GET headers");
+            let request = String::from_utf8_lossy(&get_request).to_string();
             assert!(
                 request.starts_with("GET http://fakeip-proxy.example.test/sub "),
-                "{request}"
+                "tunneled request must preserve the absolute subscription URL"
             );
             let body = "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
+            write_mock_response(stream, "200 OK", &[], body.as_bytes())
+                .expect("write proxied subscription response");
+            String::new()
         });
         let proxy = format!("http://127.0.0.1:{proxy_port}");
         let fetched = fetch_subscription("http://fakeip-proxy.example.test/sub", Some(&proxy))
@@ -2236,18 +2816,20 @@ rules:
             "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n",
         )
         .unwrap();
-        manager.commit_success(
-            &job,
-            FetchedSubscription {
-                cleaned,
-                usage: SubscriptionUsage {
-                    upload: 5,
-                    download: 7,
-                    total: 100,
-                    expire: 2000000000,
+        manager
+            .commit_success(
+                &job,
+                FetchedSubscription {
+                    cleaned,
+                    usage: SubscriptionUsage {
+                        upload: 5,
+                        download: 7,
+                        total: 100,
+                        expire: 2000000000,
+                    },
                 },
-            },
-        );
+            )
+            .unwrap();
         assert!(saved_path(&paths.home, "abc123").is_file());
         let snapshot = manager.snapshot();
         assert_eq!(snapshot.entries.len(), 1);
@@ -2547,13 +3129,15 @@ proxies:
             "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
         )
         .unwrap();
-        manager.commit_success(
-            &job,
-            FetchedSubscription {
-                cleaned,
-                usage: SubscriptionUsage::default(),
-            },
-        );
+        manager
+            .commit_success(
+                &job,
+                FetchedSubscription {
+                    cleaned,
+                    usage: SubscriptionUsage::default(),
+                },
+            )
+            .unwrap();
         let saved = saved_path(&paths.home, "acl123");
         assert!(saved.is_file());
         assert!(!saved.with_extension("yaml.tmp").exists());
@@ -3082,6 +3666,507 @@ rules:
         assert_eq!(snapshot.entries[0].total_nodes, 4);
         let saved = fs::read_to_string(saved_path(&paths.home, &snapshot.entries[0].id)).unwrap();
         assert!(!saved.starts_with('\u{feff}'));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn base64_encode(input: &str) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = input.as_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                chunk.get(1).copied().unwrap_or(0),
+                chunk.get(2).copied().unwrap_or(0),
+            ];
+            out.push(TABLE[(b[0] >> 2) as usize] as char);
+            out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b[2] & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn serve_once(status_line: &'static str, body: Vec<u8>) -> (u16, MockServerHandle) {
+        spawn_mock_connection(move |stream| {
+            let request = read_mock_request(stream).expect("read subscription request");
+            write_mock_response(stream, status_line, &[], &body).expect("write mock response");
+            String::from_utf8_lossy(&request).to_string()
+        })
+    }
+
+    #[test]
+    fn provider_only_subscription_is_cleaned_and_keeps_use_groups_and_rules() {
+        let raw = r#"
+proxy-providers:
+  airport:
+    type: http
+    url: https://providers.example.test/nodes.yaml
+    path: providers/airport.yaml
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [airport]
+  - name: AUTO
+    type: url-test
+    use: [airport]
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - DOMAIN-SUFFIX,example.test,PROXY
+  - MATCH,AUTO
+"#;
+        let cleaned = clean_subscription(raw).expect("provider-only subscription cleaned");
+        assert_eq!(cleaned.total_proxies, 0);
+        assert_eq!(cleaned.skipped_count(), 0);
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let providers = root
+            .get(yaml_key("proxy-providers"))
+            .and_then(YamlValue::as_mapping)
+            .expect("proxy-providers preserved");
+        assert!(providers.contains_key(yaml_key("airport")));
+        let groups = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .expect("proxy-groups preserved");
+        assert_eq!(groups.len(), 2);
+        let first = groups[0].as_mapping().unwrap();
+        let uses: Vec<&str> = first
+            .get(yaml_key("use"))
+            .and_then(YamlValue::as_sequence)
+            .expect("use preserved")
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(uses, vec!["airport"]);
+        let rules = root
+            .get(yaml_key("rules"))
+            .and_then(YamlValue::as_sequence)
+            .expect("rules preserved");
+        assert_eq!(rules.len(), 2);
+
+        let empty_list = format!("proxies: []\n{raw}");
+        let cleaned = clean_subscription(&empty_list).expect("empty proxies with provider");
+        assert_eq!(cleaned.total_proxies, 0);
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        assert_eq!(
+            root.get(yaml_key("proxies"))
+                .and_then(YamlValue::as_sequence)
+                .map(|items| items.len()),
+            Some(0)
+        );
+
+        let null_list = format!("proxies:\n{raw}");
+        let cleaned = clean_subscription(&null_list).expect("null proxies with provider");
+        assert_eq!(cleaned.total_proxies, 0);
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        assert!(root.get(yaml_key("proxy-providers")).is_some());
+    }
+
+    #[test]
+    fn mixed_inline_and_provider_config_preserves_provider_members_use_and_rules() {
+        let raw = r#"
+proxies:
+  - { name: "Inline A", type: trojan, server: a.example.test, port: 443, password: p }
+  - { name: "Inline Bad", type: ss, server: b.example.test, port: 99999 }
+proxy-providers:
+  airport:
+    type: http
+    url: https://providers.example.test/nodes.yaml
+  local:
+    type: http
+    url: http://127.0.0.1/private.yaml
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [airport, ghost]
+    proxies: ["Inline A", "Provider Node X", "DIRECT", "Provider Node X"]
+  - name: DEAD
+    type: select
+    proxies: ["Inline Bad"]
+rules:
+  - "DOMAIN-SUFFIX,example.test,PROXY"
+  - "MATCH,DEAD"
+"#;
+        let cleaned = clean_subscription(raw).expect("mixed provider config cleaned");
+        assert_eq!(cleaned.total_proxies, 1, "only inline nodes count");
+        assert_eq!(cleaned.skipped_count(), 1);
+        assert!(
+            cleaned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("proxy-providers"))
+        );
+        assert!(
+            cleaned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("`use`"))
+        );
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let providers = root
+            .get(yaml_key("proxy-providers"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert!(providers.contains_key(yaml_key("airport")));
+        assert!(!providers.contains_key(yaml_key("local")));
+        let groups = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap();
+        assert_eq!(groups.len(), 1);
+        let group = groups[0].as_mapping().unwrap();
+        let uses: Vec<&str> = group
+            .get(yaml_key("use"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(uses, vec!["airport"]);
+        let members: Vec<&str> = group
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(members, vec!["Inline A", "Provider Node X", "DIRECT"]);
+        let rules: Vec<&str> = root
+            .get(yaml_key("rules"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(rules, vec!["DOMAIN-SUFFIX,example.test,PROXY"]);
+    }
+
+    #[test]
+    fn provider_only_without_valid_providers_is_rejected() {
+        let private_and_file = r#"
+proxy-providers:
+  local:
+    type: http
+    url: http://127.0.0.1/private.yaml
+  file:
+    type: file
+    url: https://providers.example.test/x.yaml
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [local, file]
+rules:
+  - MATCH,PROXY
+"#;
+        assert!(clean_subscription(private_and_file).is_err());
+        assert!(clean_subscription("proxies: []\n").is_err());
+        let dangling_use = r#"
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [ghost]
+rules:
+  - MATCH,PROXY
+"#;
+        assert!(clean_subscription(dangling_use).is_err());
+    }
+
+    #[test]
+    fn remote_provider_only_yaml_and_singbox_json_are_handled() {
+        let provider_yaml = r#"proxy-providers:
+  airport:
+    type: http
+    url: https://providers.example.test/nodes.yaml
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [airport]
+rules:
+  - MATCH,PROXY
+"#;
+        let (port, handle) = serve_once("200 OK", provider_yaml.as_bytes().to_vec());
+        let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
+        register_redacted_url(&url);
+        let fetched =
+            fetch_subscription_for_test(&url, None).expect("provider-only subscription imported");
+        handle.join().expect("mock server");
+        assert_eq!(fetched.cleaned.total_proxies, 0);
+        let doc: YamlValue = serde_yaml::from_str(&fetched.cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        assert!(root.get(yaml_key("proxy-providers")).is_some());
+        let groups = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap();
+        assert!(
+            groups[0]
+                .as_mapping()
+                .and_then(|map| map.get(yaml_key("use")))
+                .and_then(YamlValue::as_sequence)
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("airport")))
+        );
+
+        let singbox = r#"{"inbounds":[{"type":"mixed","tag":"mixed"}],"outbounds":[{"type":"vless","tag":"proxy","server":"a.example.test","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}],"route":{"rules":[]}}"#;
+        let (port, handle) = serve_once("200 OK", singbox.as_bytes().to_vec());
+        let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
+        register_redacted_url(&url);
+        let err = fetch_subscription_for_test(&url, None).unwrap_err();
+        handle.join().expect("mock server");
+        assert!(err.contains("Sing-box"));
+        assert!(err.contains(weir_contract::weir_text!("上一份可用配置", "last-good")));
+        assert!(!err.contains("a.example.test"));
+        assert!(!err.contains("must-not-leak"));
+    }
+
+    #[test]
+    fn base64_decoder_accepts_standard_url_safe_whitespace_and_rejects_bad_input() {
+        assert_eq!(
+            decode_subscription_base64("dHJvamFu").unwrap(),
+            b"trojan".to_vec()
+        );
+        assert_eq!(
+            decode_subscription_base64("dHJv\namFu\r\n").unwrap(),
+            b"trojan".to_vec()
+        );
+        assert_eq!(decode_subscription_base64("Pz8/").unwrap(), b"???".to_vec());
+        assert_eq!(decode_subscription_base64("Pz8_").unwrap(), b"???".to_vec());
+        for bad in ["", "A", "====", "Pz8_*", "Pz8_=A", "AB"] {
+            assert!(
+                decode_subscription_base64(bad).is_none(),
+                "invalid base64 must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_base64_subscription_decodes_standard_whitespace_payload() {
+        let payload = "trojan://secret-pass@a.example.test:443#Tokyo%2001\nvless://11111111-2222-3333-4444-555555555555@b.example.test:443#Osaka";
+        let encoded = base64_encode(payload);
+        let wrapped = encoded
+            .as_bytes()
+            .chunks(24)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n\t ");
+        let (port, handle) = serve_once("200 OK", wrapped.into_bytes());
+        let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
+        register_redacted_url(&url);
+        let fetched =
+            fetch_subscription_for_test(&url, None).expect("base64 subscription imported");
+        let request = handle.join().expect("mock server");
+        assert!(request.starts_with("GET /sub"));
+        assert_eq!(fetched.cleaned.total_proxies, 2);
+        assert_eq!(fetched.cleaned.skipped_count(), 0);
+        let doc: YamlValue = serde_yaml::from_str(&fetched.cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let names: Vec<&str> = root
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(|proxy| proxy.as_mapping().and_then(|map| map_str(map, "name")))
+            .collect();
+        assert_eq!(names, vec!["Tokyo 01", "Osaka"]);
+        let groups = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap();
+        assert_eq!(
+            groups[0].as_mapping().and_then(|map| map_str(map, "name")),
+            Some("PROXY")
+        );
+    }
+
+    #[test]
+    fn remote_url_safe_base64_subscription_decodes_node_list() {
+        let payload = "trojan://pass@a.example.test:443#\u{07ff}\u{07ff}\u{07ff}";
+        let standard = base64_encode(payload);
+        let url_safe = standard.replace('+', "-").replace('/', "_");
+        assert!(
+            url_safe.contains('_') || url_safe.contains('-'),
+            "fixture must exercise URL-safe alphabet characters"
+        );
+        let wrapped = url_safe
+            .as_bytes()
+            .chunks(10)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n ");
+        let (port, handle) = serve_once("200 OK", wrapped.into_bytes());
+        let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
+        register_redacted_url(&url);
+        let fetched = fetch_subscription_for_test(&url, None).expect("url-safe base64 imported");
+        handle.join().expect("mock server");
+        assert_eq!(fetched.cleaned.total_proxies, 1);
+        let doc: YamlValue = serde_yaml::from_str(&fetched.cleaned.yaml).unwrap();
+        let proxy = doc
+            .as_mapping()
+            .unwrap()
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .and_then(|items| items.first())
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert_eq!(map_str(proxy, "type"), Some("trojan"));
+    }
+
+    #[test]
+    fn remote_base64_malformed_and_unsupported_return_bilingual_errors_without_leaks() {
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (b"%%% not base64 or yaml %%%".to_vec(), "Base64"),
+            (
+                base64_encode("hello world not a node list").into_bytes(),
+                "Base64",
+            ),
+            (vec![0xff, 0x00, 0xfe], "UTF-8"),
+            (vec![0xff, 0xfe, 0x00], "UTF-16"),
+        ];
+        for (body, needle) in cases {
+            let (port, handle) = serve_once("200 OK", body);
+            let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
+            register_redacted_url(&url);
+            let err = fetch_subscription_for_test(&url, None).unwrap_err();
+            handle.join().expect("mock server");
+            assert!(err.contains(needle), "error must mention {needle}: {err}");
+            if needle == "Base64" {
+                assert!(err.contains("YAML"), "error must mention YAML: {err}");
+            }
+            assert!(
+                err.contains(weir_contract::weir_text!("上一份可用配置", "last-good")),
+                "error must mention last-good retention"
+            );
+            assert!(!err.contains("must-not-leak"));
+            assert!(!err.contains("127.0.0.1"));
+        }
+        let malformed_nodes =
+            base64_encode("trojan://secret-pass@a.example.test:443#Ok\nnot-a-node");
+        let (port, handle) = serve_once("200 OK", malformed_nodes.into_bytes());
+        let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
+        register_redacted_url(&url);
+        let err = fetch_subscription_for_test(&url, None).unwrap_err();
+        handle.join().expect("mock server");
+        assert!(err.contains("Base64"));
+        assert!(
+            err.contains('2'),
+            "line number must survive decoded parsing"
+        );
+        assert!(!err.contains("secret-pass"));
+        assert!(!err.contains("must-not-leak"));
+    }
+
+    #[test]
+    fn base64_decoded_growth_beyond_limit_is_rejected() {
+        let huge = "A".repeat(((SUBSCRIPTION_MAX_BYTES / 3) + 4) * 4);
+        assert!(decode_subscription_base64(&huge).is_none());
+    }
+
+    #[test]
+    fn auto_refresh_backoff_escalates_and_resets_after_success() {
+        let now = 1_000_000u64;
+        let mut entry = StoredSubscription {
+            auto_update: true,
+            last_success_unix: now.saturating_sub(AUTO_UPDATE_INTERVAL_SECS + 1),
+            ..StoredSubscription::default()
+        };
+        assert!(auto_refresh_due(&entry, now));
+        entry.last_auto_attempt_unix = now - 299;
+        entry.auto_failures = 1;
+        assert!(!auto_refresh_due(&entry, now));
+        entry.last_auto_attempt_unix = now - 300;
+        assert!(auto_refresh_due(&entry, now));
+        entry.auto_failures = 2;
+        entry.last_auto_attempt_unix = now - 899;
+        assert!(!auto_refresh_due(&entry, now));
+        entry.last_auto_attempt_unix = now - 900;
+        assert!(auto_refresh_due(&entry, now));
+        entry.auto_failures = 3;
+        entry.last_auto_attempt_unix = now - 3600;
+        assert!(auto_refresh_due(&entry, now));
+        entry.auto_failures = 4;
+        entry.last_auto_attempt_unix = now - 21_599;
+        assert!(!auto_refresh_due(&entry, now));
+        entry.last_auto_attempt_unix = now - 21_600;
+        assert!(auto_refresh_due(&entry, now));
+        entry.auto_failures = 99;
+        entry.last_auto_attempt_unix = now - 21_600;
+        assert!(auto_refresh_due(&entry, now));
+        entry.last_success_unix = now - 60;
+        assert!(!auto_refresh_due(&entry, now));
+        entry.auto_update = false;
+        assert!(!auto_refresh_due(&entry, now));
+    }
+
+    #[test]
+    fn persistence_failure_rolls_back_saved_profile_and_keeps_previous_store() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-persist-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let yaml = "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = clean_local_import(yaml).expect("clean local import");
+        let id = local_id("persist.yaml", yaml);
+        let saved = saved_path(&paths.home, &id);
+        if let Some(parent) = saved.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&saved, b"old-saved-yaml").unwrap();
+        fs::create_dir_all(store_path(&paths.home)).unwrap();
+        let err = manager
+            .commit_local("persist.yaml", yaml, &cleaned)
+            .expect_err("store persistence failure must surface");
+        assert!(!err.is_empty());
+        assert_eq!(fs::read(&saved).unwrap(), b"old-saved-yaml");
+        assert!(manager.snapshot().entries.is_empty());
+        assert_eq!(manager.snapshot().notice_seq, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeated_success_notices_advance_the_monotonic_cursor() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-notice-seq-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let yaml = "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = clean_local_import(yaml).expect("clean local import");
+        manager
+            .commit_local("notice.yaml", yaml, &cleaned)
+            .expect("first commit");
+        let first = manager.snapshot();
+        assert_eq!(first.notice_seq, 1);
+        manager
+            .commit_local("notice.yaml", yaml, &cleaned)
+            .expect("second commit");
+        let second = manager.snapshot();
+        assert_eq!(second.notice_seq, 2);
+        assert_eq!(first.last_notice, second.last_notice);
         let _ = fs::remove_dir_all(&root);
     }
 }

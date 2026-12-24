@@ -108,6 +108,14 @@ fn run_tray(port: u16, token: String) {
             return;
         }
     };
+    #[cfg(target_os = "windows")]
+    let _session_window = {
+        let window = install_session_end_window();
+        if window.is_none() {
+            log_line("[tray] session-end hidden window unavailable\n");
+        }
+        window
+    };
 
     let open_id = MenuId::new(OPEN_ID);
     let sysproxy_id = MenuId::new(SYSPROXY_ID);
@@ -306,14 +314,175 @@ fn log_outcome(op: &str, outcome: &Option<RpcResponse>, last_error: &mut String)
 
 fn log_line(line: &str) {
     let paths = RuntimePaths::new(resolve_home());
-    let _ = std::fs::create_dir_all(&paths.logs);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths.logs.join("tray.log"))
-    {
-        use std::io::Write as _;
-        let _ = file.write_all(line.as_bytes());
+    let _ = weir_diagnostics::append_rotating(
+        &paths.logs.join("tray.log"),
+        line.as_bytes(),
+        1024 * 1024,
+        3,
+    );
+}
+
+fn run_session_end_actions<P, T, D>(mut proxy: P, mut tun_stop: T, mut dns: D)
+where
+    P: FnMut(),
+    T: FnMut(),
+    D: FnMut(),
+{
+    proxy();
+    tun_stop();
+    dns();
+}
+
+fn session_end_cleanup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HANDLED: AtomicBool = AtomicBool::new(false);
+    if HANDLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    log_line("[tray] session end cleanup begin\n");
+    let paths = RuntimePaths::new(resolve_home());
+    let mixed_port = std::fs::read(&paths.runtime_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get("mixed_port").and_then(serde_json::Value::as_u64))
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port > 0);
+    run_session_end_actions(
+        || {
+            let _ = crate::sysproxy_guard::restore_from_receipt_for_port(
+                &paths.sysproxy_receipt,
+                Some(mixed_port.unwrap_or(0)),
+            );
+        },
+        || {
+            if crate::tun::read_session(&paths).is_some() {
+                let _ = crate::tun::stop_clash_with_timeout(&paths, Duration::from_millis(900));
+            }
+        },
+        || {
+            let _ = crate::tun::flush_dns_cache();
+        },
+    );
+    log_line("[tray] session end cleanup complete\n");
+}
+
+#[cfg(target_os = "windows")]
+struct SessionEndWindow(*mut std::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+impl Drop for SessionEndWindow {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn DestroyWindow(hwnd: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn install_session_end_window() -> Option<SessionEndWindow> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(class: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: *mut c_void,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> *mut c_void;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        instance: *mut c_void,
+        icon: *mut c_void,
+        cursor: *mut c_void,
+        background: *mut c_void,
+        menu_name: *const u16,
+        class_name: *const u16,
+    }
+    unsafe extern "system" fn wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        const WM_QUERYENDSESSION: u32 = 0x0011;
+        const WM_ENDSESSION: u32 = 0x0016;
+        match msg {
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    session_end_cleanup();
+                }
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+    let class_name: Vec<u16> = "WeirSessionEndHook"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let window_name: Vec<u16> = "Weir".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let class = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            instance,
+            icon: std::ptr::null_mut(),
+            cursor: std::ptr::null_mut(),
+            background: std::ptr::null_mut(),
+            menu_name: std::ptr::null(),
+            class_name: class_name.as_ptr(),
+        };
+        if RegisterClassW(&class) == 0 {
+            return None;
+        }
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            window_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            None
+        } else {
+            Some(SessionEndWindow(hwnd))
+        }
     }
 }
 
@@ -578,6 +747,27 @@ mod tests {
         snapshot.system_proxy.owned_by_weir = sysproxy;
         snapshot.tun.enabled = tun;
         snapshot
+    }
+
+    #[test]
+    fn session_end_actions_restore_proxy_then_stop_tun_then_flush_dns_within_budget() {
+        let started = std::time::Instant::now();
+        let order = std::cell::RefCell::new(Vec::new());
+        run_session_end_actions(
+            || {
+                order.borrow_mut().push("proxy");
+                std::thread::sleep(Duration::from_millis(10));
+            },
+            || {
+                order.borrow_mut().push("tun");
+                std::thread::sleep(Duration::from_millis(10));
+            },
+            || {
+                order.borrow_mut().push("dns");
+            },
+        );
+        assert_eq!(*order.borrow(), vec!["proxy", "tun", "dns"]);
+        assert!(started.elapsed() < Duration::from_millis(1500));
     }
 
     #[test]
