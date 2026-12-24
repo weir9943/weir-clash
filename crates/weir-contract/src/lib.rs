@@ -1204,12 +1204,30 @@ mod tests {
     fn redacts_uuid_url_secret_and_hex_tokens() {
         let raw = "node=550e8400-e29b-41d4-a716-446655440000 subscription=https://sub.example.com/link?token=abc123 secret=topsecret token: xyz789 \"uuid\": \"123e4567-e89b-12d3-a456-426614174000\" hex=0123456789abcdef0123456789abcdef0123456789abcdef";
         let clean = redact_sensitive(raw);
-        assert!(clean.contains("[uuid-redacted]"), "{clean}");
-        assert!(clean.contains("subscription=[redacted-url]"), "{clean}");
-        assert!(clean.contains("secret=[secret-redacted]"), "{clean}");
-        assert!(clean.contains("token: [secret-redacted]"), "{clean}");
-        assert!(clean.contains("hex=[secret-redacted]"), "{clean}");
-        assert!(clean.contains("[redacted-url]"), "{clean}");
+        assert!(
+            clean.contains("[uuid-redacted]"),
+            "redacted output must include the UUID marker"
+        );
+        assert!(
+            clean.contains("subscription=[redacted-url]"),
+            "redacted output must include the URL marker"
+        );
+        assert!(
+            clean.contains("secret=[secret-redacted]"),
+            "redacted output must mask secret assignments"
+        );
+        assert!(
+            clean.contains("token: [secret-redacted]"),
+            "redacted output must mask token headers"
+        );
+        assert!(
+            clean.contains("hex=[secret-redacted]"),
+            "redacted output must mask hexadecimal values"
+        );
+        assert!(
+            clean.contains("[redacted-url]"),
+            "redacted output must include the redacted URL marker"
+        );
         assert!(!clean.contains("550e8400-e29b-41d4-a716-446655440000"));
         assert!(!clean.contains("sub.example.com"));
         assert!(!clean.contains("topsecret"));
@@ -1241,10 +1259,22 @@ mod tests {
         super::register_redacted_url(url);
         let raw = format!("fetched {url} and token=othersecret");
         let clean = redact_sensitive(&raw);
-        assert!(!clean.contains("VerySecretToken123"), "{clean}");
-        assert!(!clean.contains("sub.example.test"), "{clean}");
-        assert!(clean.contains("fetched [redacted-url] and"), "{clean}");
-        assert!(clean.contains("token=[secret-redacted]"), "{clean}");
+        assert!(
+            !clean.contains("VerySecretToken123"),
+            "redaction must remove the registered URL token"
+        );
+        assert!(
+            !clean.contains("sub.example.test"),
+            "redaction must remove the registered URL host"
+        );
+        assert!(
+            clean.contains("fetched [redacted-url] and"),
+            "redaction must preserve surrounding log text"
+        );
+        assert!(
+            clean.contains("token=[secret-redacted]"),
+            "redaction must mask inline token assignments"
+        );
     }
 
     #[test]
@@ -1258,7 +1288,10 @@ mod tests {
     fn redaction_keeps_json_lines_parseable() {
         let line = r#"{"subject":"secret=topsecret123","result":"error"}"#;
         let clean = redact_sensitive(line);
-        assert!(!clean.contains("topsecret123"), "{clean}");
+        assert!(
+            !clean.contains("topsecret123"),
+            "redaction must remove the secret assignment value"
+        );
         let parsed: serde_json::Value = serde_json::from_str(&clean).unwrap();
         assert_eq!(parsed["subject"], "secret=[secret-redacted]");
         assert_eq!(parsed["result"], "error");

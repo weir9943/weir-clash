@@ -626,7 +626,7 @@ mod tests {
         server.join().expect("fake API thread");
         assert!(
             err.starts_with("PUT /configs -> timeout after 200ms"),
-            "{err}"
+            "core timeout error must keep its operation prefix"
         );
         assert_eq!(classify_reload_error(&err), ReloadErrorKind::Timeout);
     }
@@ -640,7 +640,10 @@ mod tests {
         drop(listener);
         let err = put_configs(port, "test-secret", "C:/weir/run/config.json")
             .expect_err("closed port must fail to connect");
-        assert!(err.starts_with("PUT /configs -> connect failed"), "{err}");
+        assert!(
+            err.starts_with("PUT /configs -> connect failed"),
+            "connect failure must keep its operation prefix"
+        );
         assert_eq!(classify_reload_error(&err), ReloadErrorKind::Connect);
     }
 
@@ -653,18 +656,36 @@ mod tests {
         let err = put_configs(port, secret, "C:/weir/run/config.json")
             .expect_err("HTTP 400 must be reported");
         server.join().expect("fake API thread");
-        assert!(err.starts_with("PUT /configs -> HTTP 400: "), "{err}");
-        assert!(err.contains("[redacted-url]"), "{err}");
-        assert!(err.contains("[secret-redacted]"), "{err}");
-        assert!(err.contains("C:\\Users\\[user]"), "{err}");
-        for leaked in [
+        assert!(
+            err.starts_with("PUT /configs -> HTTP 400: "),
+            "core HTTP error must keep its status prefix"
+        );
+        assert!(
+            err.contains("[redacted-url]"),
+            "core error must include a redacted URL marker"
+        );
+        assert!(
+            err.contains("[secret-redacted]"),
+            "core error must include a redacted secret marker"
+        );
+        assert!(
+            err.contains("C:\\Users\\[user]"),
+            "core error must include a redacted user path"
+        );
+        for (idx, leaked) in [
             "supersecrettoken",
             "rules.example.test",
             "topsecretpassword",
             "alice",
             secret,
-        ] {
-            assert!(!err.contains(leaked), "leaked {leaked}: {err}");
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                !err.contains(*leaked),
+                "unexpected sensitive token at index {idx}"
+            );
         }
         assert_eq!(classify_reload_error(&err), ReloadErrorKind::Http(400));
     }
@@ -678,7 +699,10 @@ mod tests {
             .expect_err("HTTP 400 must be reported");
         server.join().expect("fake API thread");
         assert!(err.chars().count() <= 430, "{}", err.chars().count());
-        assert!(err.ends_with('…'), "{err}");
+        assert!(
+            err.ends_with('…'),
+            "bounded core error must end with an ellipsis"
+        );
         assert_eq!(classify_reload_error(&err), ReloadErrorKind::Http(400));
     }
 }

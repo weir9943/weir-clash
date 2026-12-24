@@ -1257,7 +1257,7 @@ mod tests {
 
     #[test]
     fn protected_control_fields_are_hard_rejected_everywhere() {
-        for raw in [
+        for (idx, raw) in [
             r#"{"external-controller":"0.0.0.0:9090"}"#,
             r#"{"external-controller-unix":"/tmp/x.sock"}"#,
             r#"{"external-controller-pipe":"\\\\.\\pipe\\x"}"#,
@@ -1270,13 +1270,18 @@ mod tests {
             r#"{"schema_version":1,"overrides":{"external-ui":"ui"}}"#,
             r#"{"schema_version":1,"overrides":{"dns":{"external-controller":"127.0.0.1:1"}}}"#,
             r#"{"schema_version":1,"overrides":{"tun":{"tun_hash":"deadbeef"}}}"#,
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             let err = parse(raw).unwrap_err();
-            assert_eq!(err.code, "PROTECTED_FIELD", "{raw} -> {err:?}");
+            assert_eq!(
+                err.code, "PROTECTED_FIELD",
+                "protected field rejection code mismatch at index {idx}"
+            );
             assert!(
                 err.summary.contains("protected field"),
-                "{raw} -> {}",
-                err.summary
+                "protected field summary missing at index {idx}"
             );
         }
     }

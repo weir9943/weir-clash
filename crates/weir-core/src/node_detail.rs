@@ -333,9 +333,15 @@ proxy-groups:
         assert_eq!(tuic.password, "fixture-tuic-password");
         assert_eq!(tuic.sni, "tuic.example.test");
         let summary = tuic.redacted_summary("42 ms");
-        assert!(summary.contains("TUIC v5"), "{summary}");
-        assert!(summary.contains("203.0.***.***:8443"), "{summary}");
-        for secret in [
+        assert!(
+            summary.contains("TUIC v5"),
+            "redacted summary must include the protocol"
+        );
+        assert!(
+            summary.contains("203.0.***.***:8443"),
+            "redacted summary must mask the server address"
+        );
+        for (idx, secret) in [
             tuic.uuid.as_str(),
             tuic.password.as_str(),
             tuic.sni.as_str(),
@@ -343,10 +349,13 @@ proxy-groups:
             "fixture-tuic-password",
             "tuic.example.test",
             "203.0.113.10",
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert!(
-                !summary.contains(secret),
-                "summary leaked {secret}: {summary}"
+                !summary.contains(*secret),
+                "unexpected sensitive token at index {idx}"
             );
         }
         assert!(!weir_contract::node_detail::mask_secret(&tuic.uuid).contains("11111111-2222"));
@@ -375,9 +384,15 @@ proxy-groups:
         assert_eq!(vless.short_id, "a1b2c3d4");
         assert_eq!(vless.fingerprint, "chrome");
         let summary = vless.redacted_summary("88 ms");
-        assert!(summary.contains("VLESS · TCP · Reality"), "{summary}");
-        assert!(summary.contains("203.0.***.***:443"), "{summary}");
-        for secret in [
+        assert!(
+            summary.contains("VLESS · TCP · Reality"),
+            "redacted summary must include the protocol"
+        );
+        assert!(
+            summary.contains("203.0.***.***:443"),
+            "redacted summary must mask the server address"
+        );
+        for (idx, secret) in [
             vless.uuid.as_str(),
             vless.public_key.as_str(),
             vless.short_id.as_str(),
@@ -387,10 +402,13 @@ proxy-groups:
             "a1b2c3d4",
             "reality.example.test",
             "203.0.113.20",
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert!(
-                !summary.contains(secret),
-                "summary leaked {secret}: {summary}"
+                !summary.contains(*secret),
+                "unexpected sensitive token at index {idx}"
             );
         }
         assert!(!weir_contract::node_detail::mask_secret(&vless.uuid).contains("66666666-7777"));

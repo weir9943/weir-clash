@@ -1662,10 +1662,13 @@ mod tests {
     fn console_paths_are_redacted_before_display() {
         let raw = "--config-root C:\\Users\\alice\\Desktop\\weir sandbox";
         let clean = sanitize_console_text(raw);
-        assert!(!clean.contains("alice"), "{clean}");
+        assert!(
+            !clean.contains("alice"),
+            "sanitized console text must omit user names"
+        );
         assert!(
             clean.contains("C:\\Users\\[user]\\Desktop\\weir"),
-            "{clean}"
+            "sanitized console text must replace the user profile root"
         );
         let mut state = ConsoleState::new(Some(raw.to_string()));
         state.push_line(LineKind::Command, raw);
@@ -1675,9 +1678,15 @@ mod tests {
         let long = "RUNNING · weir.exe ai bind --targets codex --json --progress --with-mcp --dry-run --config-root C:\\Users\\alice\\Desktop\\Weir";
         state.push_mini(long);
         let mini = state.mini_log.last().unwrap();
-        assert!(mini.chars().count() <= 72, "{mini}");
-        assert!(mini.contains("C:\\Users\\[user]\\Desktop\\Weir"), "{mini}");
-        assert!(!mini.contains("alice"), "{mini}");
+        assert!(
+            mini.chars().count() <= 72,
+            "mini log must stay within 72 characters"
+        );
+        assert!(
+            mini.contains("C:\\Users\\[user]\\Desktop\\Weir"),
+            "mini log must replace the user profile root"
+        );
+        assert!(!mini.contains("alice"), "mini log must omit user names");
     }
 
     #[test]
@@ -1693,26 +1702,53 @@ mod tests {
     fn console_keeps_loopback_origin_but_redacts_external_urls_and_credentials() {
         let raw = "代理 http://127.0.0.1:54134 · 远端 https://node.example.com/link?token=abc123 secret=topsecret path=C:\\Users\\alice\\Desktop\\weir token=xyz789";
         let clean = sanitize_console_text(raw);
-        assert!(clean.contains("http://127.0.0.1:54134"), "{clean}");
-        assert!(!clean.contains("node.example.com"), "{clean}");
-        assert!(!clean.contains("abc123"), "{clean}");
-        assert!(!clean.contains("topsecret"), "{clean}");
-        assert!(!clean.contains("xyz789"), "{clean}");
-        assert!(!clean.contains("alice"), "{clean}");
+        assert!(
+            clean.contains("http://127.0.0.1:54134"),
+            "sanitized console text must keep loopback origins"
+        );
+        assert!(
+            !clean.contains("node.example.com"),
+            "sanitized console text must omit external hosts"
+        );
+        assert!(
+            !clean.contains("abc123"),
+            "sanitized console text must omit URL tokens"
+        );
+        assert!(
+            !clean.contains("topsecret"),
+            "sanitized console text must omit secret values"
+        );
+        assert!(
+            !clean.contains("xyz789"),
+            "sanitized console text must omit inline tokens"
+        );
+        assert!(
+            !clean.contains("alice"),
+            "sanitized console text must omit user names"
+        );
         assert!(
             clean.contains("C:\\Users\\[user]\\Desktop\\weir"),
-            "{clean}"
+            "sanitized console text must replace the user profile root"
         );
 
         let in_path = sanitize_console_text("GET http://127.0.0.1:7897/version?token=abc123");
         assert!(
             in_path.starts_with("GET http://127.0.0.1:7897/version"),
-            "{in_path}"
+            "sanitized request path must keep the loopback origin"
         );
-        assert!(!in_path.contains("abc123"), "{in_path}");
+        assert!(
+            !in_path.contains("abc123"),
+            "sanitized request path must omit the query token"
+        );
 
         let invalid = sanitize_console_text("bad http://127.0.0.1:99999/x");
-        assert!(!invalid.contains("99999"), "{invalid}");
-        assert!(invalid.contains("[redacted-url]"), "{invalid}");
+        assert!(
+            !invalid.contains("99999"),
+            "invalid console URL must be redacted"
+        );
+        assert!(
+            invalid.contains("[redacted-url]"),
+            "invalid console URL must use the redacted URL marker"
+        );
     }
 }

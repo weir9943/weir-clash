@@ -2756,26 +2756,37 @@ mod tests {
             issue
                 .summary
                 .contains(weir_text!("提供者下载失败", "provider download failed")),
-            "{}",
-            issue.summary
+            "issue summary must identify a provider download failure"
         );
         assert!(issue.detail.chars().count() <= 900);
-        assert!(issue.detail.contains("HTTP 400"), "{}", issue.detail);
+        assert!(
+            issue.detail.contains("HTTP 400"),
+            "rejection detail must include HTTP 400"
+        );
         let serialized = serde_json::to_string(&issue).unwrap();
-        for leaked in [
+        for (idx, leaked) in [
             "supersecrettoken",
             "rules.example.test",
             "topsecretpassword",
             "alice",
             cfg.secret.as_str(),
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert!(
-                !serialized.contains(leaked),
-                "leaked {leaked}: {serialized}"
+                !serialized.contains(*leaked),
+                "unexpected sensitive token at index {idx}"
             );
         }
-        assert!(serialized.contains("[redacted-url]"), "{serialized}");
-        assert!(serialized.contains("[secret-redacted]"), "{serialized}");
+        assert!(
+            serialized.contains("[redacted-url]"),
+            "sanitized issue must include a redacted URL marker"
+        );
+        assert!(
+            serialized.contains("[secret-redacted]"),
+            "sanitized issue must include a redacted secret marker"
+        );
         assert_eq!(
             fs::read(&paths.effective_config).unwrap(),
             b"previous-effective-bytes"
@@ -2800,7 +2811,7 @@ mod tests {
         );
         assert!(
             summary.contains(weir_text!("重载超时", "reload timed out")),
-            "{summary}"
+            "timeout summary must mention reload timeout"
         );
 
         let connect_err = "PUT /configs -> connect failed: connection refused";
@@ -2817,7 +2828,7 @@ mod tests {
                 "无法连接内核控制 API",
                 "cannot reach the core control API"
             )),
-            "{summary}"
+            "unreachable summary must mention the core control API"
         );
 
         let port_err =
@@ -2833,9 +2844,18 @@ mod tests {
             ReloadFailureCategory::ProviderDownload
         );
         let snippet = hot_reload_snippet(provider_err);
-        assert!(!snippet.contains("rules.example.test"), "{snippet}");
-        assert!(!snippet.contains("token=abc"), "{snippet}");
-        assert!(snippet.contains("connection refused"), "{snippet}");
+        assert!(
+            !snippet.contains("rules.example.test"),
+            "provider snippet must omit the provider host"
+        );
+        assert!(
+            !snippet.contains("token=abc"),
+            "provider snippet must omit URL tokens"
+        );
+        assert!(
+            snippet.contains("connection refused"),
+            "provider snippet must retain the connection error"
+        );
 
         let invalid_err = "PUT /configs -> HTTP 400: invalid mode";
         assert_eq!(
@@ -2852,7 +2872,10 @@ mod tests {
             classify_hot_reload_failure(generic_err),
             &hot_reload_snippet(generic_err),
         );
-        assert!(summary.contains("HTTP 500"), "{summary}");
+        assert!(
+            summary.contains("HTTP 500"),
+            "HTTP 500 summary must include the status"
+        );
     }
 
     const DAILY_FIXTURE: &str = include_str!("../tests/fixtures/daily-sanitized.yaml");
@@ -3531,11 +3554,16 @@ mod tests {
                 "配置或字段无效",
                 "invalid config or field rejected"
             )),
-            "{}",
-            issue.summary
+            "rejection summary must describe an invalid config or field"
         );
-        assert!(issue.detail.contains("invalid mode"), "{}", issue.detail);
-        assert!(!issue.detail.contains(&cfg.secret), "{}", issue.detail);
+        assert!(
+            issue.detail.contains("invalid mode"),
+            "rejection detail must mention the invalid mode"
+        );
+        assert!(
+            !issue.detail.contains(&cfg.secret),
+            "rejection detail must omit the configured secret"
+        );
         assert!(issue.detail.chars().count() <= 900);
         assert_eq!(
             fs::read(&paths.effective_config).unwrap(),
@@ -3591,7 +3619,7 @@ mod tests {
         let tuic_summary = tuic.redacted_summary("42 ms");
         assert!(
             !tuic_summary.contains(&tuic.uuid) && !tuic_summary.contains(&tuic.password),
-            "{tuic_summary}"
+            "redacted summary must omit node credentials"
         );
         assert!(
             !weir_contract::node_detail::mask_secret(&tuic.password)
@@ -3616,7 +3644,7 @@ mod tests {
             !vless_summary.contains(&vless.uuid)
                 && !vless_summary.contains(&vless.public_key)
                 && !vless_summary.contains(&vless.short_id),
-            "{vless_summary}"
+            "redacted summary must omit node credentials"
         );
 
         let root = unique_test_dir("realcore-nodes");

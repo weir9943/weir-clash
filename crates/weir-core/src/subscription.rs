@@ -2061,7 +2061,7 @@ rules:
             let text = String::from_utf8_lossy(&request[..n]).to_string();
             assert!(
                 text.to_ascii_lowercase().contains("user-agent: clash.meta"),
-                "{text}"
+                "request must send the Clash-compatible User-Agent"
             );
             let body = "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n  - { name: bad, type: ss, server: a.test, port: 99999 }\n";
             let response = format!(
@@ -2096,9 +2096,18 @@ rules:
         let url = format!("http://127.0.0.1:{port}/sub?token=must-not-leak");
         let err = fetch_subscription_for_test(&url, None).unwrap_err();
         handle.join().unwrap();
-        assert!(err.contains("503"), "{err}");
-        assert!(!err.contains("must-not-leak"), "{err}");
-        assert!(!err.contains("127.0.0.1"), "{err}");
+        assert!(
+            err.contains("503"),
+            "subscription fetch error must preserve the HTTP status"
+        );
+        assert!(
+            !err.contains("must-not-leak"),
+            "subscription fetch error must omit the URL token"
+        );
+        assert!(
+            !err.contains("127.0.0.1"),
+            "subscription fetch error must omit loopback hosts"
+        );
     }
 
     #[test]
@@ -2112,7 +2121,10 @@ rules:
             err,
             validate_subscription_url("http://198.18.0.1/sub").unwrap_err()
         );
-        assert!(!err.contains("Fake-IP"), "{err}");
+        assert!(
+            !err.contains("Fake-IP"),
+            "literal rejection must not include Fake-IP guidance"
+        );
         let rejected = listener.accept();
         assert!(
             rejected
@@ -2185,13 +2197,22 @@ rules:
             &["198.18.0.10".parse().unwrap()],
         );
         let err = fetch_subscription("http://fakeip-direct.example.test/sub", None).unwrap_err();
-        assert!(err.contains("Fake-IP"), "{err}");
-        assert!(err.contains("TUN"), "{err}");
+        assert!(
+            err.contains("Fake-IP"),
+            "direct fetch guidance must mention Fake-IP"
+        );
+        assert!(
+            err.contains("TUN"),
+            "direct fetch guidance must mention TUN"
+        );
         assert!(
             err.contains(weir_contract::weir_text!("上一份可用配置", "last-good")),
-            "{err}"
+            "direct fetch guidance must mention the last-good profile"
         );
-        assert!(!err.contains("fakeip-direct.example.test"), "{err}");
+        assert!(
+            !err.contains("fakeip-direct.example.test"),
+            "direct fetch guidance must omit the probe hostname"
+        );
     }
 
     #[test]

@@ -1494,14 +1494,29 @@ mod tests {
                 .clone(),
         )
         .expect("utf8 log buffer");
-        assert!(text.contains("weir::updater"), "{text}");
-        assert!(text.contains("proxy_unavailable"), "{text}");
-        assert!(text.contains("signature_rejected"), "{text}");
-        assert!(text.contains("update check failed"), "{text}");
-        for forbidden in ["http://", "127.0.0.1", "secret", "token"] {
+        assert!(
+            text.contains("weir::updater"),
+            "failure log must include the updater target"
+        );
+        assert!(
+            text.contains("proxy_unavailable"),
+            "failure log must include the proxy unavailable code"
+        );
+        assert!(
+            text.contains("signature_rejected"),
+            "failure log must include the signature rejected code"
+        );
+        assert!(
+            text.contains("update check failed"),
+            "failure log must include the stable failure message"
+        );
+        for (idx, forbidden) in ["http://", "127.0.0.1", "secret", "token"]
+            .iter()
+            .enumerate()
+        {
             assert!(
-                !text.contains(forbidden),
-                "desensitized log leaked `{forbidden}`: {text}"
+                !text.contains(*forbidden),
+                "desensitized log contains a forbidden marker at index {idx}"
             );
         }
     }
