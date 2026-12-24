@@ -981,6 +981,8 @@ def check_source(root: Path):
     details = {}
 
     # 1. Pure-English .github files, README, retained scripts.
+    # Localized root README.zh-CN.md is exempt from the English-only scan but
+    # remains covered by the fingerprint scan below.
     strict_english_roots = [root / ".github", root / "scripts"]
     strict_files = [root / "README.md", root / "SECURITY.md", root / "build.rs"]
     cjk_strict = []
@@ -1096,7 +1098,7 @@ def check_source(root: Path):
     fp_roots = [
         root / "src", root / "crates", root / ".github", root / "scripts",
     ]
-    fp_files = [root / "README.md", root / "SECURITY.md", root / "build.rs", root / "Cargo.toml", root / "about.toml", root / "LICENSE"]
+    fp_files = [root / "README.md", root / "README.zh-CN.md", root / "SECURITY.md", root / "build.rs", root / "Cargo.toml", root / "about.toml", root / "LICENSE"]
     for base in fp_roots:
         if not base.exists():
             continue
