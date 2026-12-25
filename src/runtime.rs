@@ -52,6 +52,101 @@ pub fn shell_exit_requested() -> bool {
     SHELL_QUIT_REQUESTED.load(Ordering::SeqCst)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SupervisorHandshake {
+    Compatible,
+    RestartSupervisor {
+        supervisor_version: String,
+        disk_version: String,
+    },
+    SplitBrain {
+        disk_version: Option<String>,
+        supervisor_version: Option<String>,
+    },
+}
+
+fn normalize_version(value: &str) -> String {
+    value.trim().trim_start_matches('v').to_ascii_lowercase()
+}
+
+pub(crate) fn parse_core_version_output(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let token = line.split_whitespace().last()?;
+    let version = token.trim_start_matches('v');
+    if version.is_empty()
+        || !version.starts_with(|ch: char| ch.is_ascii_digit())
+        || !version.contains('.')
+        || !version
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'))
+    {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+/// Reads the compile-time application version reported by the disk CLI binary
+/// (`bin/weir.exe --version`) with a hidden, bounded console process.
+pub(crate) fn probe_disk_core_version(install_root: &Path) -> Option<String> {
+    let bin = install_root.join("bin").join(CORE_EXE_NAME);
+    let candidate = if bin.is_file() {
+        bin
+    } else {
+        install_root.join(CORE_EXE_NAME)
+    };
+    if !candidate.is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(&candidate);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_core_version_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Pure startup handshake between the shell and the running L1 supervisor.
+/// The disk core binary must match the shell version; a stale running process
+/// with a matching disk binary is restarted, while a split directory raises an
+/// immediate warning instead of silently waiting for incompatible RPCs.
+pub(crate) fn evaluate_supervisor_handshake(
+    ui_version: &str,
+    disk_version: Option<&str>,
+    supervisor_version: Option<&str>,
+) -> SupervisorHandshake {
+    let ui = normalize_version(ui_version);
+    let disk = disk_version.map(normalize_version);
+    let supervisor = supervisor_version
+        .map(normalize_version)
+        .filter(|value| !value.is_empty());
+    if disk.as_deref() != Some(ui.as_str()) {
+        return SupervisorHandshake::SplitBrain {
+            disk_version: disk_version.map(str::to_string),
+            supervisor_version: supervisor_version.map(str::to_string),
+        };
+    }
+    if supervisor.as_deref() == Some(ui.as_str()) {
+        SupervisorHandshake::Compatible
+    } else {
+        SupervisorHandshake::RestartSupervisor {
+            supervisor_version: supervisor.unwrap_or_default(),
+            disk_version: ui,
+        }
+    }
+}
+
 /// Called by the L1 tray (via `/quit`) or the bridge when it observes an
 /// intentional quit marker. Notifies the GPUI window to close without
 /// resurrecting the supervisor.

@@ -625,4 +625,178 @@ mod tests {
         assert!(parse_preferred_port_input("65536").is_err());
         assert!(parse_preferred_port_input("abc").is_err());
     }
+
+    #[test]
+    fn smoke_14_port_apply_state_machine_clears_waiting_on_every_outcome() {
+        use std::time::{Duration, Instant};
+
+        use crate::app::{
+            DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, port_apply_notice,
+        };
+        use weir_contract::SupervisorSnapshot;
+
+        assert!(DEFAULT_PORT_APPLY_TIMEOUT <= Duration::from_secs(3));
+        let mut tracker = PortApplyTracker::new();
+        let seq = tracker.begin(Some(27890), Instant::now());
+        assert_eq!(
+            tracker.on_rpc_result(seq, true, String::new(), None, Some(27890)),
+            Some(PortApplyOutcome::Applied {
+                requested: Some(27890),
+                actual: 27890
+            })
+        );
+        assert_eq!(
+            tracker.on_rpc_result(seq, true, String::new(), None, Some(27890)),
+            None,
+            "consumed responses must not replay"
+        );
+        assert!(
+            port_apply_notice(&PortApplyOutcome::Applied {
+                requested: Some(27890),
+                actual: 27890
+            })
+            .expect("applied notice")
+            .contains("27890")
+        );
+
+        let conflict_seq = tracker.begin(Some(27891), Instant::now());
+        let conflict = tracker
+            .on_rpc_result(conflict_seq, true, String::new(), Some(27891), Some(17891))
+            .expect("conflict outcome");
+        assert_eq!(
+            conflict,
+            PortApplyOutcome::Conflict {
+                requested: 27891,
+                actual: 17891
+            }
+        );
+        let conflict_notice = port_apply_notice(&conflict).expect("conflict notice");
+        assert!(conflict_notice.contains("27891"));
+        assert!(conflict_notice.contains("17891"));
+
+        let error_seq = tracker.begin(Some(27890), Instant::now());
+        let failed = tracker
+            .on_rpc_result(
+                error_seq,
+                false,
+                "unsupported contract version".to_string(),
+                None,
+                None,
+            )
+            .expect("error outcome");
+        assert!(matches!(failed, PortApplyOutcome::Failed { .. }));
+        let failure_notice = port_apply_notice(&failed).expect_err("failure notice");
+        assert_eq!(
+            failure_notice,
+            weir_text!(
+                "本地代理端口应用失败：后台核心版本不兼容，请重启或覆盖安装一次",
+                "Port update failed: background core version is incompatible. Restart or reinstall over the existing build once."
+            )
+        );
+
+        let first_seq = tracker.begin(Some(27890), Instant::now());
+        let second_seq = tracker.begin(None, Instant::now());
+        assert_ne!(first_seq, second_seq);
+        assert_eq!(
+            tracker.on_rpc_result(first_seq, true, String::new(), None, Some(27890)),
+            None,
+            "stale response sequence must be ignored"
+        );
+        assert_eq!(
+            tracker.on_rpc_result(second_seq, true, String::new(), None, Some(17890)),
+            Some(PortApplyOutcome::Applied {
+                requested: None,
+                actual: 17890
+            })
+        );
+
+        let snapshot = SupervisorSnapshot {
+            preferred_mixed_port: Some(27890),
+            mixed_port: 27890,
+            ..SupervisorSnapshot::default()
+        };
+        let snapshot_seq = tracker.begin(Some(27890), Instant::now());
+        assert_eq!(
+            tracker.on_snapshot(&snapshot),
+            Some(PortApplyOutcome::Applied {
+                requested: Some(27890),
+                actual: 27890
+            })
+        );
+        assert_eq!(
+            tracker.on_rpc_result(snapshot_seq, true, String::new(), None, Some(27890)),
+            None
+        );
+
+        let mut timed = PortApplyTracker::with_timeout(Duration::from_millis(15));
+        let timed_seq = timed.begin(Some(27890), Instant::now());
+        assert_eq!(
+            timed.on_rpc_result(timed_seq, true, String::new(), None, None),
+            Some(PortApplyOutcome::Applied {
+                requested: Some(27890),
+                actual: 27890
+            })
+        );
+        let timed_seq = timed.begin(Some(27890), Instant::now());
+        assert!(timed.take_expired(Instant::now()).is_none());
+        std::thread::sleep(Duration::from_millis(25));
+        let expired = timed.take_expired(Instant::now()).expect("timeout expires");
+        assert_eq!(expired.seq, timed_seq);
+        assert_eq!(expired.target, Some(27890));
+        assert!(timed.take_expired(Instant::now()).is_none());
+        let timeout_notice = port_apply_notice(&PortApplyOutcome::TimedOut {
+            requested: Some(27890),
+        })
+        .expect_err("timeout feedback");
+        assert!(!timeout_notice.is_empty());
+        assert_eq!(
+            timed.on_rpc_result(timed_seq, true, String::new(), None, Some(27890)),
+            None,
+            "late response after timeout must not revive a waiting state"
+        );
+    }
+
+    #[test]
+    fn smoke_15_supervisor_version_handshake_restarts_old_process_and_warns_split_brain() {
+        use crate::runtime::{
+            SupervisorHandshake, evaluate_supervisor_handshake, parse_core_version_output,
+        };
+
+        assert_eq!(
+            parse_core_version_output("weir 0.3.2\n"),
+            Some("0.3.2".to_string())
+        );
+        assert_eq!(
+            parse_core_version_output("weir 0.3.2-dev-17\r\n"),
+            Some("0.3.2-dev-17".to_string())
+        );
+        assert_eq!(parse_core_version_output("not a version"), None);
+        assert_eq!(
+            evaluate_supervisor_handshake("0.3.2", Some("0.3.2"), Some("0.3.2")),
+            SupervisorHandshake::Compatible
+        );
+        assert_eq!(
+            evaluate_supervisor_handshake("0.3.2", Some("0.3.2"), Some("0.3.1")),
+            SupervisorHandshake::RestartSupervisor {
+                supervisor_version: "0.3.1".to_string(),
+                disk_version: "0.3.2".to_string()
+            }
+        );
+        assert!(matches!(
+            evaluate_supervisor_handshake("0.3.2", Some("0.3.2"), Some("")),
+            SupervisorHandshake::RestartSupervisor { .. }
+        ));
+        assert!(matches!(
+            evaluate_supervisor_handshake("0.3.2", Some("0.3.1"), Some("0.3.1")),
+            SupervisorHandshake::SplitBrain { .. }
+        ));
+        assert!(matches!(
+            evaluate_supervisor_handshake("0.3.2", None, Some("0.3.2")),
+            SupervisorHandshake::SplitBrain { .. }
+        ));
+        let notice = crate::bridge::version_mismatch_notice("0.3.2", Some("0.3.1"), Some("0.3.1"));
+        assert!(notice.contains("0.3.2"));
+        assert!(notice.contains("0.3.1"));
+        assert!(notice.contains(weir_text!("覆盖安装", "reinstall")));
+    }
 }

@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+pub const UPDATE_MANIFEST_SCHEMA: u32 = 2;
+pub const UPDATE_CONTRACT_VERSION: u32 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateTrack {
@@ -59,6 +62,14 @@ pub struct UpdateAsset {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdatePackage {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrackRelease {
     pub version: String,
     #[serde(default)]
@@ -66,12 +77,14 @@ pub struct TrackRelease {
     #[serde(default)]
     pub notes: String,
     /// Interface language of this build (`zh` or `en`). Checked before any
-    /// download or self-replace so language tracks never overwrite each other.
+    /// download or package staging so language tracks never overwrite each other.
     #[serde(default)]
     pub lang: String,
     pub ui: UpdateAsset,
     #[serde(default)]
     pub core: Option<UpdateAsset>,
+    #[serde(default)]
+    pub package: Option<UpdatePackage>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -99,6 +112,13 @@ impl UpdateManifest {
             UpdateTrack::Nightly => self.channels.nightly.as_ref(),
         }
     }
+}
+
+/// A manifest carrying `min_contract = N` requires an updater that implements
+/// contract version N or newer. Legacy contract-1 clients must refuse a
+/// contract-2 manifest instead of applying an incomplete single-file update.
+pub fn manifest_contract_compatible(manifest: &UpdateManifest, client_contract: u32) -> bool {
+    manifest.min_contract <= client_contract
 }
 
 pub fn version_is_newer(candidate: &str, current: &str) -> bool {
@@ -171,7 +191,7 @@ pub fn version_differs(candidate: &str, current: &str) -> bool {
 }
 
 fn default_min_contract() -> u32 {
-    1
+    UPDATE_CONTRACT_VERSION
 }
 
 #[cfg(test)]
@@ -290,10 +310,11 @@ mod tests {
             lang: "zh".into(),
             ui: asset.clone(),
             core: None,
+            package: None,
         };
         let stable_only: crate::model::UpdateManifest = serde_json::from_value(serde_json::json!({
-            "schema": 1,
-            "min_contract": 1,
+            "schema": 2,
+            "min_contract": 2,
             "core_recommended": "v1.19.35",
             "channels": { "stable": release("0.2.1") }
         }))
@@ -305,8 +326,8 @@ mod tests {
         );
         let preview_only: crate::model::UpdateManifest =
             serde_json::from_value(serde_json::json!({
-                "schema": 1,
-                "min_contract": 1,
+                "schema": 2,
+                "min_contract": 2,
                 "core_recommended": "v1.19.35",
                 "channels": { "nightly": release("0.2.1-preview.1") }
             }))
@@ -317,5 +338,33 @@ mod tests {
             .expect("preview release");
         assert_eq!(preview.version, "0.2.1-preview.1");
         assert!(version_is_newer(&preview.version, "0.2.0"));
+    }
+
+    #[test]
+    fn min_contract_two_blocks_legacy_single_file_clients() {
+        use super::{UPDATE_CONTRACT_VERSION, manifest_contract_compatible};
+        let manifest: crate::model::UpdateManifest = serde_json::from_value(serde_json::json!({
+            "schema": 2,
+            "min_contract": 2,
+            "core_recommended": "v1.19.35",
+            "channels": {}
+        }))
+        .expect("manifest");
+        assert!(!manifest_contract_compatible(&manifest, 1));
+        assert!(manifest_contract_compatible(
+            &manifest,
+            UPDATE_CONTRACT_VERSION
+        ));
+        let future: crate::model::UpdateManifest = serde_json::from_value(serde_json::json!({
+            "schema": 2,
+            "min_contract": 3,
+            "core_recommended": "v1.19.35",
+            "channels": {}
+        }))
+        .expect("future manifest");
+        assert!(!manifest_contract_compatible(
+            &future,
+            UPDATE_CONTRACT_VERSION
+        ));
     }
 }

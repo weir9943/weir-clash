@@ -124,6 +124,22 @@ fn control_port_accepts(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
+pub(crate) fn version_mismatch_notice(
+    ui_version: &str,
+    disk_version: Option<&str>,
+    supervisor_version: Option<&str>,
+) -> String {
+    format!(
+        weir_contract::weir_text!(
+            "程序目录版本不一致（Weir.exe v{} / bin\\weir.exe v{} / 后台核心 v{}）：请下载最新安装包覆盖安装一次以修复；不兼容操作已快速结束",
+            "Program directory version mismatch (Weir.exe v{} / bin\\weir.exe v{} / supervisor v{}): reinstall the latest package over this folder once to repair. Incompatible operations fail fast."
+        ),
+        ui_version,
+        disk_version.unwrap_or("?"),
+        supervisor_version.unwrap_or("?")
+    )
+}
+
 /// Canonical path of the supervisor binary expected to own the control port.
 fn expected_control_exe() -> Option<String> {
     resolve_bin_tool(CORE_EXE_NAME).map(|path| {
@@ -260,7 +276,10 @@ fn read_fresh_control(
 #[derive(Clone, Debug)]
 pub enum BridgeCommand {
     RevalidateConfig,
-    SetPreferredMixedPort(Option<u16>),
+    SetPreferredMixedPort {
+        port: Option<u16>,
+        request_seq: u64,
+    },
     SetMode(String),
     SetSystemProxy(bool),
     SetCoreEnabled(bool),
@@ -315,6 +334,7 @@ pub enum BridgeCommand {
 pub enum BridgeEvent {
     Snapshot(Box<SupervisorSnapshot>),
     Offline(String),
+    HandshakeNotice(String),
     ActionResult {
         op: &'static str,
         ok: bool,
@@ -325,6 +345,13 @@ pub enum BridgeEvent {
         ok: bool,
         data: serde_json::Value,
         message: String,
+    },
+    PortApplyResult {
+        request_seq: u64,
+        ok: bool,
+        message: String,
+        conflict: Option<u16>,
+        actual_port: Option<u16>,
     },
 }
 
@@ -418,6 +445,16 @@ pub fn spawn_bridge() -> BridgeHandle {
                 }
             };
             let mut respawn_backoff = RESPAWN_BACKOFF;
+            let ui_version = weir_contract::build_info::DISPLAY_VERSION;
+            let install_root = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+            let disk_core_version = install_root
+                .as_deref()
+                .and_then(crate::runtime::probe_disk_core_version);
+            let mut handshake_restart_attempted = false;
+            let mut handshake_blocked = false;
+            let mut handshake_notice = String::new();
 
             loop {
                 if handle_shell_quit(&paths) {
@@ -430,6 +467,12 @@ pub fn spawn_bridge() -> BridgeHandle {
                 // Commands are fire-and-forget from the UI thread; the next
                 // snapshot reflects the supervisor's authoritative state.
                 while let Ok(command) = cmd_rx.try_recv() {
+                    let port_request_seq = match &command {
+                        BridgeCommand::SetPreferredMixedPort { request_seq, .. } => {
+                            Some(*request_seq)
+                        }
+                        _ => None,
+                    };
                     if control.is_none() {
                         control = read_fresh_control(
                             &paths,
@@ -445,6 +488,26 @@ pub fn spawn_bridge() -> BridgeHandle {
                             target: "weir::bridge",
                             "dropping command while supervisor is offline"
                         );
+                        if let Some(request_seq) = port_request_seq {
+                            let message = if handshake_blocked {
+                                weir_contract::weir_text!(
+                                    "后台核心版本不兼容，无法应用本地代理端口，请覆盖安装一次",
+                                    "Background core version mismatch; cannot apply the local proxy port. Reinstall the package once."
+                                )
+                            } else {
+                                weir_contract::weir_text!(
+                                    "后台核心离线，无法应用本地代理端口",
+                                    "Background core is offline; cannot apply the local proxy port"
+                                )
+                            };
+                            let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
+                                request_seq,
+                                ok: false,
+                                message: message.to_string(),
+                                conflict: None,
+                                actual_port: None,
+                            });
+                        }
                         continue;
                     };
                     seq = seq.wrapping_add(1);
@@ -473,10 +536,10 @@ pub fn spawn_bridge() -> BridgeHandle {
                         BridgeCommand::RevalidateConfig => {
                             ("revalidate_config", json!({}), 6_000u64, false)
                         }
-                        BridgeCommand::SetPreferredMixedPort(port) => (
+                        BridgeCommand::SetPreferredMixedPort { port, .. } => (
                             "set_preferred_mixed_port",
                             json!({ "port": port }),
-                            30_000,
+                            30_000u64,
                             false,
                         ),
                         BridgeCommand::SetMode(mode) => {
@@ -609,6 +672,64 @@ pub fn spawn_bridge() -> BridgeHandle {
                         params,
                         Duration::from_millis(timeout_ms),
                     );
+                    if let Some(request_seq) = port_request_seq {
+                        match outcome {
+                            Ok(response) if response.ok => {
+                                let snapshot = serde_json::from_value::<SupervisorSnapshot>(
+                                    response.data,
+                                )
+                                .ok();
+                                let conflict =
+                                    snapshot.as_ref().and_then(|value| value.mixed_port_conflict);
+                                let actual_port =
+                                    snapshot.as_ref().map(|value| value.mixed_port);
+                                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
+                                    request_seq,
+                                    ok: true,
+                                    message: String::new(),
+                                    conflict,
+                                    actual_port,
+                                });
+                            }
+                            Ok(response) => {
+                                let message = response
+                                    .error
+                                    .map(|error| error.message)
+                                    .unwrap_or_else(|| "rejected".to_string());
+                                tracing::warn!(
+                                    target: "weir::bridge",
+                                    op = "set_preferred_mixed_port",
+                                    "port command rejected"
+                                );
+                                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
+                                    request_seq,
+                                    ok: false,
+                                    message,
+                                    conflict: None,
+                                    actual_port: None,
+                                });
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    target: "weir::bridge",
+                                    op = "set_preferred_mixed_port",
+                                    "port command transport failed"
+                                );
+                                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
+                                    request_seq,
+                                    ok: false,
+                                    message: weir_contract::weir_text!(
+                                        "与后台核心通信失败，请重试",
+                                        "Could not reach the background core. Please retry."
+                                    )
+                                    .to_string(),
+                                    conflict: None,
+                                    actual_port: None,
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     match outcome {
                         Ok(response) if response.ok => {
                             tracing::info!(target: "weir::bridge", op, "command accepted");
@@ -752,8 +873,86 @@ pub fn spawn_bridge() -> BridgeHandle {
                                 offline_announced = false;
                                 respawn_backoff = RESPAWN_BACKOFF;
                                 last_error.clear();
-                                let _ =
-                                    event_tx.try_send(BridgeEvent::Snapshot(Box::new(snapshot)));
+                                let handshake =
+                                    crate::runtime::evaluate_supervisor_handshake(
+                                        ui_version,
+                                        disk_core_version.as_deref(),
+                                        Some(snapshot.supervisor_version.as_str()),
+                                    );
+                                match handshake {
+                                    crate::runtime::SupervisorHandshake::Compatible => {
+                                        handshake_blocked = false;
+                                        if !handshake_notice.is_empty() {
+                                            let _ = event_tx.try_send(
+                                                BridgeEvent::HandshakeNotice(String::new()),
+                                            );
+                                            handshake_notice.clear();
+                                        }
+                                        let _ = event_tx.try_send(BridgeEvent::Snapshot(Box::new(
+                                            snapshot,
+                                        )));
+                                    }
+                                    crate::runtime::SupervisorHandshake::RestartSupervisor {
+                                        supervisor_version,
+                                        disk_version,
+                                    } if !handshake_restart_attempted => {
+                                        handshake_restart_attempted = true;
+                                        tracing::info!(
+                                            target: "weir::bridge",
+                                            running = %supervisor_version,
+                                            disk = %disk_version,
+                                            "stale supervisor version detected; gracefully restarting from disk binary"
+                                        );
+                                        let _ = call_ui(
+                                            info,
+                                            &mut ui_token,
+                                            &paths,
+                                            expected_exe.as_deref(),
+                                            seq,
+                                            "shutdown",
+                                            json!({}),
+                                            Duration::from_millis(2500),
+                                        );
+                                        let deadline = Instant::now() + Duration::from_secs(3);
+                                        while Instant::now() < deadline
+                                            && control_port_accepts(info.port)
+                                        {
+                                            std::thread::sleep(Duration::from_millis(80));
+                                        }
+                                        control = None;
+                                        rejected_control = None;
+                                        consecutive_failures = 0;
+                                        slow_failures = 0;
+                                        next_spawn = Instant::now();
+                                        continue;
+                                    }
+                                    crate::runtime::SupervisorHandshake::RestartSupervisor {
+                                        ..
+                                    }
+                                    | crate::runtime::SupervisorHandshake::SplitBrain { .. } => {
+                                        handshake_blocked = true;
+                                        let notice = version_mismatch_notice(
+                                            ui_version,
+                                            disk_core_version.as_deref(),
+                                            Some(snapshot.supervisor_version.as_str()),
+                                        );
+                                        if handshake_notice != notice {
+                                            handshake_notice = notice.clone();
+                                            let _ = event_tx.try_send(
+                                                BridgeEvent::HandshakeNotice(notice),
+                                            );
+                                        }
+                                        tracing::warn!(
+                                            target: "weir::bridge",
+                                            "supervisor/disk version mismatch blocks incompatible RPCs"
+                                        );
+                                        control = None;
+                                        rejected_control = None;
+                                        next_spawn =
+                                            Instant::now() + Duration::from_secs(3600);
+                                        continue;
+                                    }
+                                }
                             }
                         }
                         Ok(response) => {

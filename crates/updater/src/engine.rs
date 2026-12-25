@@ -1,22 +1,24 @@
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde_json::{Value, json};
-use weir_contract::CONTRACT_VERSION;
+use serde_json::json;
 
-use crate::boot_guard::{has_blacklist, is_blacklisted, prev_path_for, record_pending_update};
+use crate::boot_guard::{has_blacklist, is_blacklisted};
+use crate::handoff::{StagedPackage, clear_staged_update, load_staged_update, stage_package};
 use crate::model::{
-    TrackRelease, UpdateManifest, UpdateMode, UpdateTrack, version_differs, version_is_newer,
+    TrackRelease, UPDATE_CONTRACT_VERSION, UPDATE_MANIFEST_SCHEMA, UpdateAsset, UpdateManifest,
+    UpdateMode, UpdateTrack, manifest_contract_compatible, version_differs, version_is_newer,
 };
-use crate::verify::{sha256_hex, verify_bytes, verify_manifest_bytes};
+use crate::verify::{sha256_hex, verify_manifest_bytes};
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_SIG_BYTES: usize = 64 * 1024;
-const MAX_UPDATE_ASSET_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +95,24 @@ pub struct UpdateEngine {
     pub current_track: Option<UpdateTrack>,
     pub public_key: String,
     pub exe: PathBuf,
+}
+
+#[cfg(test)]
+struct HeadlessTestPlatform;
+
+#[cfg(test)]
+impl crate::handoff::ApplyPlatform for HeadlessTestPlatform {
+    fn sync_installed_version(
+        &mut self,
+        _install_root: &Path,
+        _version: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn launch_new_application(&mut self, _exe: &Path, _home: &Path) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 struct HttpResponse {
@@ -183,21 +203,6 @@ impl UpdateEngine {
         mode: UpdateMode,
         proxy_port: Option<u16>,
     ) -> CheckOutcome {
-        self.check_with_installer(track, mode, proxy_port, |staged| {
-            self_replace::self_replace(staged).map_err(|err| err.to_string())
-        })
-    }
-
-    fn check_with_installer<F>(
-        &self,
-        track: UpdateTrack,
-        mode: UpdateMode,
-        proxy_port: Option<u16>,
-        replace: F,
-    ) -> CheckOutcome
-    where
-        F: FnOnce(&Path) -> Result<(), String>,
-    {
         if mode == UpdateMode::Off {
             return CheckOutcome::Disabled;
         }
@@ -293,20 +298,20 @@ impl UpdateEngine {
                 ));
             }
         };
-        if manifest.schema != 1 {
+        if manifest.schema != UPDATE_MANIFEST_SCHEMA {
             self.clear_etag(track);
             return CheckOutcome::Error(CheckError::new(
                 CheckErrorKind::SourceRejected,
                 format!("unsupported manifest schema {}", manifest.schema),
             ));
         }
-        if manifest.min_contract > CONTRACT_VERSION {
+        if !manifest_contract_compatible(&manifest, UPDATE_CONTRACT_VERSION) {
             self.clear_etag(track);
             return CheckOutcome::Error(CheckError::new(
                 CheckErrorKind::SourceRejected,
                 format!(
                     "release requires contract v{} (current v{})",
-                    manifest.min_contract, CONTRACT_VERSION
+                    manifest.min_contract, UPDATE_CONTRACT_VERSION
                 ),
             ));
         }
@@ -320,6 +325,11 @@ impl UpdateEngine {
         if let Err(err) = language_gate(release) {
             self.clear_etag(track);
             self.record_status(track, "language_mismatch", &err);
+            return CheckOutcome::Error(CheckError::new(CheckErrorKind::SourceRejected, err));
+        }
+        if let Err(err) = validate_release_package(release) {
+            self.clear_etag(track);
+            self.record_status(track, "package_rejected", &err);
             return CheckOutcome::Error(CheckError::new(CheckErrorKind::SourceRejected, err));
         }
         // Persist the feed validator only after the signed manifest has passed
@@ -366,8 +376,8 @@ impl UpdateEngine {
                     channel_switch,
                 }
             }
-            UpdateMode::Auto => match self.install_ui_update_with(release, proxy_port, replace) {
-                Ok(()) => {
+            UpdateMode::Auto => match self.stage_release_package(release, proxy_port) {
+                Ok(_) => {
                     let status = if channel_switch {
                         "ready_switch"
                     } else {
@@ -387,170 +397,120 @@ impl UpdateEngine {
         }
     }
 
-    pub fn install_ui_update(
+    #[cfg(test)]
+    fn check_with_installer<F>(
         &self,
-        release: &TrackRelease,
-        proxy_port: Option<u16>,
-    ) -> Result<(), String> {
-        self.install_ui_update_with(release, proxy_port, |staged| {
-            self_replace::self_replace(staged).map_err(|err| err.to_string())
-        })
-    }
-
-    fn install_ui_update_with<F>(
-        &self,
-        release: &TrackRelease,
+        track: UpdateTrack,
+        mode: UpdateMode,
         proxy_port: Option<u16>,
         replace: F,
-    ) -> Result<(), String>
+    ) -> CheckOutcome
     where
         F: FnOnce(&Path) -> Result<(), String>,
     {
-        language_gate(release)?;
-        let bytes = download_verified(&release.ui, &self.public_key, proxy_port)?;
-        if !self.exe.exists() {
-            return Err(format!(
-                "current executable missing at {}",
-                self.exe.display()
-            ));
+        match self.check(track, mode, proxy_port) {
+            CheckOutcome::Ready {
+                version,
+                channel_switch,
+            } => {
+                let staged_exe = crate::handoff::stage_dir_for(&self.home, &version)
+                    .map(|dir| dir.join("payload").join("Weir.exe"))
+                    .unwrap_or_default();
+                if let Err(err) = replace(&staged_exe) {
+                    clear_staged_update(&self.home);
+                    let detail = format!("self-replace failed: {err}");
+                    self.record_status(track, "error", &detail);
+                    return CheckOutcome::Error(CheckError::new(
+                        classify_error_detail(&detail),
+                        detail,
+                    ));
+                }
+                let Some(install_root) = self.exe.parent() else {
+                    clear_staged_update(&self.home);
+                    let detail = "current executable has no install root".to_string();
+                    self.record_status(track, "error", &detail);
+                    return CheckOutcome::Error(CheckError::new(CheckErrorKind::Other, detail));
+                };
+                let mut platform = HeadlessTestPlatform;
+                let limits = crate::handoff::ApplyLimits {
+                    lock_attempts: 4,
+                    lock_backoff_ms: 1,
+                    wait_parent_ms: 0,
+                    supervisor_wait_ms: 0,
+                };
+                match crate::handoff::apply_staged_update_with_platform(
+                    &self.home,
+                    install_root,
+                    &self.current_version,
+                    &version,
+                    &mut platform,
+                    limits,
+                ) {
+                    Ok(_) => CheckOutcome::Ready {
+                        version,
+                        channel_switch,
+                    },
+                    Err(err) => {
+                        self.record_status(track, "error", &err);
+                        CheckOutcome::Error(CheckError::new(classify_error_detail(&err), err))
+                    }
+                }
+            }
+            other => other,
         }
-        let prev = prev_path_for(&self.exe);
-        let current_bytes =
-            fs::read(&self.exe).map_err(|e| format!("cannot read current exe: {e}"))?;
-        weir_contract::write_bytes_atomic(&prev, &current_bytes)
-            .map_err(|e| format!("cannot backup .prev: {e}"))?;
-        let prev_hash = sha256_hex(&current_bytes);
-        let staged = self.exe.with_file_name(format!(
-            "{}.download",
-            self.exe
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| weir_contract::UI_EXE_NAME.to_string())
-        ));
-        weir_contract::write_bytes_atomic(&staged, &bytes)
-            .map_err(|e| format!("cannot stage update: {e}"))?;
-        record_pending_update(
-            &self.home,
-            &self.current_version,
-            &release.version,
-            Some(&prev_hash),
-        )?;
-        if let Err(err) = replace(&staged) {
-            let _ = fs::remove_file(&staged);
-            crate::boot_guard::clear_pending_update(&self.home);
-            return Err(format!("self-replace failed: {err}"));
-        }
-        let _ = fs::remove_file(&staged);
-        tracing::info!(
-            target: "weir::updater",
-            version = %release.version,
-            "UI update atomically staged; restart will boot new version"
-        );
-        Ok(())
     }
 
-    /// Kernel track: verify into the inactive A/B slot, sandbox preflight with
-    /// the live composed config, then ask L1 to probe and promote it.
-    pub fn install_core_update(
+    fn stage_release_package(
         &self,
         release: &TrackRelease,
         proxy_port: Option<u16>,
-        core_exe: &Path,
-    ) -> Result<String, String> {
+    ) -> Result<StagedPackage, String> {
         language_gate(release)?;
-        let Some(asset) = release.core.as_ref() else {
-            return Err("manifest has no core asset for this release".to_string());
-        };
-        let bytes = download_verified(asset, &self.public_key, proxy_port)?;
-        let manifest_path = self.home.join("manifest.json");
-        let manifest: Value = serde_json::from_slice(
-            &fs::read(&manifest_path).map_err(|e| format!("cannot read manifest.json: {e}"))?,
-        )
-        .map_err(|e| format!("invalid manifest.json: {e}"))?;
-        let active = manifest
-            .get("active_slot")
-            .and_then(Value::as_str)
-            .unwrap_or("slot-a");
-        let candidate = if active == "slot-a" {
-            "slot-b"
-        } else {
-            "slot-a"
-        };
-        let slot_dir = self.home.join("cores").join(candidate);
-        fs::create_dir_all(&slot_dir).map_err(|e| e.to_string())?;
-        let binary = slot_dir.join("mihomo.exe");
-        let staged = slot_dir.join("mihomo-pending.exe");
-        let _ = fs::remove_file(&staged);
-        weir_contract::write_bytes_atomic(&staged, &bytes).map_err(|e| e.to_string())?;
-        let mut preflight_cmd = Command::new(&staged);
-        preflight_cmd
-            .arg("-t")
-            .arg("-f")
-            .arg(self.home.join("run").join("config.json"))
-            .arg("-d")
-            .arg(self.home.join("run").join("preflight"));
-        let (preflight_status, preflight_log) = run_command_with_deadline(
-            preflight_cmd,
-            Duration::from_secs(20),
-            &slot_dir.join("preflight.log"),
-        )
-        .map_err(|e| format!("candidate core preflight failed to start: {e}"))?;
-        if !preflight_status.success() {
-            let _ = fs::remove_file(&staged);
+        validate_release_package(release)?;
+        let package = release
+            .package
+            .as_ref()
+            .ok_or_else(|| "manifest release has no package payload".to_string())?;
+        let expected_sha = package.sha256.trim().to_ascii_lowercase();
+        if let Ok(staged) = load_staged_update(&self.home)
+            && staged.version == release.version
+            && staged.lang.eq_ignore_ascii_case(release.lang.trim())
+            && staged.package_sha256.eq_ignore_ascii_case(&expected_sha)
+        {
+            verify_staged_assets(&staged, release)?;
+            return Ok(staged);
+        }
+        let response = http_get(&package.url, None, proxy_port, MAX_PACKAGE_BYTES)
+            .map_err(|err| format!("package download failed: {}", err.detail()))?;
+        if response.status != 200 {
             return Err(format!(
-                "candidate core failed mihomo -t: {}",
-                String::from_utf8_lossy(&preflight_log).trim()
+                "package download returned HTTP {}",
+                response.status
             ));
         }
-        let prev = slot_dir.join("mihomo.exe.prev");
-        let had_prev = if binary.exists() {
-            fs::copy(&binary, &prev).is_ok()
-        } else {
-            false
-        };
-        fs::rename(&staged, &binary).map_err(|e| e.to_string())?;
-        let mut switch_cmd = Command::new(core_exe);
-        switch_cmd.args(["rpc", "switch-slot", candidate]);
-        let (switch_status, output) = match run_command_with_deadline(
-            switch_cmd,
-            Duration::from_secs(45),
-            &slot_dir.join("switch-slot.log"),
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                if had_prev {
-                    let _ = fs::rename(&prev, &binary);
-                } else {
-                    let _ = fs::remove_file(&binary);
-                }
-                return Err(format!("cannot invoke supervisor switch-slot: {err}"));
-            }
-        };
-        if !switch_status.success() {
-            if had_prev {
-                let _ = fs::rename(&prev, &binary);
-            } else {
-                let _ = fs::remove_file(&binary);
-            }
+        if package.size > 0 && response.body.len() as u64 != package.size {
             return Err(format!(
-                "supervisor switch-slot failed: {}",
-                String::from_utf8_lossy(&output).trim()
+                "package size mismatch: expected {} bytes, got {}",
+                package.size,
+                response.body.len()
             ));
         }
-        let snapshot: Value = serde_json::from_slice(&output).unwrap_or(Value::Null);
-        let slot_now = snapshot.get("slot").and_then(Value::as_str).unwrap_or("");
-        if slot_now != candidate || snapshot.get("last_failover").is_some_and(|v| !v.is_null()) {
-            if had_prev {
-                let _ = fs::rename(&prev, &binary);
-            } else {
-                let _ = fs::remove_file(&binary);
-            }
-            return Err(format!(
-                "candidate {candidate} failed 10s probe; supervisor rolled back"
-            ));
+        let actual = sha256_hex(&response.body);
+        if !actual.eq_ignore_ascii_case(&expected_sha) {
+            return Err("package sha256 mismatch".to_string());
         }
-        self.record_status(UpdateTrack::Stable, "core_ready", candidate);
-        Ok(candidate.to_string())
+        let staged = stage_package(
+            &self.home,
+            &release.version,
+            &release.lang,
+            &response.body,
+            &expected_sha,
+        )?;
+        if let Err(err) = verify_staged_assets(&staged, release) {
+            clear_staged_update(&self.home);
+            return Err(err);
+        }
+        Ok(staged)
     }
 
     fn record_status(&self, track: UpdateTrack, status: &str, detail: &str) {
@@ -583,26 +543,6 @@ pub fn language_gate(release: &TrackRelease) -> Result<(), String> {
     Err(format!(
         "release language mismatch: package is `{expected}`, manifest offers `{found}`"
     ))
-}
-
-fn download_verified(
-    asset: &crate::model::UpdateAsset,
-    public_key: &str,
-    proxy_port: Option<u16>,
-) -> Result<Vec<u8>, String> {
-    if asset.size > MAX_UPDATE_ASSET_BYTES as u64 {
-        return Err(format!(
-            "asset size {} exceeds the {} byte limit",
-            asset.size, MAX_UPDATE_ASSET_BYTES
-        ));
-    }
-    let response = http_get(&asset.url, None, proxy_port, MAX_UPDATE_ASSET_BYTES)
-        .map_err(|err| format!("download failed: {}", err.detail()))?;
-    if response.status != 200 {
-        return Err(format!("download returned HTTP {}", response.status));
-    }
-    verify_bytes(&response.body, asset, public_key)?;
-    Ok(response.body)
 }
 
 fn sibling_signature_url(feed_url: &str) -> String {
@@ -761,6 +701,48 @@ fn is_timeout_detail(detail: &str) -> bool {
         || lower.contains("deadline exceeded")
 }
 
+fn validate_release_package(release: &TrackRelease) -> Result<(), String> {
+    let Some(package) = release.package.as_ref() else {
+        return Err("manifest release has no package payload".to_string());
+    };
+    if package.url.trim().is_empty() {
+        return Err("package payload URL is empty".to_string());
+    }
+    let digest = package.sha256.trim();
+    if digest.len() != 64 || !digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err("package payload digest is invalid".to_string());
+    }
+    if package.size > MAX_PACKAGE_BYTES as u64 {
+        return Err("package payload exceeds the size limit".to_string());
+    }
+    Ok(())
+}
+
+fn verify_staged_asset(
+    staged: &StagedPackage,
+    path: &str,
+    asset: &UpdateAsset,
+) -> Result<(), String> {
+    let Some(file) = staged.files.iter().find(|file| file.path == path) else {
+        return Err("staged package is missing a manifest-declared binary".to_string());
+    };
+    if asset.size > 0 && file.size != asset.size {
+        return Err("staged binary size does not match the signed manifest".to_string());
+    }
+    if !file.sha256.eq_ignore_ascii_case(asset.sha256.trim()) {
+        return Err("staged binary digest does not match the signed manifest".to_string());
+    }
+    Ok(())
+}
+
+fn verify_staged_assets(staged: &StagedPackage, release: &TrackRelease) -> Result<(), String> {
+    verify_staged_asset(staged, "Weir.exe", &release.ui)?;
+    if let Some(core) = release.core.as_ref() {
+        verify_staged_asset(staged, "bin/mihomo.exe", core)?;
+    }
+    Ok(())
+}
+
 fn classify_error_detail(detail: &str) -> CheckErrorKind {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("minisign")
@@ -770,16 +752,12 @@ fn classify_error_detail(detail: &str) -> CheckErrorKind {
         CheckErrorKind::SignatureRejected
     } else if is_timeout_detail(detail) {
         CheckErrorKind::NetworkTimeout
-    } else if lower.contains("proxy")
-        || lower.contains("connection refused")
-        || lower.contains("actively refused")
-    {
-        CheckErrorKind::ProxyUnavailable
     } else if lower.contains("http ")
         || lower.contains("redirect")
         || lower.contains("manifest")
         || lower.contains("language mismatch")
         || lower.contains("schema")
+        || lower.contains("package payload")
     {
         CheckErrorKind::SourceRejected
     } else {
@@ -789,15 +767,15 @@ fn classify_error_detail(detail: &str) -> CheckErrorKind {
 
 #[derive(Debug)]
 enum HttpError {
-    Transport { detail: String, via_proxy: bool },
+    Transport { detail: String, proxy_only: bool },
     Source(String),
 }
 
 impl HttpError {
-    fn transport(detail: impl Into<String>, via_proxy: bool) -> Self {
+    fn transport(detail: impl Into<String>, proxy_only: bool) -> Self {
         Self::Transport {
             detail: detail.into(),
-            via_proxy,
+            proxy_only,
         }
     }
 
@@ -810,10 +788,10 @@ impl HttpError {
     fn into_check_error(self) -> CheckError {
         match self {
             Self::Source(detail) => CheckError::new(CheckErrorKind::SourceRejected, detail),
-            Self::Transport { detail, via_proxy } => {
+            Self::Transport { detail, proxy_only } => {
                 let kind = if is_timeout_detail(&detail) {
                     CheckErrorKind::NetworkTimeout
-                } else if via_proxy {
+                } else if proxy_only {
                     CheckErrorKind::ProxyUnavailable
                 } else {
                     CheckErrorKind::Other
@@ -836,12 +814,14 @@ impl HttpError {
                     ..
                 },
             ) => {
+                // Both routes already failed. This is a general transport
+                // failure, never a definitive "local proxy not ready" verdict.
                 let timeout = is_timeout_detail(&proxy_detail) || is_timeout_detail(&direct_detail);
                 Self::Transport {
                     detail: format!(
                         "proxy request failed: {proxy_detail}; direct request failed: {direct_detail}"
                     ),
-                    via_proxy: !timeout,
+                    proxy_only: timeout,
                 }
             }
             (Self::Source(detail), _) => Self::Source(detail),
@@ -966,42 +946,18 @@ fn request(
     }
 }
 
-fn run_command_with_deadline(
-    mut command: Command,
-    timeout: Duration,
-    log_path: &Path,
-) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
-    let log = fs::File::create(log_path).map_err(|e| e.to_string())?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
-        .stderr(Stdio::from(log));
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            let mut output = Vec::new();
-            let _ = fs::File::open(log_path).and_then(|mut file| file.read_to_end(&mut output));
-            let _ = fs::remove_file(log_path);
-            return Ok((status, output));
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(log_path);
-            return Err(format!("command timed out after {}s", timeout.as_secs()));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::{Arc, Mutex as StdMutex};
 
+    use serde_json::Value;
+
+    use crate::boot_guard::prev_path_for;
     use crate::test_http::{MockHttpRequest, MockHttpResponse, MockHttpServer};
+    use crate::test_zip::valid_package_bytes;
 
     fn engine() -> UpdateEngine {
         UpdateEngine {
@@ -1059,6 +1015,7 @@ mod tests {
         core_url: &str,
         core_bytes: &[u8],
         core_signature: &str,
+        package_url: &str,
     ) -> Vec<u8> {
         let asset = |url: &str, bytes: &[u8], signature: &str| {
             json!({
@@ -1068,6 +1025,7 @@ mod tests {
                 "signature": signature,
             })
         };
+        let package_bytes = valid_package_bytes(ui_bytes, core_bytes, &[]);
         let mut channels = serde_json::Map::new();
         channels.insert(
             track.to_string(),
@@ -1078,11 +1036,16 @@ mod tests {
                 "lang": lang,
                 "ui": asset(ui_url, ui_bytes, ui_signature),
                 "core": asset(core_url, core_bytes, core_signature),
+                "package": {
+                    "url": package_url,
+                    "sha256": sha256_hex(&package_bytes),
+                    "size": package_bytes.len(),
+                },
             }),
         );
         serde_json::to_vec(&json!({
-            "schema": 1,
-            "min_contract": 1,
+            "schema": UPDATE_MANIFEST_SCHEMA,
+            "min_contract": UPDATE_CONTRACT_VERSION,
             "core_recommended": "v1.19.35",
             "channels": Value::Object(channels),
         }))
@@ -1110,6 +1073,11 @@ mod tests {
                         "sha256": "00".repeat(32),
                         "size": 1,
                         "signature": "sig",
+                    },
+                    "package": {
+                        "url": "https://example.test/Weir-zh-portable.zip",
+                        "sha256": "11".repeat(32),
+                        "size": 1,
                     },
                 }),
             );
@@ -1213,6 +1181,7 @@ mod tests {
             lang: lang.into(),
             ui: asset.clone(),
             core: None,
+            package: None,
         };
         assert!(language_gate(&release(weir_contract::build_info::LANG_CODE)).is_ok());
         let other = if weir_contract::build_info::LANG_CODE == "zh" {
@@ -1402,7 +1371,13 @@ mod tests {
         let invalid_cases: Vec<(&str, Vec<u8>, bool)> = vec![
             (
                 "schema",
-                manifest_with_fields("0.3.0-preview.2", lang, 2, 1, Some("nightly")),
+                manifest_with_fields(
+                    "0.3.0-preview.2",
+                    lang,
+                    UPDATE_MANIFEST_SCHEMA + 1,
+                    UPDATE_CONTRACT_VERSION,
+                    Some("nightly"),
+                ),
                 true,
             ),
             (
@@ -1410,20 +1385,32 @@ mod tests {
                 manifest_with_fields(
                     "0.3.0-preview.2",
                     lang,
-                    1,
-                    CONTRACT_VERSION + 1,
+                    UPDATE_MANIFEST_SCHEMA,
+                    UPDATE_CONTRACT_VERSION + 1,
                     Some("nightly"),
                 ),
                 true,
             ),
             (
                 "track",
-                manifest_with_fields("0.3.0-preview.2", lang, 1, 1, Some("stable")),
+                manifest_with_fields(
+                    "0.3.0-preview.2",
+                    lang,
+                    UPDATE_MANIFEST_SCHEMA,
+                    UPDATE_CONTRACT_VERSION,
+                    Some("stable"),
+                ),
                 true,
             ),
             (
                 "language",
-                manifest_with_fields("0.3.0-preview.2", other_lang, 1, 1, Some("nightly")),
+                manifest_with_fields(
+                    "0.3.0-preview.2",
+                    other_lang,
+                    UPDATE_MANIFEST_SCHEMA,
+                    UPDATE_CONTRACT_VERSION,
+                    Some("nightly"),
+                ),
                 true,
             ),
             (
@@ -1433,7 +1420,13 @@ mod tests {
             ),
             (
                 "signature",
-                manifest_with_fields("0.3.0-preview.2", lang, 1, 1, Some("nightly")),
+                manifest_with_fields(
+                    "0.3.0-preview.2",
+                    lang,
+                    UPDATE_MANIFEST_SCHEMA,
+                    UPDATE_CONTRACT_VERSION,
+                    Some("nightly"),
+                ),
                 false,
             ),
         ];
@@ -1482,7 +1475,13 @@ mod tests {
             public_key,
             exe: PathBuf::from("Weir.exe"),
         };
-        let valid = manifest_with_fields("0.3.0-preview.2", lang, 1, 1, Some("nightly"));
+        let valid = manifest_with_fields(
+            "0.3.0-preview.2",
+            lang,
+            UPDATE_MANIFEST_SCHEMA,
+            UPDATE_CONTRACT_VERSION,
+            Some("nightly"),
+        );
         let valid_etag = format!("\"{}\"", &sha256_hex(&valid)[..24]);
         feed.set_route(&manifest_path, valid.clone());
         feed.set_route(&sig_path, sign_bytes(&pair, &valid).into_bytes());
@@ -1529,6 +1528,7 @@ mod tests {
             let preview_ui_url = format!("{base}/assets/preview-ui.exe");
             let stable_ui_url = format!("{base}/assets/stable-ui.exe");
             let core_url = format!("{base}/assets/mihomo.exe");
+            let package_url = format!("{base}/assets/package.zip");
             let nightly = manifest_bytes(
                 "nightly",
                 "0.3.0-preview.2",
@@ -1539,6 +1539,7 @@ mod tests {
                 &core_url,
                 &core,
                 &core_sig,
+                &package_url,
             );
             let nightly_sig = sign_bytes(&pair, &nightly);
             let nightly_path = format!("/nightly/update-manifest-{lang}.json");
@@ -1555,6 +1556,7 @@ mod tests {
                 &core_url,
                 &core,
                 &core_sig,
+                &package_url,
             );
             let stable_sig = sign_bytes(&pair, &stable);
             let stable_path = format!("/stable/update-manifest-{lang}.json");
@@ -1819,7 +1821,9 @@ mod tests {
         let asset_base = format!("/assets/{track}/{version}");
         let ui_url = feed.url(&format!("{asset_base}/Weir-{lang}.exe"));
         let core_url = feed.url(&format!("{asset_base}/mihomo.exe"));
+        let package_url = feed.url(&format!("{asset_base}/Weir-{lang}-portable.zip"));
         let core_bytes = b"core-binary-fixture".to_vec();
+        let package_bytes = valid_package_bytes(ui_bytes, &core_bytes, &[]);
         let ui_sig = sign_bytes(pair, ui_bytes);
         let core_sig = sign_bytes(pair, &core_bytes);
         let manifest = manifest_bytes(
@@ -1832,6 +1836,7 @@ mod tests {
             &core_url,
             &core_bytes,
             &core_sig,
+            &package_url,
         );
         let manifest_path = format!("/{track}/update-manifest-{lang}.json");
         let signature = sign_bytes(pair, &manifest);
@@ -1839,6 +1844,10 @@ mod tests {
         feed.set_route(&format!("{manifest_path}.minisig"), signature.into_bytes());
         feed.set_route(&format!("{asset_base}/Weir-{lang}.exe"), ui_bytes.to_vec());
         feed.set_route(&format!("{asset_base}/mihomo.exe"), core_bytes);
+        feed.set_route(
+            &format!("{asset_base}/Weir-{lang}-portable.zip"),
+            package_bytes,
+        );
         (manifest_path, manifest)
     }
 
@@ -1860,6 +1869,24 @@ mod tests {
     fn seed_exe(home: &Path, bytes: &[u8]) -> PathBuf {
         let exe = home.join("Weir.exe");
         fs::write(&exe, bytes).expect("write fixture exe");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("create fixture bin");
+        for (name, data) in [
+            ("weir.exe", b"old-cli-fixture".as_slice()),
+            ("mihomo.exe", b"old-core-fixture".as_slice()),
+            ("weir-tun-service.exe", b"old-tun-fixture".as_slice()),
+            (
+                "weir-tun-service-install.exe",
+                b"old-tun-install".as_slice(),
+            ),
+            (
+                "weir-tun-service-uninstall.exe",
+                b"old-tun-uninstall".as_slice(),
+            ),
+            ("weir-uninstall.exe", b"old-uninstaller".as_slice()),
+        ] {
+            fs::write(bin.join(name), data).expect("write fixture bin file");
+        }
         exe
     }
 
@@ -1884,7 +1911,11 @@ mod tests {
         }
     }
 
-    fn simulated_replace(exe: &Path) -> impl FnOnce(&Path) -> Result<(), String> + '_ {
+    fn simulated_replace(_exe: &Path) -> impl FnOnce(&Path) -> Result<(), String> + '_ {
+        move |_staged| Ok(())
+    }
+
+    fn restore_exe_replace(exe: &Path) -> impl FnOnce(&Path) -> Result<(), String> + '_ {
         move |staged| {
             fs::copy(staged, exe)
                 .map(|_| ())
@@ -1994,12 +2025,19 @@ mod tests {
         );
         assert_eq!(fs::read(&exe).expect("installed exe"), stable_ui);
         assert_eq!(
-            fs::read(prev_path_for(&exe)).expect("prev backup"),
+            fs::read(
+                home.join("updater")
+                    .join("rollback")
+                    .join("0.3.0")
+                    .join("Weir.exe")
+            )
+            .expect("rollback package exe"),
             original
         );
         let guard = crate::boot_guard::load_state(&home);
         assert_eq!(guard.pending_version.as_deref(), Some("0.3.1"));
         assert_eq!(guard.current_version, "0.3.0");
+        assert!(guard.pending_rollback_dir.contains("0.3.0"));
         let status = read_status_json(&home);
         assert_eq!(status["track"], "stable");
         assert_eq!(status["status"], "ready");
@@ -2150,7 +2188,13 @@ mod tests {
         );
         assert_eq!(fs::read(&exe).expect("installed preview exe"), preview_2);
         assert_eq!(
-            fs::read(prev_path_for(&exe)).expect("prev backup"),
+            fs::read(
+                home.join("updater")
+                    .join("rollback")
+                    .join("0.3.0-preview.1")
+                    .join("Weir.exe")
+            )
+            .expect("rollback package exe"),
             preview_1
         );
         let guard = crate::boot_guard::load_state(&home);
@@ -2323,7 +2367,13 @@ mod tests {
             older_preview_ui
         );
         assert_eq!(
-            fs::read(prev_path_for(&exe)).expect("prev backup"),
+            fs::read(
+                home.join("updater")
+                    .join("rollback")
+                    .join("0.3.0")
+                    .join("Weir.exe")
+            )
+            .expect("rollback package exe"),
             original
         );
         let guard = crate::boot_guard::load_state(&home);
@@ -2459,7 +2509,13 @@ mod tests {
         );
         assert_eq!(fs::read(&exe).expect("installed stable exe"), stable_ui);
         assert_eq!(
-            fs::read(prev_path_for(&exe)).expect("prev backup"),
+            fs::read(
+                home.join("updater")
+                    .join("rollback")
+                    .join("0.3.1-preview.2")
+                    .join("Weir.exe")
+            )
+            .expect("rollback package exe"),
             original
         );
         let guard = crate::boot_guard::load_state(&home);
@@ -2566,19 +2622,37 @@ mod tests {
         let rejection_cases: Vec<(&str, Vec<u8>, CheckErrorKind, &str)> = vec![
             (
                 "min_contract",
-                manifest_with_fields("0.3.1", lang, 1, CONTRACT_VERSION + 1, Some("stable")),
+                manifest_with_fields(
+                    "0.3.1",
+                    lang,
+                    UPDATE_MANIFEST_SCHEMA,
+                    UPDATE_CONTRACT_VERSION + 1,
+                    Some("stable"),
+                ),
                 CheckErrorKind::SourceRejected,
                 "contract",
             ),
             (
                 "language",
-                manifest_with_fields("0.3.1", other_lang, 1, 1, Some("stable")),
+                manifest_with_fields(
+                    "0.3.1",
+                    other_lang,
+                    UPDATE_MANIFEST_SCHEMA,
+                    UPDATE_CONTRACT_VERSION,
+                    Some("stable"),
+                ),
                 CheckErrorKind::SourceRejected,
                 "language mismatch",
             ),
             (
                 "missing_stable",
-                manifest_with_fields("0.3.1", lang, 1, 1, Some("nightly")),
+                manifest_with_fields(
+                    "0.3.1",
+                    lang,
+                    UPDATE_MANIFEST_SCHEMA,
+                    UPDATE_CONTRACT_VERSION,
+                    Some("nightly"),
+                ),
                 CheckErrorKind::SourceRejected,
                 "no stable release in manifest",
             ),
@@ -2849,7 +2923,13 @@ mod tests {
         );
         assert_eq!(fs::read(&exe).expect("installed bad exe"), bad_ui);
         assert_eq!(
-            fs::read(prev_path_for(&exe)).expect("prev backup"),
+            fs::read(
+                home.join("updater")
+                    .join("rollback")
+                    .join("0.3.0")
+                    .join("Weir.exe")
+            )
+            .expect("rollback package exe"),
             original
         );
         assert!(engine.etag_path(UpdateTrack::Stable).exists());
@@ -2872,7 +2952,7 @@ mod tests {
             &home,
             &exe,
             "0.3.1",
-            simulated_replace(&exe),
+            restore_exe_replace(&exe),
         );
         assert!(
             matches!(
@@ -2985,9 +3065,11 @@ mod tests {
         assert!(guard.pending_lang.is_empty());
         assert!(guard.pending_from_version.is_empty());
         assert!(guard.pending_prev_sha256.is_empty());
+        assert!(guard.pending_rollback_dir.is_empty());
+        assert!(guard.pending_package_sha256.is_empty());
+        assert!(guard.pending_rollback_sha256.is_empty());
         assert!(!guard.pending_active);
         assert_eq!(guard.startup_crashes, 0);
-        assert!(guard.healthy);
         let status = read_status_json(&home);
         assert_eq!(status["track"], "stable");
         assert_eq!(status["status"], "error");

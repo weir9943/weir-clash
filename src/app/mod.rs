@@ -50,11 +50,15 @@ gpui_kit::actions!(
 mod settings;
 mod view;
 
+use settings::PortApplyTracker as PortApplyTrackerState;
 #[cfg(test)]
 pub(crate) use settings::parse_preferred_port_input;
-pub use settings::{LaunchOptions, SettingsState};
 #[cfg(test)]
-pub(crate) use settings::{mark_update_channel_selected, sync_prefs_from_settings};
+pub(crate) use settings::{
+    DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, mark_update_channel_selected,
+    port_apply_notice, sync_prefs_from_settings,
+};
+pub use settings::{LaunchOptions, SettingsState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisibilityEffect {
@@ -359,6 +363,7 @@ pub struct WeirApp {
     pub(crate) tun_error: Option<String>,
     pub(crate) external_notice: Option<String>,
     external_notice_fp: Option<String>,
+    pub(crate) version_notice: Option<String>,
     pub(crate) console: Option<crate::console::ConsoleState>,
     pub(crate) console_sandbox: Option<String>,
     pub(crate) about_copied: bool,
@@ -388,6 +393,7 @@ pub struct WeirApp {
     last_subscription_notice: String,
     last_subscription_notice_seq: Option<u64>,
     port_conflict_notice_fp: Option<u16>,
+    port_apply: PortApplyTrackerState,
     last_subscription_busy: bool,
     pub(crate) pending_profile_notice_seq: Option<u64>,
     _subscriptions: Vec<Subscription>,
@@ -807,6 +813,7 @@ impl WeirApp {
             tun_error: None,
             external_notice: None,
             external_notice_fp: None,
+            version_notice: None,
             console: launch
                 .open_console
                 .then(|| crate::console::ConsoleState::new(launch.console_sandbox.clone())),
@@ -838,6 +845,7 @@ impl WeirApp {
             last_subscription_notice: String::new(),
             last_subscription_notice_seq: None,
             port_conflict_notice_fp: None,
+            port_apply: PortApplyTrackerState::new(),
             last_subscription_busy: false,
             pending_profile_notice_seq: None,
             _subscriptions: subscriptions,
@@ -895,6 +903,14 @@ impl WeirApp {
                             BridgeEvent::Offline(reason) => {
                                 app.apply_supervisor_offline(&reason, cx);
                             }
+                            BridgeEvent::HandshakeNotice(notice) => {
+                                if notice.trim().is_empty() {
+                                    app.version_notice = None;
+                                } else {
+                                    app.version_notice = Some(notice);
+                                }
+                                cx.notify();
+                            }
                             BridgeEvent::ActionResult { op, ok, message } => {
                                 app.apply_bridge_action(op, ok, message, cx);
                             }
@@ -905,6 +921,23 @@ impl WeirApp {
                                 message,
                             } => {
                                 app.apply_bridge_data(op, ok, data, message, cx);
+                            }
+                            BridgeEvent::PortApplyResult {
+                                request_seq,
+                                ok,
+                                message,
+                                conflict,
+                                actual_port,
+                            } => {
+                                if let Some(outcome) = app.port_apply.on_rpc_result(
+                                    request_seq,
+                                    ok,
+                                    message,
+                                    conflict,
+                                    actual_port,
+                                ) {
+                                    app.apply_port_apply_outcome(outcome, cx);
+                                }
                             }
                         }
                     }
@@ -948,6 +981,7 @@ impl WeirApp {
                         app.config.validating = false;
                     }
                     app.tick_traffic_freeze(cx);
+                    app.tick_port_apply(cx);
                     if app.stats_enabled && app.stats_last_log.elapsed() >= Duration::from_secs(6) {
                         let (ticker_spawns, edge_starts, pulse_starts) =
                             crate::radial::debug_counters();
@@ -1099,6 +1133,7 @@ impl WeirApp {
         self.tun_notice = None;
         self.takeover_notice = None;
         self.external_notice = None;
+        self.version_notice = None;
         cx.notify();
     }
 
@@ -1589,6 +1624,9 @@ impl WeirApp {
                 self.external_notice_fp = None;
             }
         }
+        if let Some(outcome) = self.port_apply.on_snapshot(&snapshot) {
+            self.apply_port_apply_outcome(outcome, cx);
+        }
         if let Some(conflict) = snapshot.mixed_port_conflict {
             if self.port_conflict_notice_fp != Some(conflict) {
                 self.port_conflict_notice_fp = Some(conflict);
@@ -2076,6 +2114,7 @@ impl WeirApp {
             || self.takeover_notice.is_some()
             || self.tun_error.is_some()
             || self.external_notice.is_some()
+            || self.version_notice.is_some()
     }
 
     pub(crate) fn dismiss_rollback_notice(&mut self, cx: &mut Context<Self>) {

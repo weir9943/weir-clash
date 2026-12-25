@@ -828,6 +828,14 @@ def check_release_pins(root: Path):
         failures.append("release.yml upload asset list count does not match release-pins.json")
     if "core_recommended\": mihomo_version" not in release_text:
         failures.append("release.yml update manifest does not read mihomo version from release-pins env")
+    if not re.search(r'"schema":\s*2\b', release_text) or not re.search(
+        r'"min_contract":\s*2\b', release_text
+    ):
+        failures.append("release.yml update manifest must emit schema 2 and min_contract 2")
+    if '"package": package' not in release_text or 'f"Weir-{lang}-portable.zip"' not in release_text:
+        failures.append("release.yml update manifest must declare the portable package payload")
+    if 'pathlib.Path("dist", package_name).read_bytes()' not in release_text:
+        failures.append("release.yml package payload digest must be computed from the portable zip")
 
     for key in RELEASE_LATEST_KEYS:
         if f'"{key}"' not in release_text and f"'{key}'" not in release_text:

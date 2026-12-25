@@ -106,6 +106,8 @@ Var OldVersion
 Var PrevHash
 Var HashTarget
 Var MarkerPath
+Var RollbackDir
+Var RollbackHash
 
 !macro CheckRunningProcess IMAGE RESULT
   nsExec::ExecToStack '"$SYSDIR\cmd.exe" /C "$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${IMAGE}" /NH | "$SYSDIR\find.exe" /I "${IMAGE}" >NUL'
@@ -197,12 +199,28 @@ FunctionEnd
 !macroend
 
 !macro CleanupFailedInstall
+  Delete "$INSTDIR\runtime\boot_guard-install.json"
+  Delete "$INSTDIR\runtime\boot_guard-install.json.tmp"
   ${If} $HadPrev == "1"
-    Delete "$INSTDIR\runtime\boot_guard-install.json"
-    Delete "$INSTDIR\runtime\boot_guard-install.json.tmp"
-    !insertmacro RestorePrevExe
+    ${If} $RollbackDir != ""
+      Delete "$INSTDIR\Weir.exe"
+      RMDir /r "$INSTDIR\bin"
+      ${If} ${FileExists} "$RollbackDir\Weir.exe"
+        Rename "$RollbackDir\Weir.exe" "$INSTDIR\Weir.exe"
+      ${ElseIf} ${FileExists} "$INSTDIR\Weir.exe.prev"
+        Rename "$INSTDIR\Weir.exe.prev" "$INSTDIR\Weir.exe"
+      ${EndIf}
+      ${If} ${FileExists} "$RollbackDir\bin\*.*"
+        Rename "$RollbackDir\bin" "$INSTDIR\bin"
+      ${EndIf}
+      RMDir /r "$RollbackDir"
+      StrCpy $HadPrev "0"
+    ${Else}
+      !insertmacro RestorePrevExe
+    ${EndIf}
   ${Else}
     Delete "$INSTDIR\Weir.exe"
+    RMDir /r "$INSTDIR\bin"
   ${EndIf}
 !macroend
 
@@ -242,6 +260,83 @@ Function HashFileSha256
   ${EndIf}
 FunctionEnd
 
+; Writes a whole-package SHA-256 rollback manifest for the already moved
+; install snapshot and returns its aggregate digest in $RollbackHash.
+Function WriteRollbackManifest
+  StrCpy $RollbackHash ""
+  ClearErrors
+  FileOpen $ScriptHandle "$PLUGINSDIR\weir-rollback.ps1" w
+  ${If} ${Errors}
+    Return
+  ${EndIf}
+  FileWrite $ScriptHandle "param([string]$$RollbackDir, [string]$$Version, [string]$$HashOutput)$\r$\n"
+  FileWrite $ScriptHandle "$$ErrorActionPreference = 'Stop'$\r$\n"
+  FileWrite $ScriptHandle "$$root = [System.IO.Path]::GetFullPath($$RollbackDir)$\r$\n"
+  FileWrite $ScriptHandle "$$exe = Join-Path $$root 'Weir.exe'$\r$\n"
+  FileWrite $ScriptHandle "if (-not (Test-Path -LiteralPath $$exe -PathType Leaf)) { exit 1 }$\r$\n"
+  FileWrite $ScriptHandle "$$items = @()$\r$\n"
+  FileWrite $ScriptHandle "$$items += [pscustomobject]@{ path = 'Weir.exe'; full = $$exe }$\r$\n"
+  FileWrite $ScriptHandle "$$bin = Join-Path $$root 'bin'$\r$\n"
+  FileWrite $ScriptHandle "if (Test-Path -LiteralPath $$bin -PathType Container) {$\r$\n"
+  FileWrite $ScriptHandle "  foreach ($$file in (Get-ChildItem -LiteralPath $$bin -File -Force | Sort-Object Name)) {$\r$\n"
+  FileWrite $ScriptHandle "    $$items += [pscustomobject]@{ path = ('bin/' + $$file.Name); full = $$file.FullName }$\r$\n"
+  FileWrite $ScriptHandle "  }$\r$\n"
+  FileWrite $ScriptHandle "}$\r$\n"
+  FileWrite $ScriptHandle "$$ordered = @()$\r$\n"
+  FileWrite $ScriptHandle "$$pool = New-Object System.Collections.ArrayList$\r$\n"
+  FileWrite $ScriptHandle "foreach ($$entry in $$items) { [void]$$pool.Add($$entry) }$\r$\n"
+  FileWrite $ScriptHandle "while ($$pool.Count -gt 0) {$\r$\n"
+  FileWrite $ScriptHandle "  $$best = 0$\r$\n"
+  FileWrite $ScriptHandle "  for ($$i = 1; $$i -lt $$pool.Count; $$i++) {$\r$\n"
+  FileWrite $ScriptHandle "    if ([string]::CompareOrdinal($$pool[$$i].path, $$pool[$$best].path) -lt 0) { $$best = $$i }$\r$\n"
+  FileWrite $ScriptHandle "  }$\r$\n"
+  FileWrite $ScriptHandle "  $$ordered += $$pool[$$best]$\r$\n"
+  FileWrite $ScriptHandle "  $$pool.RemoveAt($$best)$\r$\n"
+  FileWrite $ScriptHandle "}$\r$\n"
+  FileWrite $ScriptHandle "$$files = @()$\r$\n"
+  FileWrite $ScriptHandle "$$sb = New-Object System.Text.StringBuilder$\r$\n"
+  FileWrite $ScriptHandle "foreach ($$item in $$ordered) {$\r$\n"
+  FileWrite $ScriptHandle "  $$info = Get-Item -LiteralPath $$item.full -Force$\r$\n"
+  FileWrite $ScriptHandle "  $$hash = (Get-FileHash -LiteralPath $$item.full -Algorithm SHA256).Hash.ToLowerInvariant()$\r$\n"
+  FileWrite $ScriptHandle "  $$files += [ordered]@{ path = $$item.path; sha256 = $$hash; size = [int64]$$info.Length }$\r$\n"
+  FileWrite $ScriptHandle "  [void]$$sb.Append($$item.path)$\r$\n"
+  FileWrite $ScriptHandle "  [void]$$sb.Append([char]0)$\r$\n"
+  FileWrite $ScriptHandle "  [void]$$sb.Append($$hash)$\r$\n"
+  FileWrite $ScriptHandle "  [void]$$sb.Append([char]10)$\r$\n"
+  FileWrite $ScriptHandle "}$\r$\n"
+  FileWrite $ScriptHandle "$$sha = [System.Security.Cryptography.SHA256]::Create()$\r$\n"
+  FileWrite $ScriptHandle "$$aggregate = ([System.BitConverter]::ToString($$sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($$sb.ToString())))).Replace('-', '').ToLowerInvariant()$\r$\n"
+  FileWrite $ScriptHandle "$$sha.Dispose()$\r$\n"
+  FileWrite $ScriptHandle "$$manifest = [ordered]@{ schema = 1; version = $$Version; files = $$files; aggregate_sha256 = $$aggregate; created_at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') }$\r$\n"
+  FileWrite $ScriptHandle "$$json = $$manifest | ConvertTo-Json -Depth 6 -Compress$\r$\n"
+  FileWrite $ScriptHandle "$$manifestPath = Join-Path $$root 'manifest.json'$\r$\n"
+  FileWrite $ScriptHandle "$$tmp = $$manifestPath + '.tmp'$\r$\n"
+  FileWrite $ScriptHandle "$$utf8 = New-Object System.Text.UTF8Encoding($$false)$\r$\n"
+  FileWrite $ScriptHandle "[System.IO.File]::WriteAllText($$tmp, $$json, $$utf8)$\r$\n"
+  FileWrite $ScriptHandle "Move-Item -LiteralPath $$tmp -Destination $$manifestPath -Force$\r$\n"
+  FileWrite $ScriptHandle "[System.IO.File]::WriteAllText($$HashOutput, $$aggregate, $$utf8)$\r$\n"
+  FileClose $ScriptHandle
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\weir-rollback.ps1" "$RollbackDir" "$OldVersion" "$PLUGINSDIR\weir-rollback.txt"'
+  Pop $ProcRc
+  Pop $ProcOut
+  ${If} $ProcRc == "0"
+    ClearErrors
+    FileOpen $ScriptHandle "$PLUGINSDIR\weir-rollback.txt" r
+    ${If} ${Errors}
+      StrCpy $RollbackHash ""
+    ${Else}
+      StrCpy $RollbackHash ""
+      FileRead $ScriptHandle $RollbackHash 65
+      FileClose $ScriptHandle
+      StrCpy $RollbackHash $RollbackHash 64
+      StrLen $0 $RollbackHash
+      ${If} $0 != 64
+        StrCpy $RollbackHash ""
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 ; Writes runtime\boot_guard-install.json atomically through PowerShell so
 ; versions are JSON escaped. The updater consumes and removes the marker on
 ; the first launch of the target version.
@@ -252,9 +347,9 @@ Function ArmBootGuardMarker
   ${If} ${Errors}
     Return
   ${EndIf}
-  FileWrite $ScriptHandle "param([string]$$MarkerPath, [string]$$FromVersion, [string]$$ToVersion, [string]$$PrevSha256, [string]$$Lang)$\r$\n"
+  FileWrite $ScriptHandle "param([string]$$MarkerPath, [string]$$FromVersion, [string]$$ToVersion, [string]$$PrevSha256, [string]$$Lang, [string]$$RollbackDir, [string]$$RollbackSha256)$\r$\n"
   FileWrite $ScriptHandle "$$ErrorActionPreference = 'Stop'$\r$\n"
-  FileWrite $ScriptHandle "$$payload = [ordered]@{ schema = 1; from_version = $$FromVersion; to_version = $$ToVersion; prev_sha256 = $$PrevSha256; lang = $$Lang }$\r$\n"
+  FileWrite $ScriptHandle "$$payload = [ordered]@{ schema = 1; from_version = $$FromVersion; to_version = $$ToVersion; prev_sha256 = $$PrevSha256; lang = $$Lang; rollback_dir = $$RollbackDir; rollback_sha256 = $$RollbackSha256 }$\r$\n"
   FileWrite $ScriptHandle "$$json = $$payload | ConvertTo-Json -Compress$\r$\n"
   FileWrite $ScriptHandle "$$dir = [System.IO.Path]::GetDirectoryName($$MarkerPath)$\r$\n"
   FileWrite $ScriptHandle "if ($$dir) { [System.IO.Directory]::CreateDirectory($$dir) | Out-Null }$\r$\n"
@@ -262,7 +357,7 @@ Function ArmBootGuardMarker
   FileWrite $ScriptHandle "[System.IO.File]::WriteAllText($$tmp, $$json, (New-Object System.Text.UTF8Encoding($$false)))$\r$\n"
   FileWrite $ScriptHandle "Move-Item -LiteralPath $$tmp -Destination $$MarkerPath -Force$\r$\n"
   FileClose $ScriptHandle
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\weir-arm-bootguard.ps1" "$MarkerPath" "$OldVersion" "${WEIR_VERSION}" "$PrevHash" "${WEIR_INSTALL_LANG}"'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\weir-arm-bootguard.ps1" "$MarkerPath" "$OldVersion" "${WEIR_VERSION}" "$PrevHash" "${WEIR_INSTALL_LANG}" "$RollbackDir" "$RollbackHash"'
   Pop $ProcRc
   Pop $ProcOut
 FunctionEnd
@@ -275,6 +370,8 @@ Function .onInit
   StrCpy $PrevHash ""
   StrCpy $HashTarget ""
   StrCpy $MarkerPath ""
+  StrCpy $RollbackDir ""
+  StrCpy $RollbackHash ""
   StrCpy $SandboxRoot ""
   ${GetOptions} $CMDLINE "/SANDBOX=" $SandboxRoot
   ${If} $SandboxRoot != ""
@@ -425,6 +522,11 @@ Section "Install"
   Delete "$INSTDIR\restore-*.exe"
   Delete "$INSTDIR\runtime\boot_guard-install.json"
   Delete "$INSTDIR\runtime\boot_guard-install.json.tmp"
+  Delete "$INSTDIR\runtime\updater\staged.json"
+  RMDir /r "$INSTDIR\runtime\updater\staging"
+  RMDir /r "$INSTDIR\runtime\updater\handoff"
+  RMDir /r "$INSTDIR\runtime\updater\rollback"
+  RMDir /r "$INSTDIR\runtime\updater\failed"
   ${If} $HadPrev == "0"
     ; A fresh install has no restorable .prev and must not inherit stale
     ; pending or validator state from an earlier installation.
@@ -436,7 +538,7 @@ Section "Install"
 
   ${If} $HadPrev == "1"
     ; Hash the running binary before moving it aside so Boot Guard can verify
-    ; the Weir.exe.prev backup during rollback.
+    ; the previous package snapshot during rollback.
     StrCpy $HashTarget "$INSTDIR\Weir.exe"
     Call HashFileSha256
     ${If} $PrevHash == ""
@@ -444,20 +546,42 @@ Section "Install"
       Abort "cannot hash existing Weir.exe for rollback protection"
     ${EndIf}
 
-    ${If} ${FileExists} "$INSTDIR\Weir.exe.prev"
-      ClearErrors
-      Delete "$INSTDIR\Weir.exe.prev"
-      ${If} ${Errors}
-        MessageBox MB_OK|MB_ICONSTOP "${WEIR_STR_INSTALL_FAILED}"
-        Abort "cannot remove old Weir.exe.prev backup"
-      ${EndIf}
-    ${EndIf}
-
+    StrCpy $RollbackDir "$INSTDIR\runtime\updater\rollback\installer-previous"
+    RMDir /r "$RollbackDir"
     ClearErrors
-    Rename "$INSTDIR\Weir.exe" "$INSTDIR\Weir.exe.prev"
+    CreateDirectory "$RollbackDir"
     ${If} ${Errors}
       MessageBox MB_OK|MB_ICONSTOP "${WEIR_STR_INSTALL_FAILED}"
-      Abort "cannot move existing Weir.exe to Weir.exe.prev"
+      Abort "cannot create rollback snapshot directory"
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\bin\*.*"
+      ClearErrors
+      Rename "$INSTDIR\bin" "$RollbackDir\bin"
+      ${If} ${Errors}
+        RMDir /r "$RollbackDir"
+        MessageBox MB_OK|MB_ICONSTOP "${WEIR_STR_INSTALL_FAILED}"
+        Abort "cannot move existing bin into rollback snapshot"
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+    Rename "$INSTDIR\Weir.exe" "$RollbackDir\Weir.exe"
+    ${If} ${Errors}
+      ${If} ${FileExists} "$RollbackDir\bin\*.*"
+        Rename "$RollbackDir\bin" "$INSTDIR\bin"
+      ${EndIf}
+      RMDir /r "$RollbackDir"
+      MessageBox MB_OK|MB_ICONSTOP "${WEIR_STR_INSTALL_FAILED}"
+      Abort "cannot move existing Weir.exe into rollback snapshot"
+    ${EndIf}
+    Call WriteRollbackManifest
+    ${If} $RollbackHash == ""
+      Rename "$RollbackDir\Weir.exe" "$INSTDIR\Weir.exe"
+      ${If} ${FileExists} "$RollbackDir\bin\*.*"
+        Rename "$RollbackDir\bin" "$INSTDIR\bin"
+      ${EndIf}
+      RMDir /r "$RollbackDir"
+      MessageBox MB_OK|MB_ICONSTOP "${WEIR_STR_INSTALL_FAILED}"
+      Abort "cannot write rollback snapshot manifest"
     ${EndIf}
 
     SetOutPath "$INSTDIR"
@@ -470,7 +594,7 @@ Section "Install"
     ${EndIf}
 
     ; Arm Boot Guard right after the executable overwrite; a later failure
-    ; removes the marker and restores the previous executable.
+    ; removes the marker and restores the complete previous package snapshot.
     StrCpy $MarkerPath "$INSTDIR\runtime\boot_guard-install.json"
     Call ArmBootGuardMarker
     ${If} $ProcRc != "0"
@@ -568,6 +692,11 @@ Section "Uninstall"
   Delete "$INSTDIR\runtime\boot_guard.json"
   Delete "$INSTDIR\runtime\run\shell-quit-intent"
   Delete "$INSTDIR\runtime\updater\etag-*.txt"
+  Delete "$INSTDIR\runtime\updater\staged.json"
+  RMDir /r "$INSTDIR\runtime\updater\staging"
+  RMDir /r "$INSTDIR\runtime\updater\handoff"
+  RMDir /r "$INSTDIR\runtime\updater\rollback"
+  RMDir /r "$INSTDIR\runtime\updater\failed"
 
   Delete "$INSTDIR\Weir.exe"
   RMDir /r "$INSTDIR\bin"

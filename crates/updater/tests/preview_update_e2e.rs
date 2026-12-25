@@ -1,5 +1,7 @@
 #[path = "../src/test_http.rs"]
 mod test_http;
+#[path = "../src/test_zip.rs"]
+mod test_zip;
 
 use std::collections::HashMap;
 use std::fs;
@@ -7,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use test_http::{MockHttpRequest, MockHttpResponse, MockHttpServer};
+use test_zip::valid_package_bytes;
 use weir_updater::sha256_hex;
 
 const REAL_PREVIEW_2_VERSION: &str = "0.3.0-preview.2";
@@ -124,7 +127,6 @@ fn preview_update_available_ready_and_up_to_date_with_real_manifest_shape() {
     let public_key = pair.pk.to_box().expect("public key box").into_string();
     let helper = PathBuf::from(env!("CARGO_BIN_EXE_weir-update-check"));
     let helper_bytes = fs::read(&helper).expect("read helper");
-    let helper_hash = sha256_hex(&helper_bytes);
     let ui_bytes = b"MZ-weir-preview-ui-fixture-0.3.0-preview.2".to_vec();
     let core_bytes = b"weir-preview-core-fixture".to_vec();
     let ui_sig = sign_bytes(&pair, &ui_bytes);
@@ -133,6 +135,8 @@ fn preview_update_available_ready_and_up_to_date_with_real_manifest_shape() {
     let feed = MockFeed::start(|base| {
         let ui_url = format!("{base}/assets/Weir-{lang}.exe");
         let core_url = format!("{base}/assets/mihomo.exe");
+        let package_url = format!("{base}/assets/Weir-{lang}-portable.zip");
+        let package_bytes = valid_package_bytes(&ui_bytes, &core_bytes, &[]);
         let asset = |url: &str, bytes: &[u8], signature: &str| {
             serde_json::json!({
                 "url": url,
@@ -142,8 +146,8 @@ fn preview_update_available_ready_and_up_to_date_with_real_manifest_shape() {
             })
         };
         let manifest = serde_json::json!({
-            "schema": 1,
-            "min_contract": 1,
+            "schema": 2,
+            "min_contract": 2,
             "core_recommended": "v1.19.35",
             "channels": {
                 "nightly": {
@@ -153,6 +157,11 @@ fn preview_update_available_ready_and_up_to_date_with_real_manifest_shape() {
                     "lang": lang,
                     "ui": asset(&ui_url, &ui_bytes, &ui_sig),
                     "core": asset(&core_url, &core_bytes, &core_sig),
+                    "package": {
+                        "url": package_url,
+                        "sha256": sha256_hex(&package_bytes),
+                        "size": package_bytes.len(),
+                    },
                 }
             }
         });
@@ -167,6 +176,10 @@ fn preview_update_available_ready_and_up_to_date_with_real_manifest_shape() {
         );
         routes.insert(format!("/assets/Weir-{lang}.exe"), ui_bytes.clone());
         routes.insert("/assets/mihomo.exe".into(), core_bytes.clone());
+        routes.insert(
+            format!("/assets/Weir-{lang}-portable.zip"),
+            package_bytes.clone(),
+        );
         routes
     });
     let feed_url = feed.url(&format!("/nightly/update-manifest-{lang}.json"));
@@ -217,26 +230,50 @@ fn preview_update_available_ready_and_up_to_date_with_real_manifest_shape() {
     assert_eq!(
         auto_line,
         format!("check 1: READY version={REAL_PREVIEW_2_VERSION}"),
-        "auto mode must verify the signature and stage the UI update"
+        "auto mode must verify the signature and stage the whole package"
     );
     assert_eq!(
-        fs::read(&auto_exe).expect("auto exe replaced"),
-        ui_bytes,
-        "self-replace must install the verified UI payload"
-    );
-    assert_eq!(
-        fs::read(auto_dir.join("Weir.exe.prev")).expect("previous exe backup"),
+        fs::read(&auto_exe).expect("running exe is not swapped during background staging"),
         helper_bytes,
-        "update must keep a restorable previous executable"
+        "background staging must not replace the running executable"
     );
-    let guard: serde_json::Value = serde_json::from_slice(
-        &fs::read(auto_home.join("boot_guard.json")).expect("read boot guard"),
+    let staged: serde_json::Value = serde_json::from_slice(
+        &fs::read(auto_home.join("updater").join("staged.json")).expect("read staged manifest"),
     )
-    .expect("parse boot guard");
-    assert_eq!(guard["pending_version"], REAL_PREVIEW_2_VERSION);
-    assert_eq!(guard["current_version"], "0.3.0-preview.1");
-    assert_eq!(guard["pending_lang"], lang);
-    assert_eq!(guard["pending_prev_sha256"], helper_hash);
+    .expect("parse staged manifest");
+    assert_eq!(staged["schema"], 1);
+    assert_eq!(staged["version"], REAL_PREVIEW_2_VERSION);
+    assert_eq!(staged["lang"], lang);
+    let payload_exe = auto_home
+        .join("updater")
+        .join("staging")
+        .join(REAL_PREVIEW_2_VERSION)
+        .join("payload")
+        .join("Weir.exe");
+    assert_eq!(
+        fs::read(&payload_exe).expect("staged payload exe"),
+        ui_bytes
+    );
+    assert!(
+        auto_home
+            .join("updater")
+            .join("staging")
+            .join(REAL_PREVIEW_2_VERSION)
+            .join("payload")
+            .join("bin")
+            .join("weir.exe")
+            .is_file(),
+        "staged package must include the complete bin payload"
+    );
+    assert!(
+        !auto_dir.join("Weir.exe.prev").exists(),
+        "staging must not create the legacy single-file .prev backup"
+    );
+    let guard = weir_updater::boot_guard::load_state(&auto_home);
+    assert!(
+        guard.pending_version.is_none(),
+        "staging alone must not arm pending boot guard state"
+    );
     let status: serde_json::Value = serde_json::from_slice(
         &fs::read(auto_home.join("updater").join("status.json")).expect("read update status"),
     )
@@ -303,7 +340,6 @@ fn cross_channel_switch_via_helper_marks_switch_and_installs_target_channel() {
     let public_key = pair.pk.to_box().expect("public key box").into_string();
     let helper = PathBuf::from(env!("CARGO_BIN_EXE_weir-update-check"));
     let helper_bytes = fs::read(&helper).expect("read helper");
-    let helper_hash = sha256_hex(&helper_bytes);
     let stable_ui = b"MZ-weir-stable-ui-fixture-0.3.1".to_vec();
     let preview_ui = b"MZ-weir-preview-ui-fixture-0.3.1-preview.2".to_vec();
     let core_bytes = b"weir-switch-core-fixture".to_vec();
@@ -323,9 +359,13 @@ fn cross_channel_switch_via_helper_marks_switch_and_installs_target_channel() {
         let core_url = format!("{base}/assets/mihomo.exe");
         let stable_ui_url = format!("{base}/assets/Weir-stable-{lang}.exe");
         let preview_ui_url = format!("{base}/assets/Weir-preview-{lang}.exe");
+        let stable_package_url = format!("{base}/assets/Weir-stable-{lang}-portable.zip");
+        let preview_package_url = format!("{base}/assets/Weir-preview-{lang}-portable.zip");
+        let stable_package = valid_package_bytes(&stable_ui, &core_bytes, &[]);
+        let preview_package = valid_package_bytes(&preview_ui, &core_bytes, &[]);
         let stable_manifest = serde_json::json!({
-            "schema": 1,
-            "min_contract": 1,
+            "schema": 2,
+            "min_contract": 2,
             "core_recommended": "v1.19.35",
             "channels": {
                 "stable": {
@@ -335,14 +375,19 @@ fn cross_channel_switch_via_helper_marks_switch_and_installs_target_channel() {
                     "lang": lang,
                     "ui": asset(&stable_ui_url, &stable_ui, &stable_ui_sig),
                     "core": asset(&core_url, &core_bytes, &core_sig),
+                    "package": {
+                        "url": stable_package_url,
+                        "sha256": sha256_hex(&stable_package),
+                        "size": stable_package.len(),
+                    },
                 }
             }
         });
         let stable_manifest = serde_json::to_vec(&stable_manifest).expect("serialize stable");
         let stable_sig = sign_bytes(&pair, &stable_manifest);
         let preview_manifest = serde_json::json!({
-            "schema": 1,
-            "min_contract": 1,
+            "schema": 2,
+            "min_contract": 2,
             "core_recommended": "v1.19.35",
             "channels": {
                 "nightly": {
@@ -352,6 +397,11 @@ fn cross_channel_switch_via_helper_marks_switch_and_installs_target_channel() {
                     "lang": lang,
                     "ui": asset(&preview_ui_url, &preview_ui, &preview_ui_sig),
                     "core": asset(&core_url, &core_bytes, &core_sig),
+                    "package": {
+                        "url": preview_package_url,
+                        "sha256": sha256_hex(&preview_package),
+                        "size": preview_package.len(),
+                    },
                 }
             }
         });
@@ -368,6 +418,14 @@ fn cross_channel_switch_via_helper_marks_switch_and_installs_target_channel() {
         routes.insert(
             format!("/assets/Weir-preview-{lang}.exe"),
             preview_ui.clone(),
+        );
+        routes.insert(
+            format!("/assets/Weir-stable-{lang}-portable.zip"),
+            stable_package,
+        );
+        routes.insert(
+            format!("/assets/Weir-preview-{lang}-portable.zip"),
+            preview_package,
         );
         routes.insert("/assets/mihomo.exe".into(), core_bytes.clone());
         routes
@@ -458,19 +516,31 @@ fn cross_channel_switch_via_helper_marks_switch_and_installs_target_channel() {
         auto_line, "check 1: READY version=0.3.1 switch=true",
         "preview build must explicitly switch to the signed stable release"
     );
-    assert_eq!(fs::read(&auto_exe).expect("auto exe replaced"), stable_ui);
     assert_eq!(
-        fs::read(auto_dir.join("Weir.exe.prev")).expect("previous exe backup"),
+        fs::read(&auto_exe).expect("running exe is not swapped during background staging"),
         helper_bytes
     );
-    let guard: serde_json::Value = serde_json::from_slice(
-        &fs::read(auto_home.join("boot_guard.json")).expect("read boot guard"),
+    let staged: serde_json::Value = serde_json::from_slice(
+        &fs::read(auto_home.join("updater").join("staged.json")).expect("read stable staged"),
     )
-    .expect("parse boot guard");
-    assert_eq!(guard["pending_version"], "0.3.1");
-    assert_eq!(guard["current_version"], "0.4.0-preview.1");
-    assert_eq!(guard["pending_lang"], lang);
-    assert_eq!(guard["pending_prev_sha256"], helper_hash);
+    .expect("parse stable staged");
+    assert_eq!(staged["version"], "0.3.1");
+    assert_eq!(staged["lang"], lang);
+    assert_eq!(
+        fs::read(
+            auto_home
+                .join("updater")
+                .join("staging")
+                .join("0.3.1")
+                .join("payload")
+                .join("Weir.exe")
+        )
+        .expect("stable staged payload"),
+        stable_ui
+    );
+    assert!(!auto_dir.join("Weir.exe.prev").exists());
+    let guard = weir_updater::boot_guard::load_state(&auto_home);
+    assert!(guard.pending_version.is_none());
     let status: serde_json::Value = serde_json::from_slice(
         &fs::read(auto_home.join("updater").join("status.json")).expect("read auto status"),
     )

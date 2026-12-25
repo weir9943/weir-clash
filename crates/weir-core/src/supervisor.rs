@@ -302,9 +302,14 @@ pub struct Supervisor {
     session_end_cleaned: bool,
     paused_takeover: PauseTakeoverMemory,
     last_tun_state_poll: Instant,
+    #[cfg(test)]
+    tun_runtime_hook: Option<TunRuntimeHook>,
     #[cfg(target_os = "windows")]
     child_job: Option<isize>,
 }
+
+#[cfg(test)]
+type TunRuntimeHook = Box<dyn FnMut(&Path, &str, u16) -> Result<(), String> + Send>;
 
 #[cfg(target_os = "windows")]
 mod child_job {
@@ -969,6 +974,8 @@ impl Supervisor {
             session_end_cleaned: false,
             paused_takeover: PauseTakeoverMemory::default(),
             last_tun_state_poll: Instant::now(),
+            #[cfg(test)]
+            tun_runtime_hook: None,
             #[cfg(target_os = "windows")]
             child_job: None,
         };
@@ -1049,7 +1056,7 @@ impl Supervisor {
         // Initial compose + offline preflight. When we just adopted a healthy
         // service-hosted TUN core, verify/write the effective config locally
         // without a redundant PUT /configs (the running core already has it).
-        sup.revalidate_config_with_mode(true, !adopted_tun_core);
+        let _ = sup.revalidate_config_with_mode(true, !adopted_tun_core);
         if sup.tun_enabled {
             sup.sync_tun_runtime_best_effort();
         }
@@ -1545,11 +1552,26 @@ impl Supervisor {
                         json!(port)
                     }
                 };
+                let previous_setting = crate::settings::read_map_or_empty(&self.paths.home)
+                    .get("preferred_mixed_port")
+                    .cloned();
                 match crate::settings::set_value(&self.paths.home, "preferred_mixed_port", value) {
-                    Ok(_) => {
-                        self.revalidate_config(true, true);
-                        RpcResponse::ok(id, self.snapshot_value())
-                    }
+                    Ok(_) => match self.revalidate_config_with_mode(true, true) {
+                        Ok(()) => RpcResponse::ok(id, self.snapshot_value()),
+                        Err(err) => {
+                            if let Err(restore_err) = crate::settings::set_value(
+                                &self.paths.home,
+                                "preferred_mixed_port",
+                                previous_setting.unwrap_or(Value::Null),
+                            ) {
+                                self.log(format!(
+                                    "preferred port settings rollback failed: {}",
+                                    sanitize_text(&restore_err.message)
+                                ));
+                            }
+                            RpcResponse::err(id, err.code, sanitize_text(&err.message))
+                        }
+                    },
                     Err(err) => RpcResponse::err(id, err.code, sanitize_text(&err.message)),
                 }
             }
@@ -2089,10 +2111,10 @@ impl Supervisor {
                 if let Err(err) = app_whitelist::save(&self.paths.home, &new_cfg) {
                     return RpcResponse::err(id, "INTERNAL", sanitize_text(&err));
                 }
-                self.revalidate_config_with_mode(true, true);
+                let _ = self.revalidate_config_with_mode(true, true);
                 if let Some(issue) = self.config.error.clone() {
                     let _ = app_whitelist::save(&self.paths.home, &previous);
-                    self.revalidate_config_with_mode(true, true);
+                    let _ = self.revalidate_config_with_mode(true, true);
                     return RpcResponse::err(id, "CONFIG_REJECTED", sanitize_text(&issue.summary));
                 }
                 self.bump_revision();
@@ -2940,7 +2962,28 @@ impl Supervisor {
     }
 
     fn revalidate_config(&mut self, force: bool, _from_watcher: bool) {
-        self.revalidate_config_with_mode(force, true);
+        if let Err(err) = self.revalidate_config_with_mode(force, true) {
+            self.log(format!("config revalidation failed: {}", err.message));
+        }
+    }
+
+    fn restore_port_state(
+        &mut self,
+        runtime_port: u16,
+        effective: u16,
+        fallback: bool,
+        preferred: Option<u16>,
+        conflict: Option<u16>,
+    ) {
+        self.runtime.mixed_port = runtime_port;
+        self.effective_mixed_port = effective;
+        self.mixed_port_fallback = fallback;
+        self.preferred_mixed_port = preferred;
+        self.mixed_port_conflict = conflict;
+        if let Err(err) = save_runtime_config(&self.paths, &self.runtime) {
+            self.log(format!("persist restored mixed port failed: {err}"));
+        }
+        self.refresh_sysproxy_for_port_change(effective);
     }
 
     fn reconcile_requested_mixed_port(&mut self) -> bool {
@@ -2991,7 +3034,11 @@ impl Supervisor {
         true
     }
 
-    fn revalidate_config_with_mode(&mut self, force: bool, allow_hot_reload: bool) {
+    fn revalidate_config_with_mode(
+        &mut self,
+        force: bool,
+        allow_hot_reload: bool,
+    ) -> Result<(), TunError> {
         let override_path = self.paths.active_override();
         let bytes = fs::read(&override_path).unwrap_or_default();
         let hash = hash_bytes(&bytes);
@@ -3001,7 +3048,7 @@ impl Supervisor {
             .and_then(|profile| fs::read(profile).ok().map(|bytes| hash_bytes(&bytes)));
         if !force && self.last_override_hash == Some(hash) && self.last_profile_hash == profile_hash
         {
-            return;
+            return Ok(());
         }
         self.last_override_hash = Some(hash);
         self.last_profile_hash = profile_hash;
@@ -3011,6 +3058,8 @@ impl Supervisor {
         let previous_fallback = self.mixed_port_fallback;
         let previous_preferred = self.preferred_mixed_port;
         let previous_conflict = self.mixed_port_conflict;
+        let previous_effective_bytes = fs::read(&self.paths.effective_config).ok();
+        let previous_last_good_bytes = fs::read(&self.paths.last_good_config).ok();
         let port_changed = self.reconcile_requested_mixed_port();
         let was_running = self.core_running && self.healthy && !self.tun_enabled;
 
@@ -3025,21 +3074,21 @@ impl Supervisor {
         self.config.seq = self.config.seq.saturating_add(1);
         match result.issue {
             Some(issue) => {
-                if port_changed {
-                    self.runtime.mixed_port = previous_runtime_port;
-                    self.effective_mixed_port = previous_effective;
-                    self.mixed_port_fallback = previous_fallback;
-                    self.preferred_mixed_port = previous_preferred;
-                    self.mixed_port_conflict = previous_conflict;
-                    let _ = save_runtime_config(&self.paths, &self.runtime);
-                    self.refresh_sysproxy_for_port_change(previous_effective);
-                }
+                self.restore_port_state(
+                    previous_runtime_port,
+                    previous_effective,
+                    previous_fallback,
+                    previous_preferred,
+                    previous_conflict,
+                );
                 self.config.verified = false;
+                let summary = sanitize_text(&issue.summary);
                 self.log(format!(
                     "config rejected at {}:{}:{}: {} ({} ms) — previous healthy config stays active",
-                    issue.file, issue.line, issue.column, issue.summary, self.config.duration_ms
+                    issue.file, issue.line, issue.column, summary, self.config.duration_ms
                 ));
                 self.config.error = Some(issue);
+                Err(TunError::new("CONFIG_REJECTED", summary))
             }
             None => {
                 if result.hot_reloaded {
@@ -3049,6 +3098,47 @@ impl Supervisor {
                 self.config.verified = true;
                 self.config.error = None;
                 self.config.last_good_at = now();
+                if port_changed && self.tun_enabled && self.tun_active_owner {
+                    if let Err(err) = self.apply_tun_runtime_after_port_change() {
+                        self.restore_port_state(
+                            previous_runtime_port,
+                            previous_effective,
+                            previous_fallback,
+                            previous_preferred,
+                            previous_conflict,
+                        );
+                        if let Some(bytes) = previous_effective_bytes.as_deref() {
+                            let _ = weir_contract::write_bytes_atomic(
+                                &self.paths.effective_config,
+                                bytes,
+                            );
+                            let _ = crate::tun::protect_private_file(&self.paths.effective_config);
+                        }
+                        if let Some(bytes) = previous_last_good_bytes.as_deref() {
+                            let _ = weir_contract::write_bytes_atomic(
+                                &self.paths.last_good_config,
+                                bytes,
+                            );
+                            let _ = crate::tun::protect_private_file(&self.paths.last_good_config);
+                        }
+                        self.log(format!(
+                            "TUN mixed port apply failed; restored {}: {}",
+                            previous_effective,
+                            sanitize_text(&err.message)
+                        ));
+                        self.sync_tun_runtime_best_effort();
+                        return Err(err);
+                    }
+                } else if port_changed && was_running {
+                    self.log(format!(
+                        "mixed port changed to {}; restarting core",
+                        self.effective_mixed_port
+                    ));
+                    self.restart_normal_core();
+                }
+                if self.tun_enabled && self.tun_active_owner && hot_reloaded && !port_changed {
+                    self.sync_tun_runtime_best_effort();
+                }
                 self.bump_revision();
                 if self.delay_runner.cancel_active() {
                     self.log("active delay test cancelled after config reload");
@@ -3057,16 +3147,7 @@ impl Supervisor {
                     "config verified in {} ms (hot_reloaded={})",
                     self.config.duration_ms, hot_reloaded
                 ));
-                if port_changed && was_running {
-                    self.log(format!(
-                        "mixed port changed to {}; restarting core",
-                        self.effective_mixed_port
-                    ));
-                    self.restart_normal_core();
-                }
-                if self.tun_enabled && self.tun_active_owner && hot_reloaded {
-                    self.sync_tun_runtime_best_effort();
-                }
+                Ok(())
             }
         }
     }
@@ -3096,26 +3177,107 @@ impl Supervisor {
         }
     }
 
-    /// Re-stages the effective config into weir_tun_service so its watchdog and
-    /// desired-state recovery converge on the same document as the live core.
-    fn sync_tun_runtime_best_effort(&mut self) {
+    /// Re-stages the effective config into weir_tun_service and loads the
+    /// resulting generation into the live service-hosted core. Returns an
+    /// error when staging or the core config reload fails.
+    fn sync_tun_runtime_result(&mut self) -> Result<(), TunError> {
+        let yaml = fs::read_to_string(&self.paths.effective_config).map_err(|err| {
+            let message = format!("cannot read effective config for TUN staging: {err}");
+            self.tun_last_error = message.clone();
+            TunError::new("TUN_STAGE_FAILED", message)
+        })?;
+        #[cfg(test)]
+        if let Some(hook) = self.tun_runtime_hook.as_mut() {
+            let port = self.effective_mixed_port;
+            if let Err(message) = hook(&self.paths.effective_config, &yaml, port) {
+                self.tun_last_error = message.clone();
+                return Err(TunError::new("TUN_STAGE_FAILED", message));
+            }
+            self.tun_core_pid = tun::query_service_status(&self.paths)
+                .ok()
+                .and_then(|status| status.core_pid);
+            self.tun_last_error.clear();
+            self.log("TUN runtime restaged through test hook");
+            return Ok(());
+        }
         let core_path = tun::installed_core_path();
-        let Ok(yaml) = fs::read_to_string(&self.paths.effective_config) else {
-            return;
-        };
         match tun::stage_runtime(&self.paths, &yaml, &core_path.to_string_lossy()) {
-            Ok(Some(_session)) => {
+            Ok(tun::RuntimeStagingOutcome::Staged { config_path }) => {
+                mihomo_api::put_configs(self.runtime.api_port, &self.runtime.secret, &config_path)
+                    .map_err(|err| {
+                        let message = format!("TUN staged config reload failed: {err}");
+                        self.tun_last_error = message.clone();
+                        TunError::new("TUN_CONFIG_RELOAD_FAILED", message)
+                    })?;
                 self.tun_core_pid = tun::query_service_status(&self.paths)
                     .ok()
                     .and_then(|status| status.core_pid);
-                self.log("TUN runtime restaged with a service-side core restart");
+                self.tun_last_error.clear();
+                self.log("TUN runtime staged and reloaded into the live core");
+                Ok(())
             }
-            Ok(None) => {}
+            Ok(tun::RuntimeStagingOutcome::Restarted(_session)) => {
+                self.tun_core_pid = tun::query_service_status(&self.paths)
+                    .ok()
+                    .and_then(|status| status.core_pid);
+                self.tun_last_error.clear();
+                self.log("TUN runtime restaged with a service-side core restart");
+                Ok(())
+            }
             Err(err) => {
                 self.tun_last_error = err.message.clone();
                 self.log(format!("TUN runtime staging failed: {}", err.message));
+                Err(err)
             }
         }
+    }
+
+    fn sync_tun_runtime_best_effort(&mut self) {
+        if let Err(err) = self.sync_tun_runtime_result() {
+            self.log(format!("TUN runtime staging failed: {}", err.message));
+        }
+    }
+
+    fn wait_for_effective_port_ready(&self, timeout: Duration) -> Result<(), TunError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let tcp_ok = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], self.effective_mixed_port())),
+                Duration::from_millis(150),
+            )
+            .is_ok();
+            let meta_ok = mihomo_api::get_version(
+                self.runtime.api_port,
+                &self.runtime.secret,
+                Duration::from_millis(350),
+            )
+            .ok()
+            .and_then(|json| json.get("meta").and_then(Value::as_bool))
+            .unwrap_or(false);
+            if tcp_ok && meta_ok {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(TunError::new(
+                    "TUN_PORT_APPLY_FAILED",
+                    format!(
+                        "TUN core did not listen on 127.0.0.1:{} within {} ms",
+                        self.effective_mixed_port(),
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn apply_tun_runtime_after_port_change(&mut self) -> Result<(), TunError> {
+        self.sync_tun_runtime_result()?;
+        #[cfg(test)]
+        if self.tun_runtime_hook.is_some() {
+            return Ok(());
+        }
+        self.wait_for_effective_port_ready(Duration::from_secs(8))
     }
 
     #[allow(unused_assignments)]
@@ -3949,7 +4111,7 @@ impl Supervisor {
         }
         self.last_override_hash = None;
         self.last_profile_hash = None;
-        self.revalidate_config_with_mode(true, false);
+        let _ = self.revalidate_config_with_mode(true, false);
         self.collector = None;
         let profile_path = self
             .paths
@@ -4973,6 +5135,7 @@ impl Supervisor {
             contract: CONTRACT_VERSION,
             revision: self.revision,
             supervisor_pid: std::process::id(),
+            supervisor_version: weir_contract::build_info::DISPLAY_VERSION.to_string(),
             core_running: self.core_running,
             healthy: self.healthy,
             meta: self.meta,
@@ -5165,9 +5328,15 @@ fn load_or_create_runtime_with_selection(
         });
     let requested = requested_mixed_port(paths);
     if let Some(cfg) = existing.as_ref() {
+        // A legacy random high port must migrate back to the stable default
+        // range on startup even if an older core still answers on that port.
+        let legacy_random_port = requested.is_none()
+            && !(weir_contract::config_schema::MIXED_PORT_RANGE_START
+                ..=weir_contract::config_schema::MIXED_PORT_RANGE_END)
+                .contains(&cfg.mixed_port);
         // An active service-hosted core keeps its ports and runtime secret so
         // bootstrap can adopt it without restarting the tunnel.
-        if existing_core_healthy(cfg) {
+        if existing_core_healthy(cfg) && !legacy_random_port {
             let conflict = requested.filter(|port| *port != cfg.mixed_port);
             return Ok((
                 cfg.clone(),
@@ -5909,6 +6078,8 @@ mod tests {
             session_end_cleaned: false,
             paused_takeover: PauseTakeoverMemory::default(),
             last_tun_state_poll: Instant::now(),
+            #[cfg(test)]
+            tun_runtime_hook: None,
             #[cfg(target_os = "windows")]
             child_job: None,
         }
@@ -7091,6 +7262,90 @@ mod tests {
         );
         stop_api.store(true, Ordering::Release);
         api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn legacy_random_port_63990_migrates_to_default_17890_on_bootstrap() {
+        let home = unique_test_home("legacy-port-migration");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let api_probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let api_port = api_probe.local_addr().unwrap().port();
+        drop(api_probe);
+        let legacy = RuntimeConfig {
+            mixed_port: 63990,
+            api_port,
+            secret: "a".repeat(64),
+        };
+        fs::write(&paths.runtime_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let (runtime, selection) =
+            load_or_create_runtime_with_selection(&paths).expect("runtime migration");
+        assert_eq!(runtime.mixed_port, 17890);
+        assert_eq!(selection.port, 17890);
+        assert_eq!(selection.preferred, None);
+        assert!(!selection.fallback);
+        assert_eq!(selection.conflict, None);
+        let persisted: RuntimeConfig =
+            serde_json::from_slice(&fs::read(&paths.runtime_file).unwrap()).unwrap();
+        assert_eq!(persisted.mixed_port, 17890);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tun_port_change_submits_new_mixed_port_to_service_runtime() {
+        let home = unique_test_home("tun-port-change");
+        let mut sup = build_stress_supervisor(&home, 61001, 1);
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        sup.effective_mixed_port = 27890;
+        sup.runtime.mixed_port = 27890;
+        let effective = "{\"mixed-port\":27890,\"rules\":[\"MATCH,DIRECT\"]}\n";
+        fs::write(&sup.paths.effective_config, effective).unwrap();
+        let captured: Arc<std::sync::Mutex<Vec<(String, u16)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_for_hook = Arc::clone(&captured);
+        sup.tun_runtime_hook = Some(Box::new(move |_path, yaml, port| {
+            captured_for_hook
+                .lock()
+                .expect("capture lock")
+                .push((yaml.to_string(), port));
+            Ok(())
+        }));
+        sup.apply_tun_runtime_after_port_change()
+            .expect("TUN runtime port apply");
+        let seen = captured.lock().expect("capture lock");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, 27890);
+        assert!(seen[0].0.contains("\"mixed-port\":27890"));
+        assert!(sup.tun_last_error.is_empty());
+        assert_eq!(
+            sup.snapshot().supervisor_version,
+            weir_contract::build_info::DISPLAY_VERSION
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tun_port_change_failure_surfaces_error_and_keeps_last_error() {
+        let home = unique_test_home("tun-port-failure");
+        let mut sup = build_stress_supervisor(&home, 61002, 1);
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        sup.effective_mixed_port = 27891;
+        fs::write(
+            &sup.paths.effective_config,
+            "{\"mixed-port\":27891,\"rules\":[\"MATCH,DIRECT\"]}\n",
+        )
+        .unwrap();
+        sup.tun_runtime_hook = Some(Box::new(|_path, _yaml, _port| {
+            Err("simulated TUN staged reload failure".to_string())
+        }));
+        let err = sup
+            .apply_tun_runtime_after_port_change()
+            .expect_err("TUN reload failure");
+        assert_eq!(err.code, "TUN_STAGE_FAILED");
+        assert_eq!(sup.tun_last_error, "simulated TUN staged reload failure");
         let _ = fs::remove_dir_all(&home);
     }
 }

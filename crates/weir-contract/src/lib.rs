@@ -844,6 +844,10 @@ pub struct SupervisorSnapshot {
     #[serde(default)]
     pub revision: u64,
     pub supervisor_pid: u32,
+    /// Compile-time application version reported by the running supervisor for
+    /// the shell/supervisor handshake. Older supervisors omit this field.
+    #[serde(default)]
+    pub supervisor_version: String,
     pub core_running: bool,
     pub healthy: bool,
     pub meta: bool,

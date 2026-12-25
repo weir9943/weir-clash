@@ -42,6 +42,14 @@ pub struct BootGuardState {
     pub pending_active: bool,
     #[serde(default)]
     pub pending_prev_sha256: String,
+    /// Whole-package rollback snapshot directory plus the signed package
+    /// digest and rollback manifest aggregate recorded by the handoff step.
+    #[serde(default)]
+    pub pending_rollback_dir: String,
+    #[serde(default)]
+    pub pending_package_sha256: String,
+    #[serde(default)]
+    pub pending_rollback_sha256: String,
     #[serde(default)]
     pub healthy: bool,
     #[serde(default)]
@@ -64,6 +72,10 @@ struct InstallMarker {
     prev_sha256: String,
     #[serde(default)]
     lang: String,
+    #[serde(default)]
+    rollback_dir: String,
+    #[serde(default)]
+    rollback_sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,11 +178,17 @@ fn arm_from_installer_marker(home: &Path, version: &str, state: &mut BootGuardSt
     }
     let from_version = marker.from_version.trim();
     let prev_sha256 = marker.prev_sha256.trim().to_ascii_lowercase();
+    let rollback_dir = marker.rollback_dir.trim().to_string();
+    let rollback_sha256 = marker.rollback_sha256.trim().to_ascii_lowercase();
     let already_armed = state.pending_version.as_deref() == Some(to_version)
         && state
             .pending_prev_sha256
             .trim()
             .eq_ignore_ascii_case(&prev_sha256)
+        && state.pending_rollback_dir == rollback_dir
+        && state
+            .pending_rollback_sha256
+            .eq_ignore_ascii_case(&rollback_sha256)
         && !state.healthy;
     if !already_armed {
         let baseline = if !from_version.is_empty() {
@@ -191,6 +209,9 @@ fn arm_from_installer_marker(home: &Path, version: &str, state: &mut BootGuardSt
         state.startup_crashes = 0;
         state.pending_active = false;
         state.pending_prev_sha256 = prev_sha256;
+        state.pending_rollback_dir = rollback_dir;
+        state.pending_package_sha256.clear();
+        state.pending_rollback_sha256 = rollback_sha256;
         state.healthy = false;
         state.rollback_failed = false;
         state.rollback_notice = None;
@@ -198,6 +219,7 @@ fn arm_from_installer_marker(home: &Path, version: &str, state: &mut BootGuardSt
             target: "weir::boot_guard",
             "installer overwrite armed boot guard rollback protection"
         );
+        crate::handoff::clear_staged_update(home);
     }
     true
 }
@@ -239,6 +261,9 @@ where
         || !state.pending_lang.is_empty()
         || !state.pending_from_version.is_empty()
         || !state.pending_prev_sha256.is_empty()
+        || !state.pending_rollback_dir.is_empty()
+        || !state.pending_package_sha256.is_empty()
+        || !state.pending_rollback_sha256.is_empty()
         || state.pending_active
         || state.pending_since.is_some()
         || state.startup_crashes > 0;
@@ -272,6 +297,9 @@ fn clear_pending_fields(state: &mut BootGuardState) {
     state.startup_crashes = 0;
     state.pending_active = false;
     state.pending_prev_sha256.clear();
+    state.pending_rollback_dir.clear();
+    state.pending_package_sha256.clear();
+    state.pending_rollback_sha256.clear();
 }
 
 /// Clears pending rollout bookkeeping when replacement did not complete.
@@ -282,6 +310,9 @@ pub fn clear_pending_update(home: &Path) {
         && state.pending_from_version.is_empty()
         && !state.pending_active
         && state.pending_prev_sha256.is_empty()
+        && state.pending_rollback_dir.is_empty()
+        && state.pending_package_sha256.is_empty()
+        && state.pending_rollback_sha256.is_empty()
         && state.pending_since.is_none()
         && state.startup_crashes == 0
     {
@@ -358,6 +389,174 @@ fn rollback_failed(
     }
 }
 
+fn resolve_rollback_dir(home: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("missing rollback directory".to_string());
+    }
+    let candidate = PathBuf::from(trimmed);
+    let candidate = if candidate.is_absolute() {
+        candidate
+    } else {
+        home.join(candidate)
+    };
+    let rollback_root = crate::handoff::rollback_root(home);
+    let root =
+        fs::canonicalize(&rollback_root).map_err(|_| "rollback root is missing".to_string())?;
+    let dir =
+        fs::canonicalize(&candidate).map_err(|_| "rollback directory is missing".to_string())?;
+    if !dir.starts_with(&root) {
+        return Err("rollback directory escapes the updater rollback root".to_string());
+    }
+    Ok(dir)
+}
+
+fn rollback_package_pending<F>(
+    home: &Path,
+    exe: &Path,
+    state: &mut BootGuardState,
+    replace: F,
+) -> StartupOutcome
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let Some(install_root) = exe.parent() else {
+        return rollback_failed(home, state, "cannot resolve install root", true);
+    };
+    let rollback_dir = match resolve_rollback_dir(home, &state.pending_rollback_dir) {
+        Ok(dir) => dir,
+        Err(err) => {
+            tracing::error!(target: "weir::boot_guard", %err, "rollback directory validation failed");
+            return rollback_failed(home, state, "rollback directory failed validation", true);
+        }
+    };
+    let (manifest, old_exe_bytes) = match crate::handoff::verify_rollback_snapshot(
+        &rollback_dir,
+        &state.pending_from_version,
+        &state.pending_rollback_sha256,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            tracing::error!(target: "weir::boot_guard", %err, "rollback snapshot validation failed");
+            return rollback_failed(
+                home,
+                state,
+                "previous package backup failed verification",
+                true,
+            );
+        }
+    };
+    let _ = manifest;
+    crate::handoff::stop_install_root_processes(home, install_root, Duration::from_millis(4000));
+    let failed_root = home.join("updater").join("failed");
+    let bad = state.pending_version.clone().unwrap_or_default();
+    let failed_dir = failed_root.join(format!("{}-{}", std::process::id(), now_unix()));
+    if let Err(err) = fs::create_dir_all(&failed_dir) {
+        return rollback_failed(
+            home,
+            state,
+            &format!("cannot create failed snapshot directory: {err}"),
+            false,
+        );
+    }
+    let active_bin = install_root.join("bin");
+    let rollback_bin = rollback_dir.join("bin");
+    let mut active_bin_moved = false;
+    if active_bin.exists() {
+        if let Err(err) = fs::rename(&active_bin, failed_dir.join("bin")) {
+            let _ = fs::remove_dir_all(&failed_dir);
+            return rollback_failed(
+                home,
+                state,
+                &format!("cannot move current bin aside during rollback: {err}"),
+                false,
+            );
+        }
+        active_bin_moved = true;
+    }
+    if !rollback_bin.is_dir() {
+        if active_bin_moved {
+            let _ = fs::rename(failed_dir.join("bin"), &active_bin);
+        }
+        let _ = fs::remove_dir_all(&failed_dir);
+        return rollback_failed(
+            home,
+            state,
+            "rollback snapshot is missing bin directory",
+            true,
+        );
+    }
+    if let Err(err) = fs::rename(&rollback_bin, &active_bin) {
+        if active_bin_moved {
+            let _ = fs::rename(failed_dir.join("bin"), &active_bin);
+        }
+        let _ = fs::remove_dir_all(&failed_dir);
+        return rollback_failed(
+            home,
+            state,
+            &format!("cannot restore bin directory during rollback: {err}"),
+            false,
+        );
+    }
+    let staged = exe.with_file_name(format!("restore-{}-{}.exe", std::process::id(), now_unix()));
+    if let Err(err) = write_verified_staged(&staged, &old_exe_bytes) {
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir_all(&active_bin);
+        if active_bin_moved {
+            let _ = fs::rename(failed_dir.join("bin"), &active_bin);
+        }
+        let _ = fs::remove_dir_all(&failed_dir);
+        tracing::error!(target: "weir::boot_guard", %err, "cannot stage previous executable for rollback");
+        return rollback_failed(
+            home,
+            state,
+            "cannot stage previous executable for rollback",
+            false,
+        );
+    }
+    if let Err(err) = replace(&staged) {
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir_all(&active_bin);
+        if active_bin_moved {
+            let _ = fs::rename(failed_dir.join("bin"), &active_bin);
+        }
+        let _ = fs::remove_dir_all(&failed_dir);
+        tracing::error!(target: "weir::boot_guard", %err, "self-replace package rollback failed");
+        return rollback_failed(home, state, "self-replace rollback failed", false);
+    }
+    let _ = fs::remove_file(&staged);
+    let _ = fs::remove_dir_all(&failed_dir);
+    let _ = fs::remove_dir_all(&rollback_dir);
+    crate::handoff::clear_staged_update(home);
+    let pending_from = state.pending_from_version.clone();
+    if !bad.is_empty() && !state.blacklist.contains(&bad) {
+        state.blacklist.push(bad.clone());
+    }
+    let restored = if !pending_from.is_empty() && pending_from != bad {
+        pending_from
+    } else if !state.last_good_version.is_empty() && state.last_good_version != bad {
+        state.last_good_version.clone()
+    } else if !state.current_version.is_empty() && state.current_version != bad {
+        state.current_version.clone()
+    } else {
+        String::new()
+    };
+    let notice = RollbackNotice {
+        from_version: bad,
+        to_version: restored.clone(),
+        at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    };
+    state.current_version = restored.clone();
+    state.last_good_version = restored;
+    clear_pending_fields(state);
+    state.rollback_failed = false;
+    state.healthy = true;
+    state.rollback_notice = Some(notice.clone());
+    let _ = save_state(home, state);
+    clear_update_etags(home);
+    StartupOutcome::RolledBack(notice)
+}
+
 fn rollback_pending<F>(
     home: &Path,
     exe: &Path,
@@ -367,6 +566,9 @@ fn rollback_pending<F>(
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
+    if !state.pending_rollback_dir.trim().is_empty() {
+        return rollback_package_pending(home, exe, state, replace);
+    }
     let prev = prev_path_for(exe);
     let expected_hash = state.pending_prev_sha256.trim().to_string();
     if expected_hash.is_empty() {
@@ -490,6 +692,43 @@ pub fn record_pending_update(
     state.startup_crashes = 0;
     state.pending_active = false;
     state.pending_prev_sha256 = prev_sha256.unwrap_or("").to_string();
+    state.pending_rollback_dir.clear();
+    state.pending_package_sha256.clear();
+    state.pending_rollback_sha256.clear();
+    state.healthy = false;
+    state.rollback_failed = false;
+    state.rollback_notice = None;
+    save_state(home, &state)
+}
+
+/// Records a whole-package pending rollout so Boot Guard can verify and restore
+/// the complete previous `Weir.exe` + `bin/` snapshot after two early exits.
+pub fn record_pending_package_update(
+    home: &Path,
+    from_version: &str,
+    to_version: &str,
+    rollback_dir: &Path,
+    rollback_aggregate_sha256: &str,
+    package_sha256: &str,
+    prev_exe_sha256: Option<&str>,
+) -> Result<(), String> {
+    let mut state = load_state(home);
+    if state.last_good_version.is_empty() {
+        state.last_good_version = from_version.to_string();
+    }
+    if state.current_version.is_empty() {
+        state.current_version = from_version.to_string();
+    }
+    state.pending_from_version = from_version.to_string();
+    state.pending_version = Some(to_version.to_string());
+    state.pending_lang = weir_contract::build_info::LANG_CODE.to_string();
+    state.pending_since = None;
+    state.startup_crashes = 0;
+    state.pending_active = false;
+    state.pending_prev_sha256 = prev_exe_sha256.unwrap_or("").to_string();
+    state.pending_rollback_dir = rollback_dir.to_string_lossy().to_string();
+    state.pending_package_sha256 = package_sha256.to_ascii_lowercase();
+    state.pending_rollback_sha256 = rollback_aggregate_sha256.to_ascii_lowercase();
     state.healthy = false;
     state.rollback_failed = false;
     state.rollback_notice = None;

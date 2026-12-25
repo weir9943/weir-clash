@@ -249,7 +249,9 @@ impl WeirApp {
                     .into_any_element(),
             );
         }
-        let (text, is_error) = if let Some(error) = self.tun_error.as_ref() {
+        let (text, is_error) = if let Some(notice) = self.version_notice.as_ref() {
+            (notice.clone(), true)
+        } else if let Some(error) = self.tun_error.as_ref() {
             (error.clone(), true)
         } else if let Some(notice) = self.takeover_notice.as_ref() {
             (notice.clone(), false)

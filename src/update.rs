@@ -1,3 +1,4 @@
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -332,14 +333,7 @@ pub fn spawn_update_loop(
                 let prefs = read_prefs(&home);
                 let mode = resolve_effective_mode(update_mode_override(), &prefs);
                 let track = resolve_effective_track(update_track_override(), &prefs);
-                let proxy_port = read_proxy_port(&home);
-                // Auto mode uses the healthy local proxy when present; the engine
-                // itself falls back to a direct request if the proxy fails.
-                let mode = if mode == UpdateMode::Auto && proxy_port.is_none() {
-                    UpdateMode::Auto
-                } else {
-                    mode
-                };
+                let proxy_port = background_proxy_port(&home);
                 let outcome = engine.check(track, mode, proxy_port);
                 let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 match outcome {
@@ -557,18 +551,39 @@ fn structured_override_port(home: &std::path::Path) -> Option<u16> {
     u16::try_from(port).ok()
 }
 
+/// True when a loopback listener accepts connections on the mixed proxy port.
+fn proxy_port_listening(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(120),
+    )
+    .is_ok()
+}
+
 /// Resolves the local mixed proxy port: a valid structured override wins over
 /// the persisted runtime port, matching the supervisor's effective listener.
 fn read_proxy_port(home: &std::path::Path) -> Option<u16> {
     structured_override_port(home).or_else(|| runtime_json_port(home))
 }
 
-/// Manual checks prefer the supervisor snapshot's effective listener port and
-/// fall back to runtime files when the snapshot is not available yet.
-fn preferred_proxy_port(live_port: Option<u16>, home: &std::path::Path) -> Option<u16> {
+/// Manual checks prefer the supervisor snapshot's effective listener port when
+/// the core is online and actually listening, then fall back to a listening
+/// runtime-file port. Returns `None` when no local listener is ready so the
+/// updater can use direct routing (including through an active TUN adapter).
+fn preferred_proxy_port(
+    core_ready: bool,
+    live_port: Option<u16>,
+    home: &std::path::Path,
+) -> Option<u16> {
     live_port
-        .filter(|port| *port > 0)
-        .or_else(|| read_proxy_port(home))
+        .filter(|port| core_ready && *port > 0 && proxy_port_listening(*port))
+        .or_else(|| read_proxy_port(home).filter(|port| proxy_port_listening(*port)))
+}
+
+/// Background checks have no supervisor snapshot: use the configured runtime
+/// port only while it is actually listening, otherwise route directly.
+fn background_proxy_port(home: &std::path::Path) -> Option<u16> {
+    read_proxy_port(home).filter(|port| proxy_port_listening(*port))
 }
 
 pub fn boot_guard_summary() -> String {
@@ -704,8 +719,17 @@ impl WeirApp {
             saved_mode
         };
         let track = resolve_effective_track(update_track_override(), &prefs);
-        let live_port = self.supervisor.as_ref().map(|snapshot| snapshot.mixed_port);
-        let proxy_port = preferred_proxy_port(live_port, &home);
+        let live = self.supervisor.as_ref().map(|snapshot| {
+            (
+                snapshot.core_running && snapshot.healthy,
+                snapshot.mixed_port,
+            )
+        });
+        let proxy_port = preferred_proxy_port(
+            live.map(|(ready, _)| ready).unwrap_or(false),
+            live.map(|(_, port)| port),
+            &home,
+        );
 
         cx.spawn_in(window, async move |this, cx| {
             let outcome = smol::unblock(move || {
@@ -738,6 +762,52 @@ impl WeirApp {
 
     fn apply_manual_limits(&mut self, view: &UpdateOutcomeView) {
         apply_outcome_view_to_slots(&mut self.update_ready, &mut self.update_available, view);
+    }
+
+    pub(crate) fn apply_ready_update_and_restart(&mut self, cx: &mut Context<Self>) {
+        let Some(version) = self.update_ready.clone() else {
+            return;
+        };
+        if self.mock_mode {
+            self.update_status = weir_text!(
+                "演示预览不会应用整包更新",
+                "Demo preview does not apply full-package updates"
+            )
+            .to_string();
+            cx.notify();
+            return;
+        }
+        let home = crate::config::runtime_home();
+        let exe = std::env::current_exe().unwrap_or_default();
+        match weir_updater::launch_apply_handoff(&home, &exe, &version) {
+            Ok(()) => {
+                tracing::info!(
+                    target: "weir::updater",
+                    "full-package update handoff launched; closing shell for atomic swap"
+                );
+                self.update_status = weir_text!(
+                    "正在应用整包更新并重启…",
+                    "Applying full-package update and restarting…"
+                )
+                .to_string();
+                self.tun_notice = None;
+                self.tun_error = None;
+                cx.notify();
+                cx.quit();
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "weir::updater",
+                    "full-package update handoff could not be launched"
+                );
+                self.update_status = weir_text!(
+                    "无法开始整包更新，请检查安装目录权限后重试",
+                    "Could not start full-package update. Check install folder permissions and retry."
+                )
+                .to_string();
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn render_update_capsule(
@@ -811,6 +881,7 @@ impl WeirApp {
 
         if let Some(version) = &self.update_ready {
             let restore = version.clone();
+            let weak_restart = cx.weak_entity();
             return Some(
                 h_flex()
                     .id("update-ready-capsule")
@@ -849,8 +920,8 @@ impl WeirApp {
                             .text_size(px(11.))
                             .text_color(p.muted)
                             .child(weir_text!(
-                                "已验签 · 界面更新已暂存，后台转发保持在线",
-                                "Signature verified · UI update staged, background forwarding stays online"
+                                "已验签 · 整包更新已暂存，重启时原子替换并保持配置",
+                                "Signature verified · full package staged; restart swaps atomically and keeps settings"
                             )),
                     )
                     .child(
@@ -860,10 +931,11 @@ impl WeirApp {
                             .h(px(26.))
                             .px(px(10.))
                             .rounded(px(7.))
-                            .label(weir_text!("重启", "Restart"))
+                            .label(weir_text!("立即更新并重启", "Update & restart"))
                             .on_click(move |_, _window, cx| {
-                                crate::runtime::relaunch_shell();
-                                cx.quit();
+                                let _ = weak_restart.update(cx, |app, cx| {
+                                    app.apply_ready_update_and_restart(cx);
+                                });
                             }),
                     )
                     .into_any_element(),
@@ -1396,8 +1468,11 @@ mod tests {
     }
 
     #[test]
-    fn proxy_port_prefers_live_supervisor_then_structured_override_then_runtime() {
-        use super::{preferred_proxy_port, read_proxy_port};
+    fn proxy_port_prefers_listening_mixed_port_and_falls_back_direct_when_closed() {
+        use super::{
+            background_proxy_port, preferred_proxy_port, proxy_port_listening, read_proxy_port,
+        };
+        use std::net::TcpListener;
         let home = std::env::temp_dir().join(format!(
             "weir-update-proxy-port-{}-{}",
             std::process::id(),
@@ -1408,25 +1483,59 @@ mod tests {
         ));
         std::fs::create_dir_all(home.join("run")).unwrap();
         assert_eq!(read_proxy_port(&home), None);
-        assert_eq!(preferred_proxy_port(Some(0), &home), None);
+        assert_eq!(preferred_proxy_port(true, Some(0), &home), None);
+
+        let dead_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let live_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        assert!(proxy_port_listening(live_port));
+        assert!(!proxy_port_listening(dead_port));
 
         std::fs::write(
             home.join("run").join("runtime.json"),
-            br#"{"mixed_port":54212,"api_port":54213,"secret":"x"}"#,
+            format!(r#"{{"mixed_port":{dead_port},"api_port":54213,"secret":"x"}}"#),
         )
         .unwrap();
-        assert_eq!(read_proxy_port(&home), Some(54212));
-        assert_eq!(preferred_proxy_port(Some(55111), &home), Some(55111));
+        assert_eq!(read_proxy_port(&home), Some(dead_port));
+        assert_eq!(preferred_proxy_port(false, Some(dead_port), &home), None);
+        assert_eq!(background_proxy_port(&home), None);
 
         std::fs::write(
+            home.join("run").join("runtime.json"),
+            format!(r#"{{"mixed_port":{live_port},"api_port":54213,"secret":"x"}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            preferred_proxy_port(true, Some(live_port), &home),
+            Some(live_port),
+            "online core with a listening mixed port must win, regardless of takeover mode"
+        );
+        assert_eq!(
+            preferred_proxy_port(true, None, &home),
+            Some(live_port),
+            "runtime port is used only while it is actually listening"
+        );
+        assert_eq!(background_proxy_port(&home), Some(live_port));
+
+        let override_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let override_port = override_listener.local_addr().unwrap().port();
+        assert_ne!(override_port, live_port);
+        std::fs::write(
             home.join("override.json"),
-            br#"{"schema_version":1,"overrides":{"mixed-port":55333}}"#,
+            format!(r#"{{"schema_version":1,"overrides":{{"mixed-port":{override_port}}}}}"#),
         )
         .unwrap();
         assert_eq!(
             read_proxy_port(&home),
-            Some(55333),
+            Some(override_port),
             "structured override must win over the base runtime port"
+        );
+        assert_eq!(
+            preferred_proxy_port(true, Some(dead_port), &home),
+            Some(override_port),
+            "a closed live snapshot port falls back to the listening override port"
         );
 
         std::fs::write(
@@ -1434,17 +1543,20 @@ mod tests {
             br#"{"schema_version":1,"overrides":{"mixed-port":80}}"#,
         )
         .unwrap();
-        assert_eq!(read_proxy_port(&home), Some(54212));
+        assert_eq!(read_proxy_port(&home), Some(live_port));
         std::fs::write(
             home.join("override.json"),
-            br#"{"schema_version":1,"overrides":{"mixed-port":55333,"unknown":1}}"#,
+            format!(
+                r#"{{"schema_version":1,"overrides":{{"mixed-port":{override_port},"unknown":1}}}}"#
+            ),
         )
         .unwrap();
         assert_eq!(
             read_proxy_port(&home),
-            Some(54212),
+            Some(live_port),
             "malformed override must not redirect the proxy lookup"
         );
+        drop(override_listener);
         let _ = std::fs::remove_dir_all(&home);
     }
 

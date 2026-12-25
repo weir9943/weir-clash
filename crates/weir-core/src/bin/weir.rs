@@ -11,5 +11,8 @@ fn main() {
     ) {
         std::process::exit(weir_core::daemon::run(&args));
     }
+    if args.first().map(String::as_str) == Some("apply-update") {
+        std::process::exit(weir_updater::handoff::run_apply_update_cli(&args[1..]));
+    }
     std::process::exit(weir_core::cli::run());
 }

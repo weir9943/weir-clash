@@ -355,6 +355,13 @@ jobs:
           published = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           for lang in ("zh", "en"):
               notes = f"Weir {os.environ['VERSION']} ({channel}, {lang})"
+              package_name = f"Weir-{lang}-portable.zip"
+              package_data = pathlib.Path("dist", package_name).read_bytes()
+              package = {
+                  "url": f"{base}/{package_name}",
+                  "sha256": hashlib.sha256(package_data).hexdigest(),
+                  "size": len(package_data),
+              }
               release = {
                   "version": os.environ["VERSION"],
                   "published_at": published,
@@ -362,10 +369,11 @@ jobs:
                   "lang": lang,
                   "ui": asset(f"Weir-{lang}.exe"),
                   "core": asset("mihomo.exe"),
+                  "package": package,
               }
               manifest = {
-                  "schema": 1,
-                  "min_contract": 1,
+                  "schema": 2,
+                  "min_contract": 2,
                   "core_recommended": mihomo_version,
                   "channels": {manifest_channel: release},
               }

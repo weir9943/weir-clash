@@ -8438,6 +8438,7 @@ dependencies = [
  "webpki-roots",
  "weir-contract",
  "weir-diagnostics",
+ "weir-updater",
  "winreg",
 ]
 
@@ -8480,6 +8481,7 @@ name = "weir-updater"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "flate2",
  "minisign",
  "minisign-verify",
  "self-replace",
@@ -8489,6 +8491,7 @@ dependencies = [
  "tracing",
  "ureq",
  "weir-contract",
+ "winreg",
 ]
 
 [[package]]

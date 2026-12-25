@@ -1,6 +1,8 @@
 //! Settings state, preference persistence, theme helpers and autostart
 //! orchestration for the shell.
 
+use std::time::{Duration, Instant};
+
 use gpui_kit::component::{WindowExt as _, input::InputState, notification::Notification};
 use gpui_kit::*;
 use weir_contract::AgentControl;
@@ -10,6 +12,182 @@ use weir_contract::weir_text;
 use super::{Page, WeirApp};
 use crate::prefs::{StoredPrefs, UpdateChannel, default_update_channel_for};
 use crate::theme::apply_theme;
+
+pub(crate) const DEFAULT_PORT_APPLY_TIMEOUT: Duration = Duration::from_millis(2500);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PortApplyOutcome {
+    Applied { requested: Option<u16>, actual: u16 },
+    Conflict { requested: u16, actual: u16 },
+    Failed { message: String },
+    TimedOut { requested: Option<u16> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingPortApply {
+    pub seq: u64,
+    pub target: Option<u16>,
+    pub started: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PortApplyTracker {
+    next_seq: u64,
+    pending: Option<PendingPortApply>,
+    timeout: Duration,
+}
+
+impl Default for PortApplyTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PortApplyTracker {
+    pub(crate) fn new() -> Self {
+        Self::with_timeout(DEFAULT_PORT_APPLY_TIMEOUT)
+    }
+
+    pub(crate) fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            next_seq: 0,
+            pending: None,
+            timeout,
+        }
+    }
+
+    pub(crate) fn begin(&mut self, target: Option<u16>, now: Instant) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.pending = Some(PendingPortApply {
+            seq: self.next_seq,
+            target,
+            started: now,
+        });
+        self.next_seq
+    }
+
+    pub(crate) fn on_rpc_result(
+        &mut self,
+        seq: u64,
+        ok: bool,
+        message: String,
+        conflict: Option<u16>,
+        actual_port: Option<u16>,
+    ) -> Option<PortApplyOutcome> {
+        let pending = self.pending.as_ref()?;
+        if pending.seq != seq {
+            return None;
+        }
+        let pending = self.pending.take()?;
+        if !ok {
+            return Some(PortApplyOutcome::Failed { message });
+        }
+        if let Some(requested) = conflict
+            && pending.target.is_none_or(|target| target == requested)
+        {
+            return Some(PortApplyOutcome::Conflict {
+                requested,
+                actual: actual_port.unwrap_or(weir_contract::config_schema::DEFAULT_MIXED_PORT),
+            });
+        }
+        Some(PortApplyOutcome::Applied {
+            requested: pending.target,
+            actual: actual_port.unwrap_or(
+                pending
+                    .target
+                    .unwrap_or(weir_contract::config_schema::DEFAULT_MIXED_PORT),
+            ),
+        })
+    }
+
+    pub(crate) fn on_snapshot(
+        &mut self,
+        snapshot: &weir_contract::SupervisorSnapshot,
+    ) -> Option<PortApplyOutcome> {
+        let pending = self.pending.as_ref()?;
+        let target = pending.target?;
+        if snapshot.mixed_port_conflict == Some(target) {
+            self.pending.take();
+            return Some(PortApplyOutcome::Conflict {
+                requested: target,
+                actual: snapshot.mixed_port,
+            });
+        }
+        if snapshot.preferred_mixed_port == Some(target) && snapshot.mixed_port == target {
+            self.pending.take();
+            return Some(PortApplyOutcome::Applied {
+                requested: Some(target),
+                actual: target,
+            });
+        }
+        None
+    }
+
+    pub(crate) fn take_expired(&mut self, now: Instant) -> Option<PendingPortApply> {
+        let pending = self.pending.as_ref()?;
+        if now.saturating_duration_since(pending.started) >= self.timeout {
+            return self.pending.take();
+        }
+        None
+    }
+}
+
+pub(crate) fn port_apply_notice(outcome: &PortApplyOutcome) -> Result<String, String> {
+    match outcome {
+        PortApplyOutcome::Applied { requested, actual } => {
+            if requested.is_none() {
+                Ok(format!(
+                    weir_text!(
+                        "已恢复默认本地代理端口：127.0.0.1:{}",
+                        "Default local proxy port restored: 127.0.0.1:{}"
+                    ),
+                    actual
+                ))
+            } else {
+                Ok(format!(
+                    weir_text!(
+                        "本地代理端口已更新：127.0.0.1:{}",
+                        "Local proxy port updated: 127.0.0.1:{}"
+                    ),
+                    actual
+                ))
+            }
+        }
+        PortApplyOutcome::Conflict { requested, actual } => Ok(format!(
+            weir_text!(
+                "指定端口 {} 已被占用，当前本地代理已回退到 127.0.0.1:{}；请释放该端口或改设其他固定端口",
+                "Requested port {} is occupied; local proxy fell back to 127.0.0.1:{}. Free the port or choose another fixed port"
+            ),
+            requested, actual
+        )),
+        PortApplyOutcome::Failed { message } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("contract") || lower.contains("version") {
+                Err(weir_text!(
+                    "本地代理端口应用失败：后台核心版本不兼容，请重启或覆盖安装一次",
+                    "Port update failed: background core version is incompatible. Restart or reinstall over the existing build once."
+                )
+                .to_string())
+            } else if message.trim().is_empty() {
+                Err(weir_text!(
+                    "本地代理端口应用失败，请稍后重试",
+                    "Port update failed. Please try again later."
+                )
+                .to_string())
+            } else {
+                Err(format!(
+                    weir_text!("本地代理端口应用失败：{}", "Port update failed: {}"),
+                    message
+                ))
+            }
+        }
+        PortApplyOutcome::TimedOut { .. } => Err(weir_text!(
+            "本地代理端口切换超时，请稍后查看当前监听端口",
+            "Local proxy port change timed out. Check the current listening port shortly."
+        )
+        .to_string()),
+    }
+}
 
 #[derive(Clone)]
 pub struct LaunchOptions {
@@ -211,11 +389,45 @@ impl WeirApp {
             cx.notify();
             return;
         }
+        let request_seq = self.port_apply.begin(port, Instant::now());
+        self.port_conflict_notice_fp = None;
         self.tun_notice =
             Some(weir_text!("正在应用本地代理端口…", "Applying local proxy port…").to_string());
         self.bridge
-            .send(crate::bridge::BridgeCommand::SetPreferredMixedPort(port));
+            .send(crate::bridge::BridgeCommand::SetPreferredMixedPort { port, request_seq });
         cx.notify();
+    }
+
+    pub(crate) fn apply_port_apply_outcome(
+        &mut self,
+        outcome: PortApplyOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        match port_apply_notice(&outcome) {
+            Ok(notice) => {
+                if let PortApplyOutcome::Conflict { requested, .. } = &outcome {
+                    self.port_conflict_notice_fp = Some(*requested);
+                }
+                self.tun_error = None;
+                self.tun_notice = Some(notice);
+            }
+            Err(error) => {
+                self.tun_notice = None;
+                self.tun_error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn tick_port_apply(&mut self, cx: &mut Context<Self>) {
+        if let Some(expired) = self.port_apply.take_expired(Instant::now()) {
+            self.apply_port_apply_outcome(
+                PortApplyOutcome::TimedOut {
+                    requested: expired.target,
+                },
+                cx,
+            );
+        }
     }
 
     pub(crate) fn set_dark(&mut self, dark: bool, _window: &mut Window, cx: &mut Context<Self>) {

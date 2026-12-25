@@ -193,6 +193,7 @@ fn main() {
     }
     runtime::init_logging();
     runtime::clear_stale_quit_marker();
+    weir_updater::cleanup_handoff_artifacts(&home);
     let boot = weir_updater::boot_guard::startup_check(&home, &exe, version);
     if matches!(boot, weir_updater::StartupOutcome::RolledBack(_)) {
         tracing::warn!(target: "weir::boot_guard", "rolled back to previous release; relaunching cleanly");

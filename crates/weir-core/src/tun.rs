@@ -1726,13 +1726,24 @@ pub fn stop_clash_with_timeout(paths: &RuntimePaths, timeout: Duration) -> Resul
     result
 }
 
-/// Stages an updated runtime bundle for the running core. Returns `Some(new)`
-/// when the service required a full restart (the old session is invalid then).
+#[derive(Clone, Debug)]
+pub enum RuntimeStagingOutcome {
+    /// The service committed a new generation and returned the live config
+    /// path that the caller must load into the running core.
+    Staged { config_path: String },
+    /// The service could not stage in place and the caller restarted the core.
+    Restarted(StartedSession),
+}
+
+/// Stages an updated runtime bundle for the running core. Returns
+/// `Restarted` when the service required a full restart (the old session is
+/// invalid then); `Staged` still requires the caller to reload `config_path`
+/// through the core API so the new listener/configuration takes effect.
 pub fn stage_runtime(
     paths: &RuntimePaths,
     yaml: &str,
     core_path: &str,
-) -> Result<Option<StartedSession>, TunError> {
+) -> Result<RuntimeStagingOutcome, TunError> {
     let Some(session) = read_session(paths) else {
         return Err(TunError::new(
             "TUN_START_FAILED",
@@ -1760,11 +1771,25 @@ pub fn stage_runtime(
     let data: Value =
         parse_envelope(&response).map_err(|err| TunError::new("TUN_START_FAILED", err.message))?;
     match data.get("outcome").and_then(Value::as_str) {
-        Some("staged") => Ok(None),
+        Some("staged") => {
+            let config_path = data
+                .get("config_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    TunError::new(
+                        "TUN_START_FAILED",
+                        "TUN service did not report the staged config path",
+                    )
+                })?;
+            Ok(RuntimeStagingOutcome::Staged { config_path })
+        }
         Some("restart_required") => {
             stop_clash(paths)?;
             let started = start_clash(paths, yaml, core_path)?;
-            Ok(Some(started))
+            Ok(RuntimeStagingOutcome::Restarted(started))
         }
         _ => Err(TunError::new(
             "TUN_START_FAILED",

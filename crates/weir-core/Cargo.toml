@@ -11,8 +11,16 @@ path = "src/lib.rs"
 
 [features]
 default = ["lang-zh"]
-lang-zh = ["weir-contract/lang-zh", "weir-diagnostics/lang-zh"]
-lang-en = ["weir-contract/lang-en", "weir-diagnostics/lang-en"]
+lang-zh = [
+    "weir-contract/lang-zh",
+    "weir-diagnostics/lang-zh",
+    "weir-updater/lang-zh",
+]
+lang-en = [
+    "weir-contract/lang-en",
+    "weir-diagnostics/lang-en",
+    "weir-updater/lang-en",
+]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -27,6 +35,7 @@ webpki-roots = "1"
 sysproxy = { git = "https://github.com/zzzgydi/sysproxy-rs.git", rev = "995ad8130bc6b9c5afb6ee46196dc60111baae76", default-features = false }
 weir-contract = { path = "../weir-contract", default-features = false }
 weir-diagnostics = { path = "../diagnostics", default-features = false }
+weir-updater = { path = "../updater", default-features = false }
 tray-icon = { version = "0.28.0", default-features = false }
 muda = "0.22.3"
 winreg = "0.55"
