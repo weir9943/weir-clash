@@ -70,7 +70,7 @@ Installers run per user without UAC, install to `%LocalAppData%\Programs\Weir`, 
 Portable archives are intended for inspection or side-by-side use; installers are the recommended upgrade path for existing users.
 
 > [!IMPORTANT]
-> **Upgrading from v0.3.0 or v0.3.1:** open Settings -> Advanced & Maintenance and use the in-app update check. **Upgrading from v0.2.0 or an earlier preview:** install v0.3.2 manually once (or replace the portable files). An earlier release-asset redirect change on GitHub prevented those older builds from finishing the in-app update check; releases from v0.3.0 onward follow the current signed manifest redirect flow.
+> **Upgrading from v0.3.2 or earlier:** install v0.3.3 manually once (or replace the portable files). Those builds predate the unified Dev rolling contract (`schema=2` / `min_contract=2`) and strict version handshake; releases from v0.3.3 onward update and roll back in-app through the single signed Dev feed.
 
 > [!NOTE]
 > Official builds are not signed with a commercial Windows EV certificate, so Microsoft Defender SmartScreen may show a warning for a newly published version. Verify the files below before running them.

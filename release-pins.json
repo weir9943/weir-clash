@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "repo": "weir9943/weir-clash",
   "release_channel": "dev",
   "rolling_tag": "dev",
