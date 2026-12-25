@@ -3,10 +3,16 @@
 # home, and registry paths never reach debug strings or panic locations.
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("workspace", "sign-helper", "tun-service")]
+    [ValidateSet("workspace", "sign-helper", "tun-service", "manifest")]
     [string]$Task,
     [ValidateSet("zh", "en")]
-    [string]$Lang = "zh"
+    [string]$Lang = "zh",
+    [string]$Version = "",
+    [string]$Tag = "",
+    [string]$DistDir = "dist",
+    [string]$BaseUrl = "",
+    [string]$NotesRoot = "release-notes",
+    [string]$SignKey = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,6 +30,14 @@ if (-not $versionMatch.Success -or [string]$pins.version -ne $versionMatch.Group
 $pinnedMihomoSha256 = ([string]$pins.mihomo.exe_sha256).ToLowerInvariant()
 if ($pinnedMihomoSha256 -notmatch '^[0-9a-f]{64}$') {
     throw "release-pins.json mihomo.exe_sha256 is invalid"
+}
+$releaseChannel = ([string]$pins.release_channel).Trim().ToLowerInvariant()
+if ($releaseChannel -ne "dev") {
+    throw "release-pins.json release_channel must be dev"
+}
+$rollingTag = ([string]$pins.rolling_tag).Trim()
+if ($rollingTag -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "release-pins.json rolling_tag is invalid"
 }
 if ($env:WEIR_MIHOMO_SHA256 -and $env:WEIR_MIHOMO_SHA256.ToLowerInvariant() -ne $pinnedMihomoSha256) {
     throw "WEIR_MIHOMO_SHA256 does not match release-pins.json"
@@ -83,6 +97,18 @@ Push-Location $root
 try {
     switch ($Task) {
         "workspace" {
+            Remove-Item Env:WEIR_BUILD_FEED_STABLE -ErrorAction SilentlyContinue
+            Remove-Item Env:WEIR_BUILD_FEED_NIGHTLY -ErrorAction SilentlyContinue
+            $env:WEIR_BUILD_CHANNEL = $releaseChannel
+            $feedLang = if ($Lang -eq "en") { "en" } else { "zh" }
+            $expectedFeed = "https://github.com/$($pins.repo)/releases/download/$rollingTag/update-manifest-$feedLang.json"
+            if ($env:WEIR_BUILD_FEED_DEV) {
+                if ($env:WEIR_BUILD_FEED_DEV.Trim() -ne $expectedFeed) {
+                    throw "WEIR_BUILD_FEED_DEV must match the rolling Dev feed in release-pins.json"
+                }
+            } else {
+                $env:WEIR_BUILD_FEED_DEV = $expectedFeed
+            }
             $releaseDir = Join-Path $targetRoot "release"
             $anchorNames = @{
                 "WEIR_TUN_SERVICE_SHA256" = "weir-tun-service.exe"
@@ -111,6 +137,42 @@ try {
         "sign-helper" {
             cargo build --release -p weir-updater --example sign_release
             if ($LASTEXITCODE -ne 0) { throw "signing helper build failed" }
+        }
+        "manifest" {
+            if (-not $Version) { throw "manifest task requires -Version" }
+            if (-not $Tag) { throw "manifest task requires -Tag" }
+            if (-not $SignKey) { throw "manifest task requires -SignKey for Minisign signing" }
+            if (-not (Test-Path -LiteralPath $SignKey -PathType Leaf)) {
+                throw "manifest signing key is missing"
+            }
+            $signer = Join-Path $targetRoot "release\examples\sign_release.exe"
+            if (-not (Test-Path -LiteralPath $signer -PathType Leaf)) {
+                throw "missing $signer (run scripts/build_release.ps1 -Task sign-helper first)"
+            }
+            $effectiveBase = if ($BaseUrl) { $BaseUrl } else { "https://github.com/$($pins.repo)" }
+            $manifestScript = Join-Path $root "scripts\release_manifest.py"
+            & python $manifestScript build `
+                --version $Version `
+                --tag $Tag `
+                --channel $releaseChannel `
+                --dist-dir $DistDir `
+                --base-url $effectiveBase `
+                --notes-root $NotesRoot `
+                --pins (Join-Path $root "release-pins.json") `
+                --out-dir $DistDir
+            if ($LASTEXITCODE -ne 0) { throw "update manifest generation failed" }
+            foreach ($manifestLang in @("zh", "en")) {
+                $manifestPath = Join-Path $DistDir "update-manifest-$manifestLang.json"
+                if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+                    throw "missing generated manifest: $manifestPath"
+                }
+                & $signer sign $SignKey $manifestPath | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "manifest Minisign signing failed ($manifestLang)" }
+                $sigPath = "$manifestPath.minisig"
+                if (-not (Test-Path -LiteralPath $sigPath -PathType Leaf)) {
+                    throw "missing manifest signature: $sigPath"
+                }
+            }
         }
         "tun-service" {
             $vendor = Join-Path $root "vendor\weir-tun-service"

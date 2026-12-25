@@ -4,24 +4,31 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::{
-    Icon, IconName, Sizable as _, WindowExt as _, button::Button, button::ButtonVariants as _,
-    h_flex, notification::Notification,
-};
+use gpui_kit::component::{Icon, IconName, WindowExt as _, h_flex, notification::Notification};
 use gpui_kit::*;
 use serde_json::Value;
 use weir_contract::weir_text;
 use weir_updater::{
-    CheckError, CheckErrorKind, CheckOutcome, UpdateEngine, UpdateMode, UpdateTrack,
+    CheckError, CheckErrorKind, CheckOutcome, StageProgress, UpdateEngine, UpdateMode, UpdateTrack,
 };
 
 use crate::app::WeirApp;
-use crate::theme::{MONO_FAMILY, palette};
+use crate::theme::palette;
 
 #[derive(Clone, Debug)]
 pub enum UpdaterEvent {
     Ready(String),
     Available(String),
+    DownloadProgress {
+        version: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Verifying(String),
+    DownloadFailed {
+        version: String,
+        kind: CheckErrorKind,
+    },
     Status {
         line: String,
         last_check: String,
@@ -44,13 +51,16 @@ pub(crate) fn update_available_status(version: &str, channel_switch: bool) -> St
     if channel_switch {
         format!(
             weir_text!(
-                "发现新版本 v{}（切换通道）",
-                "v{} available (channel switch)"
+                "发现开发版 v{}（切换通道）",
+                "Dev build v{} available (channel switch)"
             ),
             version
         )
     } else {
-        format!(weir_text!("发现新版本 v{}", "v{} available"), version)
+        format!(
+            weir_text!("发现开发版 v{}", "Dev build v{} available"),
+            version
+        )
     }
 }
 
@@ -59,14 +69,14 @@ pub(crate) fn update_ready_status(version: &str, channel_switch: bool) -> String
     if channel_switch {
         format!(
             weir_text!(
-                "v{} 已验签 · 可重启（切换通道）",
-                "v{} verified · ready to restart (channel switch)"
+                "开发版 v{} 已就绪（切换通道）",
+                "Dev build v{} is ready (channel switch)"
             ),
             version
         )
     } else {
         format!(
-            weir_text!("v{} 已验签 · 可重启", "v{} verified · ready to restart"),
+            weir_text!("开发版 v{} 已就绪", "Dev build v{} is ready"),
             version
         )
     }
@@ -131,18 +141,6 @@ pub(crate) fn apply_outcome_view_to_slots(
 ) {
     *ready = view.ready.clone();
     *available = view.available.clone();
-}
-
-/// Clears stale capsule notices and status text when the user changes the
-/// update channel so notices from the previous channel never linger.
-pub(crate) fn reset_update_state_for_channel_switch(
-    ready: &mut Option<String>,
-    available: &mut Option<String>,
-    status: &mut String,
-) {
-    *ready = None;
-    *available = None;
-    status.clear();
 }
 
 /// Short localized failure copy derived only from the stable error category.
@@ -299,8 +297,12 @@ pub fn spawn_update_loop(
     home: PathBuf,
     exe: PathBuf,
     current_version: &'static str,
-) -> Receiver<UpdaterEvent> {
-    let (tx, rx) = sync_channel::<UpdaterEvent>(8);
+) -> (
+    Receiver<UpdaterEvent>,
+    std::sync::mpsc::SyncSender<UpdaterEvent>,
+) {
+    let (tx, rx) = sync_channel::<UpdaterEvent>(32);
+    let thread_tx = tx.clone();
     std::thread::Builder::new()
         .name("weir-updater".into())
         .spawn(move || {
@@ -315,7 +317,7 @@ pub fn spawn_update_loop(
                     let Some(created) =
                         UpdateEngine::from_env(home.clone(), exe.clone(), current_version)
                     else {
-                        let _ = tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.try_send(UpdaterEvent::Status {
                             line: weir_text!("未配置更新源", "Update feed not configured")
                                 .to_string(),
                             last_check: String::new(),
@@ -338,21 +340,21 @@ pub fn spawn_update_loop(
                 let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 match outcome {
                     CheckOutcome::Disabled => {
-                        let _ = tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.try_send(UpdaterEvent::Status {
                             line: weir_text!("更新已关闭", "Updates off").to_string(),
                             last_check: now,
                             clear_offers: true,
                         });
                     }
                     CheckOutcome::NotModified => {
-                        let _ = tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.try_send(UpdaterEvent::Status {
                             line: weir_text!("已是最新 · 304", "Up to date · 304").to_string(),
                             last_check: now,
                             clear_offers: true,
                         });
                     }
                     CheckOutcome::UpToDate { latest } => {
-                        let _ = tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.try_send(UpdaterEvent::Status {
                             line: format!(weir_text!("已是最新 · v{}", "Up to date · v{}"), latest),
                             last_check: now,
                             clear_offers: true,
@@ -362,8 +364,8 @@ pub fn spawn_update_loop(
                         version,
                         channel_switch,
                     } => {
-                        let _ = tx.try_send(UpdaterEvent::Available(version.clone()));
-                        let _ = tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.try_send(UpdaterEvent::Available(version.clone()));
+                        let _ = thread_tx.try_send(UpdaterEvent::Status {
                             line: update_available_status(&version, channel_switch),
                             last_check: now,
                             clear_offers: false,
@@ -373,8 +375,8 @@ pub fn spawn_update_loop(
                         version,
                         channel_switch,
                     } => {
-                        let _ = tx.try_send(UpdaterEvent::Ready(version.clone()));
-                        let _ = tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.try_send(UpdaterEvent::Ready(version.clone()));
+                        let _ = thread_tx.try_send(UpdaterEvent::Status {
                             line: update_ready_status(&version, channel_switch),
                             last_check: now,
                             clear_offers: false,
@@ -382,7 +384,7 @@ pub fn spawn_update_loop(
                     }
                     CheckOutcome::Error(err) => {
                         log_update_failure(err.kind);
-                        let _ = tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.try_send(UpdaterEvent::Status {
                             line: update_failure_status(err.kind).to_string(),
                             last_check: now,
                             clear_offers: true,
@@ -393,39 +395,97 @@ pub fn spawn_update_loop(
             }
         })
         .ok();
-    rx
+    (rx, tx)
+}
+
+/// Spawns an explicit user-approved package download for one release. Progress
+/// and verification events flow through the same updater channel as checks.
+pub fn spawn_update_download(
+    home: PathBuf,
+    exe: PathBuf,
+    current_version: &'static str,
+    version: String,
+    proxy_port: Option<u16>,
+    tx: std::sync::mpsc::SyncSender<UpdaterEvent>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("weir-update-download".into())
+        .spawn(move || {
+            let Some(engine) = UpdateEngine::from_env(home, exe, current_version) else {
+                let _ = tx.try_send(UpdaterEvent::DownloadFailed {
+                    version,
+                    kind: CheckErrorKind::Other,
+                });
+                return;
+            };
+            let engine = engine.with_current_track(current_track_for_build_channel(
+                weir_contract::build_info::BUILD_CHANNEL,
+            ));
+            let event_version = version.clone();
+            let progress_tx = tx.clone();
+            let progress = move |event: StageProgress| match event {
+                StageProgress::Downloading { downloaded, total } => {
+                    let _ = progress_tx.try_send(UpdaterEvent::DownloadProgress {
+                        version: event_version.clone(),
+                        downloaded,
+                        total,
+                    });
+                }
+                StageProgress::Verifying => {
+                    let _ = progress_tx.try_send(UpdaterEvent::Verifying(event_version.clone()));
+                }
+            };
+            let outcome = engine.download_update_for_version(
+                UpdateTrack::Dev,
+                proxy_port,
+                &version,
+                &progress,
+            );
+            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            match outcome {
+                CheckOutcome::Ready {
+                    version: ready_version,
+                    ..
+                } => {
+                    let _ = tx.try_send(UpdaterEvent::Ready(ready_version));
+                }
+                CheckOutcome::Error(err) => {
+                    log_update_failure(err.kind);
+                    let _ = tx.try_send(UpdaterEvent::DownloadFailed {
+                        version: version.clone(),
+                        kind: err.kind,
+                    });
+                    let _ = tx.try_send(UpdaterEvent::Status {
+                        line: update_failure_status(err.kind).to_string(),
+                        last_check: now,
+                        clear_offers: false,
+                    });
+                }
+                _ => {
+                    let _ = tx.try_send(UpdaterEvent::DownloadFailed {
+                        version,
+                        kind: CheckErrorKind::Other,
+                    });
+                }
+            }
+        });
 }
 
 struct SavedUpdatePrefs {
     update_mode: String,
-    update_channel: String,
-    update_track: String,
-    update_channel_explicit: bool,
 }
 
 fn read_prefs(home: &std::path::Path) -> SavedUpdatePrefs {
     let value: Option<Value> = std::fs::read(home.join("settings.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let field = |key: &str, default: &str| {
-        value
-            .as_ref()
-            .and_then(|v| v.get(key))
-            .and_then(Value::as_str)
-            .unwrap_or(default)
-            .to_string()
-    };
-    let update_channel_explicit = value
+    let update_mode = value
         .as_ref()
-        .and_then(|v| v.get("update_channel_explicit"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    SavedUpdatePrefs {
-        update_mode: field("update_mode", "auto"),
-        update_channel: field("update_channel", ""),
-        update_track: field("update_track", ""),
-        update_channel_explicit,
-    }
+        .and_then(|v| v.get("update_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("notify")
+        .to_string();
+    SavedUpdatePrefs { update_mode }
 }
 
 fn resolve_effective_mode(
@@ -437,69 +497,14 @@ fn resolve_effective_mode(
 
 fn resolve_effective_track(
     override_track: Option<UpdateTrack>,
-    prefs: &SavedUpdatePrefs,
+    _prefs: &SavedUpdatePrefs,
 ) -> UpdateTrack {
-    override_track.unwrap_or_else(|| {
-        resolve_update_track(
-            Some(&prefs.update_channel),
-            Some(&prefs.update_track),
-            prefs.update_channel_explicit,
-        )
-    })
+    override_track.unwrap_or(UpdateTrack::Dev)
 }
 
-/// Maps the compiled build channel to the updater track of the running build.
-/// Preview builds live on the nightly track; stable and dev builds live on the
-/// stable track.
-fn current_track_for_build_channel(build_channel: &str) -> UpdateTrack {
-    if build_channel.trim().eq_ignore_ascii_case("preview") {
-        UpdateTrack::Nightly
-    } else {
-        UpdateTrack::Stable
-    }
-}
-
-/// Resolves the update track from `update_channel` (preferred) with a
-/// backward-compatible fallback to the legacy v0.2.0 `update_track` field.
-/// Without the explicit-selection marker, a `stable` value is treated as the
-/// legacy auto-written default and follows the build's default channel.
-fn resolve_update_track(
-    channel: Option<&str>,
-    legacy_track: Option<&str>,
-    channel_explicit: bool,
-) -> UpdateTrack {
-    resolve_update_track_for_build(
-        channel,
-        legacy_track,
-        weir_contract::build_info::BUILD_CHANNEL,
-        channel_explicit,
-    )
-}
-
-fn resolve_update_track_for_build(
-    channel: Option<&str>,
-    legacy_track: Option<&str>,
-    build_channel: &str,
-    channel_explicit: bool,
-) -> UpdateTrack {
-    let default_channel = crate::prefs::default_update_channel_for(build_channel);
-    let channel = channel.map(str::trim).filter(|value| !value.is_empty());
-    let effective = match channel {
-        Some(value) if channel_explicit => value,
-        Some(value) => match crate::prefs::UpdateChannel::parse(value) {
-            crate::prefs::UpdateChannel::Preview => "preview",
-            crate::prefs::UpdateChannel::Stable => default_channel,
-        },
-        None => match legacy_track
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("nightly") | Some("preview") => "preview",
-            _ => default_channel,
-        },
-    };
-    crate::prefs::UpdateChannel::parse(effective).as_track()
+/// Every shipped build follows the single rolling Dev track.
+fn current_track_for_build_channel(_build_channel: &str) -> UpdateTrack {
+    UpdateTrack::Dev
 }
 
 fn valid_port(value: u64) -> Option<u16> {
@@ -570,7 +575,7 @@ fn read_proxy_port(home: &std::path::Path) -> Option<u16> {
 /// the core is online and actually listening, then fall back to a listening
 /// runtime-file port. Returns `None` when no local listener is ready so the
 /// updater can use direct routing (including through an active TUN adapter).
-fn preferred_proxy_port(
+pub(crate) fn preferred_proxy_port(
     core_ready: bool,
     live_port: Option<u16>,
     home: &std::path::Path,
@@ -582,7 +587,7 @@ fn preferred_proxy_port(
 
 /// Background checks have no supervisor snapshot: use the configured runtime
 /// port only while it is actually listening, otherwise route directly.
-fn background_proxy_port(home: &std::path::Path) -> Option<u16> {
+pub(crate) fn background_proxy_port(home: &std::path::Path) -> Option<u16> {
     read_proxy_port(home).filter(|port| proxy_port_listening(*port))
 }
 
@@ -677,7 +682,7 @@ impl WeirApp {
         }
     }
 
-    fn apply_update_outcome(&mut self, outcome: CheckOutcome) {
+    fn apply_update_outcome(&mut self, outcome: CheckOutcome, cx: &mut Context<Self>) {
         let view = update_outcome_view(&outcome);
         if view.channel_switch {
             tracing::info!(
@@ -687,6 +692,17 @@ impl WeirApp {
         }
         apply_outcome_view_to_slots(&mut self.update_ready, &mut self.update_available, &view);
         self.update_status = view.status;
+        match outcome {
+            CheckOutcome::Available { version, .. } => {
+                self.on_update_available_event(version, cx);
+            }
+            CheckOutcome::Ready { version, .. } => {
+                self.update_ready = Some(version.clone());
+                self.on_update_ready_event(version, cx);
+            }
+            _ => self.update_ui.clear_offers(),
+        }
+        cx.notify();
     }
 
     pub(crate) fn check_updates_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -742,7 +758,7 @@ impl WeirApp {
                 let engine = engine.with_current_track(current_track_for_build_channel(
                     weir_contract::build_info::BUILD_CHANNEL,
                 ));
-                let outcome = engine.check(track, mode, proxy_port);
+                let outcome = engine.check_manual(track, mode, proxy_port);
                 if let CheckOutcome::Error(err) = &outcome {
                     log_update_failure(err.kind);
                 }
@@ -753,7 +769,7 @@ impl WeirApp {
             let _ = this.update_in(cx, |app, _window, cx| {
                 app.update_checking = false;
                 app.update_last_check = finished_at;
-                app.apply_update_outcome(outcome);
+                app.apply_update_outcome(outcome, cx);
                 cx.notify();
             });
         })
@@ -879,133 +895,6 @@ impl WeirApp {
             );
         }
 
-        if let Some(version) = &self.update_ready {
-            let restore = version.clone();
-            let weak_restart = cx.weak_entity();
-            return Some(
-                h_flex()
-                    .id("update-ready-capsule")
-                    .max_w(max_w)
-                    .w_full()
-                    .h(px(36.))
-                    .px(px(14.))
-                    .gap(px(9.))
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.bg)
-                    .child(
-                        gpui_kit::component::badge::Badge::new()
-                            .dot()
-                            .color(p.green)
-                            .child(div().size(px(5.5))),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.fg)
-                            .child(format!(
-                                weir_text!("v{} 可重启", "v{} ready to restart"),
-                                restore
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(p.muted)
-                            .child(weir_text!(
-                                "已验签 · 整包更新已暂存，重启时原子替换并保持配置",
-                                "Signature verified · full package staged; restart swaps atomically and keeps settings"
-                            )),
-                    )
-                    .child(
-                        Button::new("update-restart-now")
-                            .small()
-                            .primary()
-                            .h(px(26.))
-                            .px(px(10.))
-                            .rounded(px(7.))
-                            .label(weir_text!("立即更新并重启", "Update & restart"))
-                            .on_click(move |_, _window, cx| {
-                                let _ = weak_restart.update(cx, |app, cx| {
-                                    app.apply_ready_update_and_restart(cx);
-                                });
-                            }),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        if let Some(version) = &self.update_available {
-            let weak_close = cx.weak_entity();
-            return Some(
-                h_flex()
-                    .id("update-available-capsule")
-                    .max_w(max_w)
-                    .w_full()
-                    .h(px(36.))
-                    .px(px(14.))
-                    .gap(px(9.))
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.bg)
-                    .child(
-                        gpui_kit::component::badge::Badge::new()
-                            .dot()
-                            .color(p.amber)
-                            .child(div().size(px(5.5))),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.fg)
-                            .child(format!(weir_text!("v{} 可用", "v{} available"), version)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(p.muted)
-                            .child(weir_text!(
-                                "提醒轨道 · 切换到“自动”可静默预热更新",
-                                "Notify track · switch to \"Auto\" for silent pre-download"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("update-available-close")
-                            .role(Role::Button)
-                            .aria_label(weir_text!("关闭更新提示", "Dismiss update notice"))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .size(px(24.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.))
-                            .text_color(p.muted)
-                            .hover(move |style| style.bg(p.hover).text_color(p.fg))
-                            .on_click(move |_, _window, cx| {
-                                let _ =
-                                    weak_close.update(cx, |app, cx| app.dismiss_update_notice(cx));
-                            })
-                            .child(div().text_size(px(14.)).child(Icon::new(IconName::Close))),
-                    )
-                    .into_any_element(),
-            );
-        }
         None
     }
 }
@@ -1014,10 +903,8 @@ impl WeirApp {
 mod tests {
     use super::{
         SavedUpdatePrefs, apply_outcome_view_to_slots, current_track_for_build_channel,
-        mock_update_outcome_view, read_prefs, reset_update_state_for_channel_switch,
-        resolve_effective_mode, resolve_effective_track, resolve_update_track,
-        resolve_update_track_for_build, secs_from_override, update_available_status,
-        update_outcome_view, update_ready_status,
+        mock_update_outcome_view, read_prefs, resolve_effective_mode, resolve_effective_track,
+        secs_from_override, update_available_status, update_outcome_view, update_ready_status,
     };
     use weir_contract::weir_text;
     use weir_updater::{CheckError, CheckErrorKind, CheckOutcome, UpdateMode, UpdateTrack};
@@ -1136,7 +1023,10 @@ mod tests {
         });
         assert_eq!(
             same_available.status,
-            format!(weir_text!("发现新版本 v{}", "v{} available"), "0.3.1")
+            format!(
+                weir_text!("发现开发版 v{}", "Dev build v{} available"),
+                "0.3.1"
+            )
         );
         assert!(!same_available.channel_switch);
         assert_eq!(same_available.available.as_deref(), Some("0.3.1"));
@@ -1150,8 +1040,8 @@ mod tests {
             switched_available.status,
             format!(
                 weir_text!(
-                    "发现新版本 v{}（切换通道）",
-                    "v{} available (channel switch)"
+                    "发现开发版 v{}（切换通道）",
+                    "Dev build v{} available (channel switch)"
                 ),
                 "0.3.1"
             )
@@ -1176,7 +1066,7 @@ mod tests {
         assert_eq!(
             same_ready.status,
             format!(
-                weir_text!("v{} 已验签 · 可重启", "v{} verified · ready to restart"),
+                weir_text!("开发版 v{} 已就绪", "Dev build v{} is ready"),
                 "0.3.1"
             )
         );
@@ -1192,8 +1082,8 @@ mod tests {
             switched_ready.status,
             format!(
                 weir_text!(
-                    "v{} 已验签 · 可重启（切换通道）",
-                    "v{} verified · ready to restart (channel switch)"
+                    "开发版 v{} 已就绪（切换通道）",
+                    "Dev build v{} is ready (channel switch)"
                 ),
                 "0.3.1"
             )
@@ -1267,120 +1157,26 @@ mod tests {
     }
 
     #[test]
-    fn channel_switch_resets_stale_ui_state() {
-        let mut ready = Some("0.4.0-preview.1".to_string());
-        let mut available = Some("0.3.1".to_string());
-        let mut status = "stale status".to_string();
-        reset_update_state_for_channel_switch(&mut ready, &mut available, &mut status);
-        assert!(ready.is_none());
-        assert!(available.is_none());
-        assert!(status.is_empty());
-    }
-
-    #[test]
-    fn current_track_for_build_channel_maps_preview_builds_to_nightly() {
+    fn every_build_channel_resolves_to_the_single_dev_track() {
+        for channel in ["preview", " Preview ", "stable", "dev", ""] {
+            assert_eq!(
+                current_track_for_build_channel(channel),
+                UpdateTrack::Dev,
+                "channel {channel:?} must use the rolling Dev track"
+            );
+        }
+        let prefs = SavedUpdatePrefs {
+            update_mode: "notify".into(),
+        };
+        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Dev);
         assert_eq!(
-            current_track_for_build_channel("preview"),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            current_track_for_build_channel(" Preview "),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            current_track_for_build_channel("stable"),
-            UpdateTrack::Stable
-        );
-        assert_eq!(current_track_for_build_channel("dev"), UpdateTrack::Stable);
-        assert_eq!(current_track_for_build_channel(""), UpdateTrack::Stable);
-        assert_eq!(
-            current_track_for_build_channel(weir_contract::build_info::BUILD_CHANNEL),
-            resolve_update_track(None, None, false),
-            "running build track must match the default channel resolution"
+            resolve_effective_track(Some(UpdateTrack::Dev), &prefs),
+            UpdateTrack::Dev
         );
     }
 
     #[test]
-    fn update_channel_isolates_stable_and_preview_tracks() {
-        assert_eq!(
-            resolve_update_track(Some("stable"), Some("nightly"), true),
-            UpdateTrack::Stable
-        );
-        assert_eq!(
-            resolve_update_track(Some("preview"), Some("stable"), true),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            resolve_update_track(Some(""), None, false),
-            UpdateTrack::Stable
-        );
-        assert_eq!(
-            resolve_update_track(None, Some("nightly"), false),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            resolve_update_track(None, Some("stable"), false),
-            UpdateTrack::Stable
-        );
-        assert_eq!(resolve_update_track(None, None, false), UpdateTrack::Stable);
-        assert_eq!(
-            resolve_update_track(Some("stable"), None, false),
-            UpdateTrack::Stable
-        );
-    }
-
-    #[test]
-    fn preview_build_track_resolution_defaults_to_nightly_but_honors_explicit_stable() {
-        assert_eq!(
-            resolve_update_track_for_build(None, None, "preview", false),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            resolve_update_track_for_build(None, Some("stable"), "preview", false),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            resolve_update_track_for_build(None, Some("nightly"), "preview", false),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            resolve_update_track_for_build(Some("stable"), Some("stable"), "preview", false),
-            UpdateTrack::Nightly,
-            "legacy auto-written stable without the explicit marker follows the preview default"
-        );
-        assert_eq!(
-            resolve_update_track_for_build(Some("stable"), Some("nightly"), "preview", false),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            resolve_update_track_for_build(Some("stable"), Some("nightly"), "preview", true),
-            UpdateTrack::Stable
-        );
-        assert_eq!(
-            resolve_update_track_for_build(Some("stable"), Some("stable"), "preview", true),
-            UpdateTrack::Stable,
-            "explicit stable selection is preserved on preview builds"
-        );
-        assert_eq!(
-            resolve_update_track_for_build(Some("preview"), Some("stable"), "stable", true),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            resolve_update_track_for_build(Some("preview"), Some("stable"), "stable", false),
-            UpdateTrack::Nightly
-        );
-        assert_eq!(
-            resolve_update_track_for_build(None, None, "stable", false),
-            UpdateTrack::Stable
-        );
-        assert_eq!(
-            resolve_update_track_for_build(Some("stable"), Some("stable"), "stable", false),
-            UpdateTrack::Stable
-        );
-    }
-
-    #[test]
-    fn read_prefs_reads_update_mode_channel_and_explicit_marker() {
+    fn read_prefs_defaults_to_notify_and_ignores_retired_channels() {
         let dir = std::env::temp_dir().join(format!(
             "weir-update-prefs-test-{}-{}",
             std::process::id(),
@@ -1391,43 +1187,37 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let prefs = read_prefs(&dir);
-        assert_eq!(prefs.update_mode, "auto");
-        assert_eq!(prefs.update_channel, "");
-        assert_eq!(prefs.update_track, "");
-        assert!(!prefs.update_channel_explicit);
+        assert_eq!(prefs.update_mode, "notify");
 
         std::fs::write(
             dir.join("settings.json"),
-            br#"{"update_mode":"notify","update_channel":"stable","update_track":"stable","update_channel_explicit":true}"#,
+            br#"{"update_mode":"auto","update_channel":"stable","update_track":"preview","update_channel_explicit":true}"#,
         )
         .unwrap();
         let prefs = read_prefs(&dir);
-        assert_eq!(prefs.update_mode, "notify");
-        assert_eq!(prefs.update_channel, "stable");
-        assert_eq!(prefs.update_track, "stable");
-        assert!(prefs.update_channel_explicit);
+        assert_eq!(prefs.update_mode, "auto");
+        assert_eq!(
+            resolve_effective_track(None, &prefs),
+            UpdateTrack::Dev,
+            "retired channel fields never select a separate track"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn env_overrides_are_optional_and_release_path_uses_persisted_settings() {
+    fn env_overrides_are_optional_and_release_path_uses_persisted_mode() {
         let prefs = SavedUpdatePrefs {
             update_mode: "off".into(),
-            update_channel: "preview".into(),
-            update_track: "nightly".into(),
-            update_channel_explicit: true,
         };
-        // Release builds pass no override: persisted mode and channel win.
         assert_eq!(resolve_effective_mode(None, &prefs), UpdateMode::Off);
-        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Nightly);
-        // Debug/test overrides win when present.
+        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Dev);
         assert_eq!(
             resolve_effective_mode(Some(UpdateMode::Notify), &prefs),
             UpdateMode::Notify
         );
         assert_eq!(
-            resolve_effective_track(Some(UpdateTrack::Stable), &prefs),
-            UpdateTrack::Stable
+            resolve_effective_track(Some(UpdateTrack::Dev), &prefs),
+            UpdateTrack::Dev
         );
     }
 

@@ -6,10 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::boot_guard::{StartupOutcome, load_state as load_guard, startup_check_with_replacer};
 use crate::handoff::{
-    ApplyLimits, ApplyPlatform, apply_staged_update_with_platform, load_staged_update,
-    stage_package, staged_manifest_path,
+    ApplyLimits, ApplyPlatform, acknowledge_whats_new, apply_staged_update_with_platform,
+    find_valid_rollback_snapshot, load_pending_release, load_skipped_version, load_staged_update,
+    load_whats_new, perform_manual_rollback_with_platform, stage_package, staged_manifest_path,
+    whats_new_should_show,
 };
-use crate::model::{UPDATE_CONTRACT_VERSION, UPDATE_MANIFEST_SCHEMA, UpdateManifest};
+use crate::model::{
+    ReleaseNoteSection, StageProgress, UPDATE_CONTRACT_VERSION, UPDATE_MANIFEST_SCHEMA,
+    UpdateManifest,
+};
 use crate::package::extract_package_zip;
 use crate::test_http::{MockHttpRequest, MockHttpResponse, MockHttpServer};
 use crate::test_zip::{TestZipEntry, build_zip, valid_package_bytes, valid_package_entries};
@@ -249,10 +254,116 @@ fn seed_install(root: &Path, portable: bool, old_ui: &[u8], old_core: &[u8]) -> 
     root.join("runtime").to_path_buf()
 }
 
+fn dev_release_fixture(
+    version: &str,
+    ui_bytes: &[u8],
+    core_bytes: &[u8],
+    release_notes: Vec<ReleaseNoteSection>,
+) -> ReleaseFixture {
+    let lang = weir_contract::build_info::LANG_CODE.to_string();
+    let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+        .expect("generate keypair");
+    let public_key = pair.pk.to_box().expect("public key").into_string();
+    let package_bytes = valid_package_bytes(ui_bytes, core_bytes, &[]);
+    let package_sha256 = sha256_hex(&package_bytes);
+    let ui_sig = sign_bytes(&pair, ui_bytes);
+    let core_sig = sign_bytes(&pair, core_bytes);
+    let version_for_manifest = version.to_string();
+    let lang_for_manifest = lang.clone();
+    let sha_for_manifest = package_sha256.clone();
+    let ui_owned = ui_bytes.to_vec();
+    let core_owned = core_bytes.to_vec();
+    let package_for_routes = package_bytes.clone();
+    let notes_for_manifest = release_notes;
+    let feed = MockFeed::start(move |base| {
+        let asset = |url: String, bytes: &[u8], signature: &str| {
+            serde_json::json!({
+                "url": url,
+                "sha256": sha256_hex(bytes),
+                "size": bytes.len(),
+                "signature": signature,
+            })
+        };
+        let base_assets = format!("{base}/assets");
+        let ui_url = format!("{base_assets}/Weir-{lang_for_manifest}.exe");
+        let core_url = format!("{base_assets}/mihomo.exe");
+        let package_url = format!("{base_assets}/Weir-{lang_for_manifest}-portable.zip");
+        let route_package = format!("/assets/Weir-{lang_for_manifest}-portable.zip");
+        let manifest_path = format!("/dev/update-manifest-{lang_for_manifest}.json");
+        let notes = format!("Weir {version_for_manifest} (dev, {lang_for_manifest})");
+        let package_size = package_for_routes.len();
+        let manifest = serde_json::json!({
+            "schema": UPDATE_MANIFEST_SCHEMA,
+            "min_contract": UPDATE_CONTRACT_VERSION,
+            "core_recommended": "v1.19.35",
+            "release_notes": notes_for_manifest,
+            "channels": {
+                "dev": {
+                    "version": version_for_manifest,
+                    "published_at": "2026-12-25T00:00:00Z",
+                    "notes": notes,
+                    "lang": lang_for_manifest,
+                    "ui": asset(ui_url, &ui_owned, &ui_sig),
+                    "core": asset(core_url, &core_owned, &core_sig),
+                    "package": {
+                        "url": package_url,
+                        "sha256": sha_for_manifest,
+                        "size": package_size,
+                    },
+                }
+            }
+        });
+        let manifest = serde_json::to_vec(&manifest).expect("serialize dev manifest");
+        let signature = sign_bytes(&pair, &manifest);
+        let mut routes = HashMap::new();
+        routes.insert(manifest_path.clone(), manifest);
+        routes.insert(format!("{manifest_path}.minisig"), signature.into_bytes());
+        routes.insert(route_package, package_for_routes);
+        routes
+    });
+    let manifest_path = format!("/dev/update-manifest-{lang}.json");
+    ReleaseFixture {
+        feed,
+        public_key,
+        lang,
+        version: version.to_string(),
+        package_sha256,
+        manifest_path,
+    }
+}
+
+fn dev_engine_for(root: &Path, fixture: &ReleaseFixture, current_version: &str) -> UpdateEngine {
+    UpdateEngine {
+        home: root.join("runtime"),
+        feed_url: String::new(),
+        feed_dev: Some(fixture.feed.url(&fixture.manifest_path)),
+        feed_stable: None,
+        feed_nightly: None,
+        current_version: current_version.to_string(),
+        current_track: Some(UpdateTrack::Dev),
+        public_key: fixture.public_key.clone(),
+        exe: root.join("Weir.exe"),
+    }
+}
+
+fn sample_release_notes() -> Vec<ReleaseNoteSection> {
+    vec![
+        ReleaseNoteSection {
+            title: "New".into(),
+            items: vec!["Structured release notes in signed manifests".into()],
+        },
+        ReleaseNoteSection {
+            title: "Fixes".into(),
+            items: vec!["Rollback restores the complete previous package".into()],
+        },
+    ]
+}
+
 fn engine_for(root: &Path, fixture: &ReleaseFixture, current_version: &str) -> UpdateEngine {
     UpdateEngine {
         home: root.join("runtime"),
         feed_url: String::new(),
+        feed_dev: None,
         feed_stable: Some(fixture.feed.url(&fixture.manifest_path)),
         feed_nightly: None,
         current_version: current_version.to_string(),
@@ -898,5 +1009,328 @@ fn stage_package_rejects_digest_mismatch_and_unsafe_version() {
     let correct = sha256_hex(&zip);
     assert!(stage_package(&home, "../0.3.3", "zh", &zip, &correct).is_err());
     assert!(!staged_manifest_path(&home).exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn signed_release_notes_notify_download_progress_and_whats_new_ack_round_trip() {
+    let old_ui = b"old-ui-0.3.2-dev-1".to_vec();
+    let new_ui = b"new-ui-0.3.3-dev-2".to_vec();
+    let old_core = b"old-core-0.3.2-dev-1".to_vec();
+    let new_core = b"new-core-0.3.3-dev-2".to_vec();
+    let root = temp_root("dev-notes-progress");
+    seed_install(&root, true, &old_ui, &old_core);
+    let notes = sample_release_notes();
+    let fixture = dev_release_fixture("0.3.3-dev-2", &new_ui, &new_core, notes.clone());
+    let engine = dev_engine_for(&root, &fixture, "0.3.2-dev-1");
+    fixture.feed.clear_requests();
+
+    let outcome = engine.check(UpdateTrack::Dev, UpdateMode::Notify, None);
+    assert_eq!(
+        outcome,
+        CheckOutcome::Available {
+            version: "0.3.3-dev-2".into(),
+            channel_switch: false,
+        }
+    );
+    let requests = fixture.feed.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|path| path.starts_with("/dev/update-manifest-")),
+        "notify mode must fetch the signed Dev manifest: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|path| !path.contains("portable.zip")),
+        "notify mode must never download the package before the user confirms: {requests:?}"
+    );
+    let home = root.join("runtime");
+    let cached = load_pending_release(&home).expect("signed release notes cache");
+    assert_eq!(cached.version, "0.3.3-dev-2");
+    assert_eq!(cached.release_notes, notes);
+    assert!(!staged_manifest_path(&home).exists());
+
+    let progress = Arc::new(StdMutex::new(Vec::<StageProgress>::new()));
+    let progress_sink = Arc::clone(&progress);
+    let outcome =
+        engine.download_update_for_version(UpdateTrack::Dev, None, "0.3.3-dev-2", &move |event| {
+            progress_sink.lock().expect("progress").push(event)
+        });
+    assert_eq!(
+        outcome,
+        CheckOutcome::Ready {
+            version: "0.3.3-dev-2".into(),
+            channel_switch: false,
+        }
+    );
+    let events = progress.lock().expect("progress").clone();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, StageProgress::Downloading { total, .. } if *total > 0)),
+        "download progress must report a signed total size: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, StageProgress::Downloading { downloaded, total } if *downloaded > 0 && downloaded <= total)),
+        "download progress must advance past zero: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, StageProgress::Verifying)),
+        "downloads must report verification before staging completes: {events:?}"
+    );
+    assert_eq!(
+        fs::read(root.join("Weir.exe")).expect("running exe"),
+        old_ui,
+        "explicit download stages only and never replaces the running executable"
+    );
+    let staged = load_staged_update(&home).expect("staged update");
+    assert_eq!(staged.release_notes, notes);
+
+    let mut platform = RecordingPlatform::default();
+    let applied = apply_staged_update_with_platform(
+        &home,
+        &root,
+        "0.3.2-dev-1",
+        "0.3.3-dev-2",
+        &mut platform,
+        fast_limits(),
+    )
+    .expect("apply staged update");
+    assert_eq!(applied.version, "0.3.3-dev-2");
+    let record = load_whats_new(&home).expect("whats_new.json written during swap");
+    assert_eq!(record.version, "0.3.3-dev-2");
+    assert_eq!(record.release_notes, notes);
+    assert!(record.pending_show);
+    assert!(
+        whats_new_should_show(&home, "0.3.3-dev-2").is_some(),
+        "first launch after an upgrade must offer the What's New card"
+    );
+    assert!(
+        whats_new_should_show(&home, "0.3.2-dev-1").is_none(),
+        "a different running version must never show stale What's New notes"
+    );
+    let acked = acknowledge_whats_new(&home, "0.3.3-dev-2").expect("acknowledge whats new");
+    assert!(!acked.pending_show);
+    assert_eq!(acked.acknowledged_version, "0.3.3-dev-2");
+    assert!(
+        whats_new_should_show(&home, "0.3.3-dev-2").is_none(),
+        "closing or viewing once must suppress replay after window reopen"
+    );
+    let reloaded = load_whats_new(&home).expect("reload whats_new.json");
+    assert!(!reloaded.pending_show);
+    assert_eq!(reloaded.release_notes, notes);
+    assert!(
+        !load_pending_release(&home).is_some(),
+        "pending cache is cleared after apply"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manual_rollback_restores_whole_package_skips_abandoned_version_and_allows_newer() {
+    let old_ui = b"old-ui-0.3.2-dev-1".to_vec();
+    let new_ui = b"new-ui-0.3.3-dev-2".to_vec();
+    let old_core = b"old-core-0.3.2-dev-1".to_vec();
+    let new_core = b"new-core-0.3.3-dev-2".to_vec();
+    let root = temp_root("manual-rollback");
+    let home = seed_install(&root, false, &old_ui, &old_core);
+    let fixture = dev_release_fixture("0.3.3-dev-2", &new_ui, &new_core, sample_release_notes());
+    let engine = dev_engine_for(&root, &fixture, "0.3.2-dev-1");
+    assert_eq!(
+        engine.check(UpdateTrack::Dev, UpdateMode::Auto, None),
+        CheckOutcome::Ready {
+            version: "0.3.3-dev-2".into(),
+            channel_switch: false,
+        }
+    );
+    let mut platform = RecordingPlatform::default();
+    apply_staged_update_with_platform(
+        &home,
+        &root,
+        "0.3.2-dev-1",
+        "0.3.3-dev-2",
+        &mut platform,
+        fast_limits(),
+    )
+    .expect("apply first upgrade");
+    assert_eq!(fs::read(root.join("Weir.exe")).expect("new ui"), new_ui);
+    assert_eq!(
+        fs::read(root.join("bin").join("mihomo.exe")).expect("new core"),
+        new_core
+    );
+    assert!(whats_new_should_show(&home, "0.3.3-dev-2").is_some());
+    fs::write(home.join("updater").join("etag-dev.txt"), "\"dev\"").expect("seed dev etag");
+    fs::write(home.join("updater").join("etag-nightly.txt"), "\"nightly\"")
+        .expect("seed nightly etag");
+
+    let candidate = find_valid_rollback_snapshot(&home, "0.3.3-dev-2").expect("rollback candidate");
+    assert_eq!(candidate.version, "0.3.2-dev-1");
+    platform.synced.clear();
+    platform.launched.clear();
+    let rolled_back = perform_manual_rollback_with_platform(
+        &home,
+        &root,
+        "0.3.3-dev-2",
+        "0.3.2-dev-1",
+        &mut platform,
+        fast_limits(),
+    )
+    .expect("manual rollback");
+    assert_eq!(rolled_back.version, "0.3.2-dev-1");
+    assert_eq!(rolled_back.previous_version, "0.3.3-dev-2");
+    assert_eq!(rolled_back.files_restored, 7);
+    assert_eq!(
+        fs::read(root.join("Weir.exe")).expect("restored ui"),
+        old_ui
+    );
+    assert_eq!(
+        fs::read(root.join("bin").join("mihomo.exe")).expect("restored core"),
+        old_core
+    );
+    assert_eq!(
+        fs::read(root.join("bin").join("weir-tun-service.exe")).expect("restored tun service"),
+        b"old-tun-service"
+    );
+    assert_eq!(
+        fs::read(root.join("bin").join("weir-uninstall.exe")).expect("restored uninstaller"),
+        b"old-bin-uninstaller"
+    );
+    assert_eq!(platform.synced, vec!["0.3.2-dev-1".to_string()]);
+    assert_eq!(
+        platform.launched,
+        vec![fs::canonicalize(root.join("Weir.exe")).expect("canonical restored exe")]
+    );
+    assert!(!home.join("updater").join("etag-dev.txt").exists());
+    assert!(!home.join("updater").join("etag-nightly.txt").exists());
+    assert_eq!(
+        load_skipped_version(&home).as_deref(),
+        Some("0.3.3-dev-2"),
+        "the abandoned release must be recorded in skipped_version"
+    );
+    assert!(
+        whats_new_should_show(&home, "0.3.2-dev-1").is_none(),
+        "the first launch after manual rollback must not show the abandoned release notes"
+    );
+    let guard = load_guard(&home);
+    assert_eq!(guard.current_version, "0.3.2-dev-1");
+    assert_eq!(guard.last_good_version, "0.3.2-dev-1");
+    assert!(guard.pending_version.is_none());
+    assert!(guard.healthy);
+    assert!(
+        !guard.blacklist.iter().any(|entry| entry == "0.3.3-dev-2"),
+        "manual rollback uses skipped_version instead of a hard blacklist"
+    );
+    assert!(find_valid_rollback_snapshot(&home, "0.3.2-dev-1").is_none());
+    assert!(
+        !home
+            .join("updater")
+            .join("rollback")
+            .join("0.3.2-dev-1")
+            .exists(),
+        "consumed rollback snapshot is removed after success"
+    );
+
+    fixture.feed.clear_requests();
+    let suppressed = engine.check(UpdateTrack::Dev, UpdateMode::Notify, None);
+    assert_eq!(
+        suppressed,
+        CheckOutcome::UpToDate {
+            latest: "0.3.3-dev-2".into(),
+        },
+        "automatic checks must not immediately re-offer the abandoned release"
+    );
+    assert!(
+        fixture
+            .feed
+            .requests()
+            .iter()
+            .all(|path| !path.contains("portable.zip")),
+        "suppressed automatic checks must not download the skipped package"
+    );
+    let manual = engine.check_manual(UpdateTrack::Dev, UpdateMode::Notify, None);
+    assert_eq!(
+        manual,
+        CheckOutcome::Available {
+            version: "0.3.3-dev-2".into(),
+            channel_switch: false,
+        },
+        "a manual check must still be able to re-pull the skipped release"
+    );
+
+    let newer_ui = b"newer-ui-0.3.4-dev-3".to_vec();
+    let newer_core = b"newer-core-0.3.4-dev-3".to_vec();
+    let newer = dev_release_fixture(
+        "0.3.4-dev-3",
+        &newer_ui,
+        &newer_core,
+        sample_release_notes(),
+    );
+    let newer_engine = dev_engine_for(&root, &newer, "0.3.2-dev-1");
+    assert_eq!(
+        newer_engine.check(UpdateTrack::Dev, UpdateMode::Notify, None),
+        CheckOutcome::Available {
+            version: "0.3.4-dev-3".into(),
+            channel_switch: false,
+        },
+        "a newer release than skipped_version must still be offered normally"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manual_rollback_rejects_tampered_snapshot_without_touching_current_package() {
+    let old_ui = b"old-ui-0.3.2-dev-1".to_vec();
+    let new_ui = b"new-ui-0.3.3-dev-2".to_vec();
+    let old_core = b"old-core-0.3.2-dev-1".to_vec();
+    let new_core = b"new-core-0.3.3-dev-2".to_vec();
+    let root = temp_root("manual-rollback-tampered");
+    let home = seed_install(&root, true, &old_ui, &old_core);
+    let fixture = dev_release_fixture("0.3.3-dev-2", &new_ui, &new_core, sample_release_notes());
+    let engine = dev_engine_for(&root, &fixture, "0.3.2-dev-1");
+    assert!(matches!(
+        engine.check(UpdateTrack::Dev, UpdateMode::Auto, None),
+        CheckOutcome::Ready { .. }
+    ));
+    let mut platform = RecordingPlatform::default();
+    apply_staged_update_with_platform(
+        &home,
+        &root,
+        "0.3.2-dev-1",
+        "0.3.3-dev-2",
+        &mut platform,
+        fast_limits(),
+    )
+    .expect("apply first upgrade");
+    let snapshot_exe = home
+        .join("updater")
+        .join("rollback")
+        .join("0.3.2-dev-1")
+        .join("Weir.exe");
+    fs::write(&snapshot_exe, b"tampered-rollback-exe").expect("tamper snapshot");
+    assert!(
+        find_valid_rollback_snapshot(&home, "0.3.3-dev-2").is_none(),
+        "tampered snapshot must not be offered as a rollback candidate"
+    );
+    let refused = perform_manual_rollback_with_platform(
+        &home,
+        &root,
+        "0.3.3-dev-2",
+        "0.3.2-dev-1",
+        &mut platform,
+        fast_limits(),
+    );
+    assert!(refused.is_err(), "tampered rollback must fail closed");
+    assert_eq!(
+        fs::read(root.join("Weir.exe")).expect("current ui remains"),
+        new_ui
+    );
+    assert_eq!(
+        fs::read(root.join("bin").join("mihomo.exe")).expect("current core remains"),
+        new_core
+    );
     let _ = fs::remove_dir_all(&root);
 }

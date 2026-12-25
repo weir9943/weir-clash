@@ -2,6 +2,8 @@
   "schema_version": 1,
   "version": "0.3.2",
   "repo": "weir9943/weir-clash",
+  "release_channel": "dev",
+  "rolling_tag": "dev",
   "release_contract": {
     "asset_count": 16,
     "sha256sums": "SHA256SUMS.txt"

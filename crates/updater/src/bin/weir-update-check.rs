@@ -15,6 +15,7 @@ fn arg(args: &[String], key: &str) -> Option<String> {
 fn parse_current_track(value: &str) -> Option<UpdateTrack> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "none" | "unknown" => None,
+        "dev" => Some(UpdateTrack::Dev),
         "nightly" | "preview" => Some(UpdateTrack::Nightly),
         _ => Some(UpdateTrack::Stable),
     }
@@ -38,6 +39,7 @@ fn main() {
     let engine = UpdateEngine {
         home,
         feed_url,
+        feed_dev: None,
         feed_stable: None,
         feed_nightly: None,
         current_version,

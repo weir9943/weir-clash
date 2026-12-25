@@ -14,7 +14,6 @@ use weir_contract::autostart::AutostartMode;
 use weir_contract::{AgentControl, weir_text};
 
 use crate::app::{WeirApp, is_compact};
-use crate::prefs::UpdateChannel;
 use crate::theme::{MONO_FAMILY, Palette, palette};
 use crate::widgets::{caps_label, flat_card, sans_title, segmented_control, status_dot};
 
@@ -364,20 +363,20 @@ impl WeirApp {
         let weak = cx.weak_entity();
         setting_row(
             weir_text!("自动更新", "Auto update"),
-            update_mode_caption(self.settings.update_channel).to_string(),
+            update_mode_caption().to_string(),
             p,
             compact,
             segmented_control(
                 "settings-update-mode",
                 vec![
                     (weir_text!("关闭", "Off"), "off"),
-                    (weir_text!("自动", "Auto"), "auto"),
-                    (weir_text!("提醒", "Notify"), "notify"),
+                    (weir_text!("提醒后下载", "Notify & download"), "notify"),
+                    (weir_text!("自动后台下载", "Auto download"), "auto"),
                 ],
                 match self.settings.update_mode.as_str() {
                     "off" => "off",
-                    "notify" => "notify",
-                    _ => "auto",
+                    "auto" => "auto",
+                    _ => "notify",
                 },
                 p,
                 move |mode, _window, cx| {
@@ -789,11 +788,8 @@ impl WeirApp {
     }
 }
 
-fn update_mode_caption(channel: UpdateChannel) -> &'static str {
-    match channel {
-        UpdateChannel::Stable => weir_text!("正式版本通道", "Stable channel"),
-        UpdateChannel::Preview => weir_text!("预览版本通道", "Preview channel"),
-    }
+fn update_mode_caption() -> &'static str {
+    weir_text!("Dev 开发版滚动更新", "Dev rolling channel")
 }
 
 /// Single source of truth for the TUN service status line shared by the main
@@ -832,7 +828,7 @@ pub(crate) fn tun_state_copy(
 pub(crate) fn update_channel_subtitle(status: &str) -> String {
     let status = status.trim();
     if status.is_empty() {
-        return weir_text!("正式版 / 预览版 · 强制验签", "Stable / preview · signed").to_string();
+        return weir_text!("Dev 开发版滚动更新 · 强制验签", "Dev rolling · signed").to_string();
     }
     let up_to_date_prefix = weir_text!("已是最新 · ", "Up to date · ");
     if status.starts_with(up_to_date_prefix) {
@@ -946,12 +942,7 @@ fn switch_row(
         .into_any_element()
 }
 
-fn advanced_update_row(
-    app: &WeirApp,
-    p: Palette,
-    weak_check: WeakEntity<WeirApp>,
-    weak_track: WeakEntity<WeirApp>,
-) -> AnyElement {
+fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp>) -> AnyElement {
     let update_subtitle = update_channel_subtitle(&app.update_status);
     let update_checking = app.update_checking;
     let update_check_label = if update_checking {
@@ -1004,20 +995,12 @@ fn advanced_update_row(
                             });
                         }),
                 )
-                .child(segmented_control(
-                    "advanced-update-track",
-                    vec![
-                        (weir_text!("正式版", "Stable"), UpdateChannel::Stable),
-                        (weir_text!("预览版", "Preview"), UpdateChannel::Preview),
-                    ],
-                    app.settings.update_channel,
-                    p,
-                    move |channel, _window, cx| {
-                        let _ = weak_track.update(cx, |app, cx| {
-                            app.set_update_channel(channel, cx);
-                        });
-                    },
-                )),
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(p.muted)
+                        .child(weir_text!("Dev 开发版", "Dev build")),
+                ),
         )
         .into_any_element()
 }
@@ -1296,12 +1279,19 @@ impl WeirApp {
             let app = entity.read(cx);
             let p = palette(app.dark);
             let weak_check = weak.clone();
-            let weak_track = weak.clone();
+            let weak_notes = weak.clone();
+            let weak_rollback = weak.clone();
             let weak_agent = weak.clone();
             let weak_motion = weak.clone();
             let weak_feedback = weak.clone();
             let mut body = v_flex().size_full().gap(px(6.)).pt(px(2.));
-            body = body.child(advanced_update_row(app, p, weak_check, weak_track));
+            body = body.child(advanced_update_row(app, p, weak_check));
+            body = body.child(row_divider(p));
+            body = body.child(app.render_advanced_update_notes(p, weak_notes));
+            if let Some(rollback) = app.render_advanced_rollback(p, weak_rollback) {
+                body = body.child(row_divider(p));
+                body = body.child(rollback);
+            }
             body = body.child(row_divider(p));
             body = body.child(advanced_agent_row(app, p, weak_agent));
             body = body.child(row_divider(p));
@@ -1331,18 +1321,13 @@ impl WeirApp {
 #[cfg(test)]
 mod tests {
     use super::{tun_state_copy, update_channel_subtitle, update_mode_caption};
-    use crate::prefs::UpdateChannel;
     use weir_contract::{TunSnapshot, weir_text};
 
     #[test]
-    fn auto_update_caption_follows_the_selected_channel() {
+    fn auto_update_caption_names_the_single_dev_rolling_channel() {
         assert_eq!(
-            update_mode_caption(UpdateChannel::Stable),
-            weir_text!("正式版本通道", "Stable channel")
-        );
-        assert_eq!(
-            update_mode_caption(UpdateChannel::Preview),
-            weir_text!("预览版本通道", "Preview channel")
+            update_mode_caption(),
+            weir_text!("Dev 开发版滚动更新", "Dev rolling channel")
         );
     }
 
@@ -1397,7 +1382,7 @@ mod tests {
     fn update_channel_subtitle_stays_compact_once_a_result_exists() {
         assert_eq!(
             update_channel_subtitle(""),
-            weir_text!("正式版 / 预览版 · 强制验签", "Stable / preview · signed")
+            weir_text!("Dev 开发版滚动更新 · 强制验签", "Dev rolling · signed")
         );
         let up_to_date = update_outcome_status(format!(
             weir_text!("已是最新 · v{}", "Up to date · v{}"),

@@ -3,23 +3,15 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v*-dev.*"
   workflow_dispatch:
-    inputs:
-      channel:
-        description: "Manual test build channel. Only nightly is available; stable and preview releases are published from vX.Y.Z and vX.Y.Z-preview.N tags."
-        required: true
-        default: nightly
-        type: choice
-        options: [nightly]
 
 permissions:
   contents: write
 
-# Serialize every Release run (stable tags, preview tags, and manual nightly
-# builds) in one repository-level group so the rolling nightly preview feed and
-# the stable gh-pages manifest can never be updated concurrently. In-flight
-# releases are never canceled.
+# Serialize every Dev release run in one repository-level group so the rolling
+# Dev feed, release assets, and gh-pages release-latest.json can never be
+# updated concurrently. In-flight releases are never canceled.
 concurrency:
   group: weir-release-feed
   cancel-in-progress: false
@@ -101,49 +93,46 @@ jobs:
         with:
           tool: cargo-audit@${{ env.CARGO_AUDIT_VERSION }}
 
-      - name: Resolve release channel
+      - name: Resolve Dev release channel
         id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          DISPATCH_CHANNEL: ${{ github.event.inputs.channel }}
         run: |
-          # Tag pushes are the only way to publish stable or preview releases:
-          #   vX.Y.Z -> stable; vX.Y.Z-(preview|dev|rc).N -> preview (prerelease).
-          # Manual workflow_dispatch runs are restricted to nightly test builds
-          # from a branch and can never publish stable or update gh-pages.
-          tag_name=""
+          # One rolling Dev track only: versioned vX.Y.Z-dev.N tags or a manual
+          # branch dispatch publishing to the pinned rolling tag.
+          set -euo pipefail
+          channel="${WEIR_PIN_CHANNEL:-dev}"
+          rolling_tag="${WEIR_PIN_TAG:-}"
+          if [[ "$channel" != "dev" ]]; then
+            echo "release-pins.json release_channel must be dev, got '${channel}'" >&2
+            exit 1
+          fi
+          if [[ -z "$rolling_tag" ]]; then
+            echo "release-pins.json rolling_tag is missing" >&2
+            exit 1
+          fi
           if [[ "$EVENT_NAME" == "push" ]]; then
             if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
               echo "release push must target a tag ref, got ${GITHUB_REF}" >&2
               exit 1
             fi
             tag_name="${GITHUB_REF_NAME}"
-            if [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "channel=stable" >> "$GITHUB_OUTPUT"
-              echo "build_channel=stable" >> "$GITHUB_OUTPUT"
-              echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
-            elif [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$ ]]; then
-              echo "channel=preview" >> "$GITHUB_OUTPUT"
-              echo "build_channel=preview" >> "$GITHUB_OUTPUT"
-              echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
-            else
-              echo "unsupported release tag: ${tag_name} (expected vX.Y.Z or vX.Y.Z-(preview|dev|rc).N)" >&2
+            if [[ ! "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
+              echo "unsupported Dev release tag: ${tag_name} (expected vX.Y.Z-dev.N)" >&2
               exit 1
             fi
+            echo "channel=dev" >> "$GITHUB_OUTPUT"
+            echo "build_channel=dev" >> "$GITHUB_OUTPUT"
+            echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             if [[ "${GITHUB_REF}" != refs/heads/* ]]; then
-              echo "manual release dispatch must run on a branch, got ${GITHUB_REF}; push a tag to publish stable or preview releases" >&2
+              echo "manual Dev release dispatch must run on a branch, got ${GITHUB_REF}" >&2
               exit 1
             fi
-            dispatch_channel="${DISPATCH_CHANNEL:-nightly}"
-            if [[ "$dispatch_channel" != "nightly" ]]; then
-              echo "manual release dispatch only supports the nightly test-build channel, got '${dispatch_channel}'; stable and preview releases are published from tags" >&2
-              exit 1
-            fi
-            echo "channel=nightly" >> "$GITHUB_OUTPUT"
+            echo "channel=dev" >> "$GITHUB_OUTPUT"
             echo "build_channel=dev" >> "$GITHUB_OUTPUT"
-            echo "tag=nightly" >> "$GITHUB_OUTPUT"
+            echo "tag=${rolling_tag}" >> "$GITHUB_OUTPUT"
           else
             echo "unsupported release trigger event: ${EVENT_NAME}" >&2
             exit 1
@@ -193,8 +182,6 @@ jobs:
         env:
           WEIR_BUILD_CHANNEL: ${{ steps.meta.outputs.build_channel }}
           WEIR_BUILD_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-          WEIR_BUILD_FEED_STABLE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update-manifest-zh.json
-          WEIR_BUILD_FEED_NIGHTLY: ${{ github.server_url }}/${{ github.repository }}/releases/download/nightly/update-manifest-zh.json
           WEIR_BUILD_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY || secrets.MINISIGN_PUBLIC_KEY }}
         run: |
           if (-not $env:WEIR_BUILD_PUBKEY) {
@@ -213,8 +200,6 @@ jobs:
         env:
           WEIR_BUILD_CHANNEL: ${{ steps.meta.outputs.build_channel }}
           WEIR_BUILD_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-          WEIR_BUILD_FEED_STABLE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update-manifest-en.json
-          WEIR_BUILD_FEED_NIGHTLY: ${{ github.server_url }}/${{ github.repository }}/releases/download/nightly/update-manifest-en.json
           WEIR_BUILD_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY || secrets.MINISIGN_PUBLIC_KEY }}
         run: |
           if (-not $env:WEIR_BUILD_PUBKEY) {
@@ -279,34 +264,28 @@ jobs:
         run: |
           VERSION=$(dist/zh/cli/weir.exe --version | tr -d '\r' | awk '{print $2}')
           if [[ -z "$VERSION" ]]; then echo "could not read weir --version"; exit 1; fi
-          REF_NAME="$GITHUB_REF_NAME"
-          if [[ "$CHANNEL" == "stable" ]]; then
-            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "refusing release: stable tags must match vX.Y.Z"
-              exit 1
-            fi
-            if [[ "$REF_NAME" != "v$VERSION" ]]; then
-              echo "tag $REF_NAME does not match build version v$VERSION"
-              exit 1
-            fi
-          elif [[ "$CHANNEL" == "preview" ]]; then
-            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$ ]]; then
-              echo "refusing preview release: tag must match vX.Y.Z-preview.N (or -dev.N / -rc.N)"
-              exit 1
-            fi
-            if [[ "$REF_NAME" != "v$VERSION" ]]; then
-              echo "preview tag $REF_NAME does not match build version v$VERSION"
-              exit 1
-            fi
+          if [[ "$CHANNEL" != "dev" ]]; then
+            echo "refusing release: only the Dev rolling channel is supported"
+            exit 1
           fi
-          if [[ "$CHANNEL" == "stable" || "$CHANNEL" == "preview" ]]; then
-            if [[ -n "${WEIR_PIN_VERSION:-}" && "$VERSION" != "$WEIR_PIN_VERSION" ]]; then
-              echo "build version $VERSION does not match release-pins.json version $WEIR_PIN_VERSION"
+          VERSION_BASE="${VERSION%%-*}"
+          if [[ -z "${WEIR_PIN_VERSION:-}" || "$VERSION_BASE" != "$WEIR_PIN_VERSION" ]]; then
+            echo "build base version $VERSION_BASE does not match release-pins.json version ${WEIR_PIN_VERSION:-missing}"
+            exit 1
+          fi
+          REF_NAME="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
+              echo "refusing Dev release: tag must match vX.Y.Z-dev.N"
+              exit 1
+            fi
+            if [[ "$REF_NAME" != "v${VERSION_BASE}-dev."* ]]; then
+              echo "Dev tag $REF_NAME does not match build base version v${VERSION_BASE}"
               exit 1
             fi
           fi
           echo "WEIR_MANIFEST_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Weir build version: $VERSION"
+          echo "Weir Dev build version: $VERSION"
 
       - name: Build per-user setup installers (NSIS)
         shell: pwsh
@@ -329,68 +308,27 @@ jobs:
             target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "$asset"
           done
 
-      - name: Build language-tracked update manifests
-        shell: python
-        env:
-          CHANNEL: ${{ steps.meta.outputs.channel }}
-          VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          import datetime, hashlib, json, os, pathlib
-          base = (
-              f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
-              f"/releases/download/{os.environ['TAG']}"
-          )
-          def asset(name):
-              p = pathlib.Path("dist/raw") / name
-              data = p.read_bytes()
-              sig = (pathlib.Path("dist/raw") / (name + ".minisig")).read_text(encoding="utf-8")
-              return {"url": f"{base}/{name}", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "signature": sig}
-          channel = os.environ["CHANNEL"]
-          # The client updater reads the stable feed as channels.stable and the
-          # preview feed as channels.nightly; preview releases publish their
-          # manifests under the rolling nightly feed URL.
-          manifest_channel = "stable" if channel == "stable" else "nightly"
-          mihomo_version = os.environ["MIHOMO_VERSION"]
-          published = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          for lang in ("zh", "en"):
-              notes = f"Weir {os.environ['VERSION']} ({channel}, {lang})"
-              package_name = f"Weir-{lang}-portable.zip"
-              package_data = pathlib.Path("dist", package_name).read_bytes()
-              package = {
-                  "url": f"{base}/{package_name}",
-                  "sha256": hashlib.sha256(package_data).hexdigest(),
-                  "size": len(package_data),
-              }
-              release = {
-                  "version": os.environ["VERSION"],
-                  "published_at": published,
-                  "notes": notes,
-                  "lang": lang,
-                  "ui": asset(f"Weir-{lang}.exe"),
-                  "core": asset("mihomo.exe"),
-                  "package": package,
-              }
-              manifest = {
-                  "schema": 2,
-                  "min_contract": 2,
-                  "core_recommended": mihomo_version,
-                  "channels": {manifest_channel: release},
-              }
-              pathlib.Path(f"dist/update-manifest-{lang}.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-
-      - name: Sign update manifests (Minisign Ed25519)
-        shell: bash
+      - name: Build and sign Dev update manifests (Minisign)
+        shell: pwsh
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          WEIR_TAG: ${{ steps.meta.outputs.tag }}
+          WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
         run: |
-          set +x
-          if [[ -z "$MINISIGN_SECRET_KEY" ]]; then echo "MINISIGN_SECRET_KEY secret is required"; exit 1; fi
-          trap 'rm -f "$RUNNER_TEMP/minisign.key"' EXIT
-          printf '%s\n' "$MINISIGN_SECRET_KEY" | tr -d '\r' > "$RUNNER_TEMP/minisign.key"
-          for manifest in dist/update-manifest-zh.json dist/update-manifest-en.json; do
-            target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "$manifest"
-          done
+          $ErrorActionPreference = "Stop"
+          if (-not $env:MINISIGN_SECRET_KEY) { throw "MINISIGN_SECRET_KEY secret is required" }
+          $keyPath = Join-Path $env:RUNNER_TEMP "minisign.key"
+          try {
+            $keyText = ($env:MINISIGN_SECRET_KEY -replace "`r", "").TrimEnd("`n") + "`n"
+            [System.IO.File]::WriteAllText($keyPath, $keyText, (New-Object System.Text.UTF8Encoding($false)))
+            ./scripts/build_release.ps1 -Task manifest -Version $env:WEIR_VERSION -Tag $env:WEIR_TAG -DistDir dist -BaseUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" -NotesRoot release-notes -SignKey $keyPath
+            foreach ($manifestLang in @("zh", "en")) {
+              $sigPath = "dist/update-manifest-$manifestLang.json.minisig"
+              if (-not (Test-Path -LiteralPath $sigPath -PathType Leaf)) { throw "missing $sigPath" }
+            }
+          } finally {
+            Remove-Item -LiteralPath $keyPath -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Third-party notices (cargo-about, hard gate)
         shell: bash
@@ -431,8 +369,8 @@ jobs:
           printf '%s\n' "$MINISIGN_SECRET_KEY" | tr -d '\r' > "$RUNNER_TEMP/minisign.key"
           target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "dist/SHA256SUMS.txt"
 
-      - name: Guard rolling nightly feed against version regression
-        if: ${{ success() && steps.meta.outputs.channel == 'nightly' }}
+      - name: Guard rolling Dev feed against version regression
+        if: ${{ success() && steps.meta.outputs.channel == 'dev' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -440,28 +378,28 @@ jobs:
           WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
         run: |
           set -euo pipefail
-          # A manual nightly build publishes through the rolling nightly tag, so
-          # it must obey the same non-regression guard as preview feed refreshes.
-          guard_dir="$RUNNER_TEMP/weir-nightly-guard"
+          export WEIR_FEED_TAG="${WEIR_PIN_TAG:?release-pins.json rolling_tag missing}"
+          # Every Dev release obeys the rolling Dev feed non-regression guard.
+          guard_dir="$RUNNER_TEMP/weir-dev-guard"
           rm -rf "$guard_dir"
           mkdir -p "$guard_dir"
-          existing_assets_file="$RUNNER_TEMP/weir-nightly-existing-assets.txt"
-          view_error_file="$RUNNER_TEMP/weir-nightly-view-error.txt"
-          if gh release view nightly --repo "$GH_REPO" --json assets --jq '.assets[].name' 2> "$view_error_file" | tr -d '\r' > "$existing_assets_file"; then
+          existing_assets_file="$RUNNER_TEMP/weir-dev-existing-assets.txt"
+          view_error_file="$RUNNER_TEMP/weir-dev-view-error.txt"
+          if gh release view "$WEIR_FEED_TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name' 2> "$view_error_file" | tr -d '\r' > "$existing_assets_file"; then
             for feed_name in update-manifest-zh.json update-manifest-en.json; do
               if grep -Fxq -- "$feed_name" "$existing_assets_file"; then
-                gh release download nightly --repo "$GH_REPO" --pattern "$feed_name" --dir "$guard_dir"
+                gh release download "$WEIR_FEED_TAG" --repo "$GH_REPO" --pattern "$feed_name" --dir "$guard_dir"
               else
-                echo "No published ${feed_name} in the rolling nightly feed yet; bootstrap is allowed."
+                echo "No published ${feed_name} in the rolling Dev feed yet; bootstrap is allowed."
               fi
             done
           elif grep -qi "not found" "$view_error_file"; then
-            echo "Rolling nightly feed release does not exist yet; first publish is allowed."
+            echo "Rolling Dev feed release does not exist yet; first publish is allowed."
           else
-            echo "Unable to inspect the rolling nightly feed: $(cat "$view_error_file")" >&2
+            echo "Unable to inspect the rolling Dev feed: $(cat "$view_error_file")" >&2
             exit 1
           fi
-          python .github/scripts/verify-hygiene.py nightly-guard --new-dir dist --current-dir "$guard_dir" --expected-version "$WEIR_VERSION"
+          python .github/scripts/verify-hygiene.py dev-guard --new-dir dist --current-dir "$guard_dir" --expected-version "$WEIR_VERSION"
 
       - name: Publish GitHub Release
         shell: bash
@@ -587,12 +525,7 @@ jobs:
 
           if [[ "$release_exists" == "true" ]]; then
             echo "Updating metadata for existing release ${WEIR_TAG}."
-            edit_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --title "$title" --notes-file "$notes_file")
-            if [[ "$WEIR_CHANNEL" != "stable" ]]; then
-              edit_args+=(--prerelease)
-            elif [[ "$is_draft" != "true" ]]; then
-              edit_args+=(--latest)
-            fi
+            edit_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --title "$title" --notes-file "$notes_file" --prerelease)
             gh "${edit_args[@]}"
 
             existing_names_file="$RUNNER_TEMP/weir-existing-assets.txt"
@@ -608,10 +541,7 @@ jobs:
             done < "$existing_names_file"
           else
             echo "Creating draft release ${WEIR_TAG}."
-            create_args=(release create "$WEIR_TAG" --repo "$GH_REPO" --draft --title "$title" --notes-file "$notes_file")
-            if [[ "$WEIR_CHANNEL" != "stable" ]]; then
-              create_args+=(--prerelease)
-            fi
+            create_args=(release create "$WEIR_TAG" --repo "$GH_REPO" --draft --title "$title" --notes-file "$notes_file" --prerelease)
             gh "${create_args[@]}"
             is_draft=true
           fi
@@ -661,18 +591,13 @@ jobs:
 
           if [[ "$is_draft" == "true" ]]; then
             echo "Publishing verified release ${WEIR_TAG}."
-            publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false)
-            if [[ "$WEIR_CHANNEL" != "stable" ]]; then
-              publish_args+=(--prerelease)
-            else
-              publish_args+=(--latest)
-            fi
+            publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false --prerelease)
             gh "${publish_args[@]}"
           fi
           echo "Release ${WEIR_TAG} is complete with ${asset_count} verified assets."
 
-      - name: Point preview feed at this prerelease
-        if: ${{ success() && steps.meta.outputs.channel == 'preview' }}
+      - name: Point Dev feed at this release
+        if: ${{ success() && steps.meta.outputs.channel == 'dev' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -681,9 +606,10 @@ jobs:
           WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
         run: |
           set -euo pipefail
-          # The preview track reads the rolling nightly tag manifests
-          # (update-manifest-{zh,en}.json). Refresh only those feed files so
-          # /releases/latest/download/... keeps pointing at the newest stable.
+          export WEIR_FEED_TAG="${WEIR_PIN_TAG:?release-pins.json rolling_tag missing}"
+          # The rolling Dev feed tag always carries update-manifest-{zh,en}.json
+          # and their signatures. Versioned Dev tags refresh it in place after
+          # the guard above; a manual dispatch publishes directly to it.
           feed_signatures=(
             dist/update-manifest-zh.json.minisig
             dist/update-manifest-en.json.minisig
@@ -695,59 +621,42 @@ jobs:
           feed_files=("${feed_signatures[@]}" "${feed_manifests[@]}")
           for feed_file in "${feed_files[@]}"; do
             if [[ ! -s "$feed_file" ]]; then
-              echo "Missing preview feed artifact: ${feed_file}" >&2
+              echo "Missing Dev feed artifact: ${feed_file}" >&2
               exit 1
             fi
           done
-          # Idempotent bootstrap: the first preview release has no rolling
-          # nightly release yet, and `gh release upload nightly` fails when the
-          # target release does not exist. Detect it by tag, then create it
-          # pinned to the current workflow commit SHA as a prerelease (never
-          # Latest, never a gh-pages write), and confirm it exists before upload.
-          if ! gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "Rolling nightly feed release not found; bootstrapping it at ${WEIR_TAG}."
-            gh release create nightly --repo "$GH_REPO" --prerelease \
-              --title "Weir Preview Feed" \
-              --target "$GITHUB_SHA" \
-              --notes "Rolling preview feed (update-manifest-{zh,en}.json plus Minisign signatures) for Weir preview builds. Bootstrapped at ${WEIR_TAG} and refreshed in place by each preview release."
-            if ! gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
-              echo "Failed to bootstrap the rolling nightly preview feed release." >&2
-              exit 1
+          if [[ "$WEIR_TAG" != "$WEIR_FEED_TAG" ]]; then
+            if ! gh release view "$WEIR_FEED_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+              echo "Rolling Dev feed release not found; bootstrapping it at ${WEIR_TAG}."
+              gh release create "$WEIR_FEED_TAG" --repo "$GH_REPO" --prerelease \
+                --title "Weir Dev Feed" \
+                --target "$GITHUB_SHA" \
+                --notes "Rolling Dev update feed (update-manifest-{zh,en}.json plus Minisign signatures) for Weir Dev builds. Bootstrapped at ${WEIR_TAG} and refreshed in place by each Dev release."
+              if ! gh release view "$WEIR_FEED_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+                echo "Failed to bootstrap the rolling Dev feed release." >&2
+                exit 1
+              fi
             fi
+            gh release edit "$WEIR_FEED_TAG" --repo "$GH_REPO" --prerelease
+            # Upload signatures before manifests so the rolling feed never points
+            # at a manifest whose matching .minisig is missing or stale.
+            gh release upload "$WEIR_FEED_TAG" --repo "$GH_REPO" --clobber "${feed_signatures[@]}"
+            gh release upload "$WEIR_FEED_TAG" --repo "$GH_REPO" --clobber "${feed_manifests[@]}"
+          else
+            echo "Dev release tag matches the rolling feed tag; manifests are already published."
           fi
-          gh release edit nightly --repo "$GH_REPO" --prerelease
-          # Non-regression guard: download the currently published nightly
-          # manifests before overwriting them and reject any version downgrade.
-          guard_dir="$RUNNER_TEMP/weir-nightly-guard"
-          rm -rf "$guard_dir"
-          mkdir -p "$guard_dir"
-          existing_assets_file="$RUNNER_TEMP/weir-nightly-existing-assets.txt"
-          gh release view nightly --repo "$GH_REPO" --json assets --jq '.assets[].name' | tr -d '\r' > "$existing_assets_file"
-          for feed_name in update-manifest-zh.json update-manifest-en.json; do
-            if grep -Fxq -- "$feed_name" "$existing_assets_file"; then
-              gh release download nightly --repo "$GH_REPO" --pattern "$feed_name" --dir "$guard_dir"
-            else
-              echo "No published ${feed_name} in the rolling nightly feed yet; bootstrap is allowed."
-            fi
-          done
-          python .github/scripts/verify-hygiene.py nightly-guard --new-dir dist --current-dir "$guard_dir" --expected-version "$WEIR_VERSION"
-          # Upload signatures before manifests so the rolling feed never points
-          # at a manifest whose matching .minisig is missing or stale.
-          gh release upload nightly --repo "$GH_REPO" --clobber "${feed_signatures[@]}"
-          gh release upload nightly --repo "$GH_REPO" --clobber "${feed_manifests[@]}"
-          # Verify the rolling feed now carries all four refreshed manifest files.
-          nightly_assets_file="$RUNNER_TEMP/weir-nightly-assets.txt"
-          gh release view nightly --repo "$GH_REPO" --json assets --jq '.assets[].name' | tr -d '\r' > "$nightly_assets_file"
+          feed_assets_file="$RUNNER_TEMP/weir-dev-feed-assets.txt"
+          gh release view "$WEIR_FEED_TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name' | tr -d '\r' > "$feed_assets_file"
           for feed_name in update-manifest-zh.json update-manifest-zh.json.minisig update-manifest-en.json update-manifest-en.json.minisig; do
-            if ! grep -Fxq -- "$feed_name" "$nightly_assets_file"; then
-              echo "Rolling nightly feed is missing expected asset: ${feed_name}" >&2
+            if ! grep -Fxq -- "$feed_name" "$feed_assets_file"; then
+              echo "Rolling Dev feed is missing expected asset: ${feed_name}" >&2
               exit 1
             fi
           done
-          echo "Preview feed (nightly tag manifests) now points at ${WEIR_TAG}."
+          echo "Dev feed (${WEIR_FEED_TAG} tag manifests) now points at ${WEIR_TAG}."
 
       - name: Update gh-pages release manifest
-        if: ${{ success() && steps.meta.outputs.channel == 'stable' }}
+        if: ${{ success() && steps.meta.outputs.channel == 'dev' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

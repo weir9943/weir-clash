@@ -9,10 +9,14 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::boot_guard::{has_blacklist, is_blacklisted};
-use crate::handoff::{StagedPackage, clear_staged_update, load_staged_update, stage_package};
+use crate::handoff::{
+    StagedPackage, clear_staged_update, load_skipped_version, load_staged_update,
+    save_pending_release, stage_package_with_notes,
+};
 use crate::model::{
-    TrackRelease, UPDATE_CONTRACT_VERSION, UPDATE_MANIFEST_SCHEMA, UpdateAsset, UpdateManifest,
-    UpdateMode, UpdateTrack, manifest_contract_compatible, version_differs, version_is_newer,
+    ReleaseNoteSection, StageProgress, TrackRelease, UPDATE_CONTRACT_VERSION,
+    UPDATE_MANIFEST_SCHEMA, UpdateAsset, UpdateManifest, UpdateMode, UpdateTrack,
+    manifest_contract_compatible, version_differs, version_is_newer,
 };
 use crate::verify::{sha256_hex, verify_manifest_bytes};
 
@@ -87,6 +91,8 @@ pub struct UpdateEngine {
     /// Explicit runtime override (WEIR_UPDATE_FEED / --feed). Empty means use
     /// the compiled channel defaults below.
     pub feed_url: String,
+    /// Compiled rolling Dev channel manifest URL.
+    pub feed_dev: Option<String>,
     pub feed_stable: Option<String>,
     pub feed_nightly: Option<String>,
     pub current_version: String,
@@ -136,9 +142,14 @@ impl UpdateEngine {
         let feed_url = non_empty(std::env::var("WEIR_UPDATE_FEED").ok()).unwrap_or_default();
         #[cfg(not(any(debug_assertions, test)))]
         let feed_url = String::new();
+        let feed_dev = compiled_default(option_env!("WEIR_BUILD_FEED_DEV"));
         let feed_stable = compiled_default(option_env!("WEIR_BUILD_FEED_STABLE"));
         let feed_nightly = compiled_default(option_env!("WEIR_BUILD_FEED_NIGHTLY"));
-        if feed_url.is_empty() && feed_stable.is_none() && feed_nightly.is_none() {
+        if feed_url.is_empty()
+            && feed_dev.is_none()
+            && feed_stable.is_none()
+            && feed_nightly.is_none()
+        {
             return None;
         }
         #[cfg(any(debug_assertions, test))]
@@ -151,6 +162,7 @@ impl UpdateEngine {
         Some(Self {
             home,
             feed_url,
+            feed_dev,
             feed_stable,
             feed_nightly,
             current_version: current_version.to_string(),
@@ -179,6 +191,7 @@ impl UpdateEngine {
             return Some(explicit);
         }
         let channel = match track {
+            UpdateTrack::Dev => self.feed_dev.as_deref(),
             UpdateTrack::Stable => self.feed_stable.as_deref(),
             UpdateTrack::Nightly => self.feed_nightly.as_deref(),
         };
@@ -202,6 +215,48 @@ impl UpdateEngine {
         track: UpdateTrack,
         mode: UpdateMode,
         proxy_port: Option<u16>,
+    ) -> CheckOutcome {
+        self.check_inner(track, mode, proxy_port, false, None, &|_| {})
+    }
+
+    /// Manual checks bypass the ignored/skipped version marker so a user can
+    /// intentionally re-pull a release they previously rolled back from.
+    pub fn check_manual(
+        &self,
+        track: UpdateTrack,
+        mode: UpdateMode,
+        proxy_port: Option<u16>,
+    ) -> CheckOutcome {
+        self.check_inner(track, mode, proxy_port, true, None, &|_| {})
+    }
+
+    /// Explicitly downloads and stages the exact version the user approved from
+    /// the notification card, reporting chunk progress and verification state.
+    pub fn download_update_for_version(
+        &self,
+        track: UpdateTrack,
+        proxy_port: Option<u16>,
+        expected_version: &str,
+        progress: &(dyn Fn(StageProgress) + Send + Sync),
+    ) -> CheckOutcome {
+        self.check_inner(
+            track,
+            UpdateMode::Auto,
+            proxy_port,
+            true,
+            Some(expected_version),
+            progress,
+        )
+    }
+
+    fn check_inner(
+        &self,
+        track: UpdateTrack,
+        mode: UpdateMode,
+        proxy_port: Option<u16>,
+        manual: bool,
+        expected_version: Option<&str>,
+        progress: &(dyn Fn(StageProgress) + Send + Sync),
     ) -> CheckOutcome {
         if mode == UpdateMode::Off {
             return CheckOutcome::Disabled;
@@ -362,6 +417,33 @@ impl UpdateEngine {
                 latest: release.version.clone(),
             };
         }
+        if let Some(expected) = expected_version
+            && release.version != expected
+        {
+            let detail = "release version changed before download".to_string();
+            self.record_status(track, "error", &detail);
+            return CheckOutcome::Error(CheckError::new(CheckErrorKind::Other, detail));
+        }
+        if !manual && load_skipped_version(&self.home).as_deref() == Some(release.version.as_str())
+        {
+            self.record_status(track, "skipped", &release.version);
+            return CheckOutcome::UpToDate {
+                latest: release.version.clone(),
+            };
+        }
+        if let Err(err) = save_pending_release(
+            &self.home,
+            &release.version,
+            &release.lang,
+            &release.notes,
+            &manifest.release_notes,
+        ) {
+            tracing::warn!(
+                target: "weir::updater",
+                %err,
+                "failed to cache signed release notes"
+            );
+        }
         match mode {
             UpdateMode::Off => CheckOutcome::Disabled,
             UpdateMode::Notify => {
@@ -376,24 +458,31 @@ impl UpdateEngine {
                     channel_switch,
                 }
             }
-            UpdateMode::Auto => match self.stage_release_package(release, proxy_port) {
-                Ok(_) => {
-                    let status = if channel_switch {
-                        "ready_switch"
-                    } else {
-                        "ready"
-                    };
-                    self.record_status(track, status, &release.version);
-                    CheckOutcome::Ready {
-                        version: release.version.clone(),
-                        channel_switch,
+            UpdateMode::Auto => {
+                match self.stage_release_package(
+                    release,
+                    proxy_port,
+                    &manifest.release_notes,
+                    progress,
+                ) {
+                    Ok(_) => {
+                        let status = if channel_switch {
+                            "ready_switch"
+                        } else {
+                            "ready"
+                        };
+                        self.record_status(track, status, &release.version);
+                        CheckOutcome::Ready {
+                            version: release.version.clone(),
+                            channel_switch,
+                        }
+                    }
+                    Err(err) => {
+                        self.record_status(track, "error", &err);
+                        CheckOutcome::Error(CheckError::new(classify_error_detail(&err), err))
                     }
                 }
-                Err(err) => {
-                    self.record_status(track, "error", &err);
-                    CheckOutcome::Error(CheckError::new(classify_error_detail(&err), err))
-                }
-            },
+            }
         }
     }
 
@@ -464,6 +553,8 @@ impl UpdateEngine {
         &self,
         release: &TrackRelease,
         proxy_port: Option<u16>,
+        release_notes: &[ReleaseNoteSection],
+        progress: &(dyn Fn(StageProgress) + Send + Sync),
     ) -> Result<StagedPackage, String> {
         language_gate(release)?;
         validate_release_package(release)?;
@@ -478,16 +569,40 @@ impl UpdateEngine {
             && staged.package_sha256.eq_ignore_ascii_case(&expected_sha)
         {
             verify_staged_assets(&staged, release)?;
+            progress(StageProgress::Verifying);
             return Ok(staged);
         }
-        let response = http_get(&package.url, None, proxy_port, MAX_PACKAGE_BYTES)
-            .map_err(|err| format!("package download failed: {}", err.detail()))?;
+        let total = package.size;
+        progress(StageProgress::Downloading {
+            downloaded: 0,
+            total,
+        });
+        let last_percent = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let on_chunk = |downloaded: u64| {
+            let percent = downloaded
+                .saturating_mul(100)
+                .checked_div(total)
+                .unwrap_or(0);
+            let previous = last_percent.swap(percent, std::sync::atomic::Ordering::Relaxed);
+            if previous != percent || (total > 0 && downloaded >= total) {
+                progress(StageProgress::Downloading { downloaded, total });
+            }
+        };
+        let response = http_get_with_progress(
+            &package.url,
+            None,
+            proxy_port,
+            MAX_PACKAGE_BYTES,
+            Some(&on_chunk),
+        )
+        .map_err(|err| format!("package download failed: {}", err.detail()))?;
         if response.status != 200 {
             return Err(format!(
                 "package download returned HTTP {}",
                 response.status
             ));
         }
+        progress(StageProgress::Verifying);
         if package.size > 0 && response.body.len() as u64 != package.size {
             return Err(format!(
                 "package size mismatch: expected {} bytes, got {}",
@@ -499,12 +614,13 @@ impl UpdateEngine {
         if !actual.eq_ignore_ascii_case(&expected_sha) {
             return Err("package sha256 mismatch".to_string());
         }
-        let staged = stage_package(
+        let staged = stage_package_with_notes(
             &self.home,
             &release.version,
             &release.lang,
             &response.body,
             &expected_sha,
+            release_notes,
         )?;
         if let Err(err) = verify_staged_assets(&staged, release) {
             clear_staged_update(&self.home);
@@ -835,9 +951,19 @@ fn http_get(
     proxy_port: Option<u16>,
     max_body: usize,
 ) -> Result<HttpResponse, HttpError> {
+    http_get_with_progress(url, etag, proxy_port, max_body, None)
+}
+
+fn http_get_with_progress(
+    url: &str,
+    etag: Option<&str>,
+    proxy_port: Option<u16>,
+    max_body: usize,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+) -> Result<HttpResponse, HttpError> {
     let mut current = url.to_string();
     for _ in 0..5 {
-        let response = request_with_proxy(&current, etag, proxy_port, max_body)?;
+        let response = request_with_proxy(&current, etag, proxy_port, max_body, on_progress)?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response.location.as_deref() else {
                 return Err(HttpError::Source(
@@ -879,6 +1005,7 @@ fn request_with_proxy(
     etag: Option<&str>,
     proxy_port: Option<u16>,
     max_body: usize,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> Result<HttpResponse, HttpError> {
     let https_only = !allow_local_http(url);
     let connector = tls_connector()?;
@@ -886,11 +1013,11 @@ fn request_with_proxy(
         && let Ok(proxy) = ureq::Proxy::new(format!("http://127.0.0.1:{port}"))
     {
         let agent = build_agent(https_only, Some(proxy), connector.clone());
-        match request(&agent, url, etag, max_body, true) {
+        match request(&agent, url, etag, max_body, true, on_progress) {
             Ok(response) => return Ok(response),
             Err(proxy_err) => {
                 let agent = build_agent(https_only, None, connector);
-                return match request(&agent, url, etag, max_body, false) {
+                return match request(&agent, url, etag, max_body, false, on_progress) {
                     Ok(response) => Ok(response),
                     Err(direct_err) => Err(HttpError::merge(proxy_err, direct_err)),
                 };
@@ -898,7 +1025,7 @@ fn request_with_proxy(
         }
     }
     let agent = build_agent(https_only, None, connector);
-    request(&agent, url, etag, max_body, false)
+    request(&agent, url, etag, max_body, false, on_progress)
 }
 
 fn request(
@@ -907,6 +1034,7 @@ fn request(
     etag: Option<&str>,
     max_body: usize,
     via_proxy: bool,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> Result<HttpResponse, HttpError> {
     let mut req = agent.get(url);
     if let Some(etag) = etag {
@@ -918,15 +1046,33 @@ fn request(
             let etag = resp.header("etag").map(str::to_string);
             let location = resp.header("location").map(str::to_string);
             let mut body = Vec::new();
-            let reader = resp.into_reader();
-            reader
-                .take((max_body as u64).saturating_add(1))
-                .read_to_end(&mut body)
-                .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
-            if body.len() > max_body {
-                return Err(HttpError::Source(format!(
-                    "response exceeded {max_body} byte limit"
-                )));
+            let mut reader = resp.into_reader().take((max_body as u64).saturating_add(1));
+            if let Some(progress) = on_progress {
+                let mut buffer = [0u8; 64 * 1024];
+                loop {
+                    let read = reader
+                        .read(&mut buffer)
+                        .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
+                    if read == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buffer[..read]);
+                    if body.len() > max_body {
+                        return Err(HttpError::Source(format!(
+                            "response exceeded {max_body} byte limit"
+                        )));
+                    }
+                    progress(body.len() as u64);
+                }
+            } else {
+                reader
+                    .read_to_end(&mut body)
+                    .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
+                if body.len() > max_body {
+                    return Err(HttpError::Source(format!(
+                        "response exceeded {max_body} byte limit"
+                    )));
+                }
             }
             Ok(HttpResponse {
                 status,
@@ -963,6 +1109,7 @@ mod tests {
         UpdateEngine {
             home: PathBuf::from("."),
             feed_url: String::new(),
+            feed_dev: None,
             feed_stable: Some("https://example.test/stable.json".into()),
             feed_nightly: Some("https://example.test/nightly.json".into()),
             current_version: "0.2.0".into(),
@@ -1435,6 +1582,7 @@ mod tests {
             let engine = UpdateEngine {
                 home: home.clone(),
                 feed_url: String::new(),
+                feed_dev: None,
                 feed_stable: None,
                 feed_nightly: Some(feed_url.clone()),
                 current_version: "0.3.0-preview.1".into(),
@@ -1468,6 +1616,7 @@ mod tests {
         let engine = UpdateEngine {
             home: home.clone(),
             feed_url: String::new(),
+            feed_dev: None,
             feed_stable: None,
             feed_nightly: Some(feed_url),
             current_version: "0.3.0-preview.1".into(),
@@ -1574,6 +1723,7 @@ mod tests {
         let engine = UpdateEngine {
             home: home.clone(),
             feed_url: String::new(),
+            feed_dev: None,
             feed_stable: Some(stable_feed.clone()),
             feed_nightly: Some(nightly_feed.clone()),
             current_version: "0.3.0-preview.1".into(),
@@ -1610,6 +1760,7 @@ mod tests {
         let latest_engine = UpdateEngine {
             home: home.clone(),
             feed_url: String::new(),
+            feed_dev: None,
             feed_stable: Some(stable_feed.clone()),
             feed_nightly: Some(nightly_feed.clone()),
             current_version: "0.3.0-preview.2".into(),
@@ -1628,6 +1779,7 @@ mod tests {
         let stable_engine = UpdateEngine {
             home: home.clone(),
             feed_url: String::new(),
+            feed_dev: None,
             feed_stable: Some(stable_feed),
             feed_nightly: Some(nightly_feed),
             current_version: "0.2.0".into(),
@@ -1902,6 +2054,7 @@ mod tests {
         UpdateEngine {
             home: home.to_path_buf(),
             feed_url: String::new(),
+            feed_dev: None,
             feed_stable: Some(feed.url(&format!("/stable/update-manifest-{lang}.json"))),
             feed_nightly: Some(feed.url(&format!("/nightly/update-manifest-{lang}.json"))),
             current_version: current_version.to_string(),

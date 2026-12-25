@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
@@ -30,6 +30,7 @@ use crate::theme::{SANS_FAMILY, SERIF_FAMILY, TITLEBAR_H, palette};
 use crate::traffic::ConnectionsDelegate;
 use crate::ui_diff::{UiDiff, overview_fp, proxies_header_fp, root_notify_needed, traffic_fp};
 use crate::update::{UpdaterEvent, spawn_update_loop};
+use crate::update_ui::UpdateUiState;
 use crate::widgets::{RadialPulseKind, radial_base_state, tip};
 use weir_contract::{
     AppWhitelistSnapshot, DataPlaneSnapshot, ProxyNodeSnapshot, SupervisorSnapshot, infer_region,
@@ -55,8 +56,8 @@ use settings::PortApplyTracker as PortApplyTrackerState;
 pub(crate) use settings::parse_preferred_port_input;
 #[cfg(test)]
 pub(crate) use settings::{
-    DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, mark_update_channel_selected,
-    port_apply_notice, sync_prefs_from_settings,
+    DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, port_apply_notice,
+    sync_prefs_from_settings,
 };
 pub use settings::{LaunchOptions, SettingsState};
 
@@ -333,7 +334,9 @@ pub struct WeirApp {
     pub(crate) update_last_check: String,
     pub(crate) update_checking: bool,
     pub(crate) rollback_notice: Option<String>,
+    pub(crate) update_ui: UpdateUiState,
     updater_rx: Receiver<UpdaterEvent>,
+    pub(crate) updater_tx: SyncSender<UpdaterEvent>,
     pub(crate) test_start_tick: u64,
     pub(crate) test_nonce: u32,
     pub(crate) proxy_region: Option<&'static str>,
@@ -520,7 +523,6 @@ impl WeirApp {
             start_minimized: prefs.start_minimized,
             update_mode: prefs.update_mode.clone(),
             autostart_mode: prefs.effective_autostart_mode(),
-            update_channel: prefs.effective_update_channel(),
             agent_control: prefs.agent_control,
             show_dev_bug_button: prefs.show_dev_bug_button,
         };
@@ -730,6 +732,27 @@ impl WeirApp {
             && crate::config::runtime_access_blocks_takeover(crate::config::runtime_access(
                 &crate::config::runtime_home(),
             ));
+        let simulate_update_available = launch.simulate_update_available
+            && weir_contract::build_info::IS_DEV_BUILD
+            && !launch.mock;
+        let update_home = crate::config::runtime_home();
+        let update_ui = UpdateUiState::load(
+            &update_home,
+            weir_contract::build_info::DISPLAY_VERSION,
+            launch.mock,
+            simulate_update_available,
+            prefs.update_mode != "off" || simulate_update_available,
+        );
+        let (updater_rx, updater_tx) = if simulate_update_available {
+            let (tx, rx) = std::sync::mpsc::sync_channel(32);
+            (rx, tx)
+        } else {
+            spawn_update_loop(
+                update_home,
+                std::env::current_exe().unwrap_or_default(),
+                weir_contract::build_info::DISPLAY_VERSION,
+            )
+        };
         let mut app = Self {
             focus_handle: focus_handle.clone(),
             page: launch.page,
@@ -777,11 +800,9 @@ impl WeirApp {
             update_last_check: String::new(),
             update_checking: false,
             rollback_notice: launch.rollback_notice,
-            updater_rx: spawn_update_loop(
-                crate::config::runtime_home(),
-                std::env::current_exe().unwrap_or_default(),
-                weir_contract::build_info::DISPLAY_VERSION,
-            ),
+            update_ui,
+            updater_rx,
+            updater_tx,
             test_start_tick: 0,
             test_nonce: 0,
             proxy_region: None,
@@ -944,14 +965,27 @@ impl WeirApp {
                     while let Ok(event) = app.updater_rx.try_recv() {
                         match event {
                             UpdaterEvent::Ready(version) => {
-                                app.update_ready = Some(version);
+                                app.update_ready = Some(version.clone());
                                 app.update_available = None;
-                                cx.notify();
+                                app.on_update_ready_event(version, cx);
                             }
                             UpdaterEvent::Available(version) => {
-                                app.update_available = Some(version);
+                                app.update_available = Some(version.clone());
                                 app.update_ready = None;
-                                cx.notify();
+                                app.on_update_available_event(version, cx);
+                            }
+                            UpdaterEvent::DownloadProgress {
+                                version,
+                                downloaded,
+                                total,
+                            } => {
+                                app.on_update_download_progress(version, downloaded, total, cx);
+                            }
+                            UpdaterEvent::Verifying(version) => {
+                                app.on_update_verifying(version, cx);
+                            }
+                            UpdaterEvent::DownloadFailed { version, kind } => {
+                                app.on_update_download_failed(version, kind, cx);
                             }
                             UpdaterEvent::Status {
                                 line,
@@ -962,6 +996,7 @@ impl WeirApp {
                                 if clear_offers {
                                     app.update_ready = None;
                                     app.update_available = None;
+                                    app.update_ui.clear_offers();
                                 }
                                 if !last_check.is_empty() {
                                     app.update_last_check = last_check;
@@ -2107,8 +2142,6 @@ impl WeirApp {
             || self.import_notice.is_some()
             || self.config.capsule_visible()
             || self.rollback_notice.is_some()
-            || self.update_ready.is_some()
-            || self.update_available.is_some()
             || self.tun_pending
             || self.core_pending
             || self.takeover_notice.is_some()
@@ -2119,11 +2152,6 @@ impl WeirApp {
 
     pub(crate) fn dismiss_rollback_notice(&mut self, cx: &mut Context<Self>) {
         self.rollback_notice = None;
-        cx.notify();
-    }
-
-    pub(crate) fn dismiss_update_notice(&mut self, cx: &mut Context<Self>) {
-        self.update_available = None;
         cx.notify();
     }
 

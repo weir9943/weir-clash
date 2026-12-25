@@ -744,6 +744,25 @@ pub fn mark_clean_exit(home: &Path) {
     }
 }
 
+/// Records a user-initiated rollback to a previously installed version. No
+/// version is blacklisted: automatic checks respect `skipped.json` while the
+/// user can still re-pull the same release manually.
+pub fn record_manual_rollback_state(
+    home: &Path,
+    from_version: &str,
+    to_version: &str,
+) -> Result<(), String> {
+    let mut state = load_state(home);
+    let _ = from_version;
+    state.current_version = to_version.to_string();
+    state.last_good_version = to_version.to_string();
+    clear_pending_fields(&mut state);
+    state.rollback_failed = false;
+    state.rollback_notice = None;
+    state.healthy = true;
+    save_state(home, &state)
+}
+
 pub fn take_rollback_notice(home: &Path) -> Option<RollbackNotice> {
     let mut state = load_state(home);
     let notice = state.rollback_notice.take();

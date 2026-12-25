@@ -33,6 +33,7 @@ mod ui_diff;
 #[cfg(test)]
 mod ui_smoke_tests;
 mod update;
+mod update_ui;
 mod uwp_ui;
 mod whitelist_ui;
 mod widgets;
@@ -131,6 +132,7 @@ pub(crate) fn parse_args_from(
             "--mock" => options.mock = true,
             "--minimized" => options.minimized = true,
             "--autostart" => options.autostart = true,
+            "--simulate-update-available" => options.simulate_update_available = true,
             "--console" => options.open_console = true,
             "--console-sandbox" => {
                 if let Some(value) = args.next() {

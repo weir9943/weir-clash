@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::boot_guard::record_pending_package_update;
+use crate::model::ReleaseNoteSection;
 use crate::package::{
     PACKAGE_REQUIRED_FILES, PackageFile, extract_package_zip, package_aggregate_sha256,
     safe_version_component, validate_rollback_path,
@@ -16,6 +17,10 @@ use crate::verify::sha256_hex;
 
 pub const STAGED_SCHEMA: u32 = 1;
 pub const ROLLBACK_SCHEMA: u32 = 1;
+pub const WHATS_NEW_SCHEMA: u32 = 1;
+pub const WHATS_NEW_FILE: &str = "whats_new.json";
+pub const PENDING_RELEASE_FILE: &str = "pending_release.json";
+pub const SKIPPED_STATE_FILE: &str = "skipped.json";
 const STAGED_FILE_NAME: &str = "staged.json";
 const PACKAGE_ZIP_NAME: &str = "package.zip";
 const PAYLOAD_DIR_NAME: &str = "payload";
@@ -48,6 +53,8 @@ pub struct StagedPackage {
     pub package_sha256: String,
     pub package_size: u64,
     pub files: Vec<PackageFile>,
+    #[serde(default)]
+    pub release_notes: Vec<ReleaseNoteSection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +74,63 @@ pub struct AppliedUpdate {
     pub rollback_dir: PathBuf,
     pub portable: bool,
     pub files_updated: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedRollback {
+    pub version: String,
+    pub previous_version: String,
+    pub rollback_dir: PathBuf,
+    pub portable: bool,
+    pub files_restored: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackCandidate {
+    pub version: String,
+    pub rollback_dir: PathBuf,
+    pub aggregate_sha256: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WhatsNewRecord {
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub release_notes: Vec<ReleaseNoteSection>,
+    #[serde(default)]
+    pub pending_show: bool,
+    #[serde(default)]
+    pub acknowledged_version: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PendingRelease {
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub release_notes: Vec<ReleaseNoteSection>,
+    #[serde(default)]
+    pub recorded_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SkippedState {
+    #[serde(default)]
+    pub skipped_version: String,
 }
 
 pub trait ApplyPlatform {
@@ -148,6 +212,143 @@ pub fn handoff_root(home: &Path) -> PathBuf {
 
 pub fn staged_manifest_path(home: &Path) -> PathBuf {
     updater_root(home).join(STAGED_FILE_NAME)
+}
+
+pub fn whats_new_path(home: &Path) -> PathBuf {
+    updater_root(home).join(WHATS_NEW_FILE)
+}
+
+pub fn pending_release_path(home: &Path) -> PathBuf {
+    updater_root(home).join(PENDING_RELEASE_FILE)
+}
+
+pub fn skipped_state_path(home: &Path) -> PathBuf {
+    updater_root(home).join(SKIPPED_STATE_FILE)
+}
+
+fn now_local_timestamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create state directory: {err}"))?;
+    }
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| format!("cannot serialize updater state: {err}"))?;
+    weir_contract::write_bytes_atomic(path, &bytes)
+        .map_err(|err| format!("cannot persist updater state: {err}"))
+}
+
+pub fn load_whats_new(home: &Path) -> Option<WhatsNewRecord> {
+    let bytes = fs::read(whats_new_path(home)).ok()?;
+    serde_json::from_slice::<WhatsNewRecord>(&bytes).ok()
+}
+
+pub fn save_whats_new(home: &Path, record: &WhatsNewRecord) -> Result<(), String> {
+    write_json_atomic(&whats_new_path(home), record)
+}
+
+pub fn record_whats_new_pending(
+    home: &Path,
+    version: &str,
+    lang: &str,
+    release_notes: &[ReleaseNoteSection],
+) -> Result<(), String> {
+    let record = WhatsNewRecord {
+        schema: WHATS_NEW_SCHEMA,
+        version: version.to_string(),
+        lang: lang.to_string(),
+        release_notes: release_notes.to_vec(),
+        pending_show: true,
+        acknowledged_version: String::new(),
+        updated_at: now_local_timestamp(),
+    };
+    save_whats_new(home, &record)
+}
+
+fn restore_whats_new_raw(home: &Path, previous: Option<&[u8]>) {
+    let path = whats_new_path(home);
+    match previous {
+        Some(bytes) => {
+            let _ = weir_contract::write_bytes_atomic(&path, bytes);
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub fn acknowledge_whats_new(home: &Path, version: &str) -> Result<WhatsNewRecord, String> {
+    let mut record = load_whats_new(home).unwrap_or_default();
+    record.schema = WHATS_NEW_SCHEMA;
+    if record.version.is_empty() || record.version != version {
+        record.version = version.to_string();
+        record.lang = weir_contract::build_info::LANG_CODE.to_string();
+    }
+    record.pending_show = false;
+    record.acknowledged_version = version.to_string();
+    record.updated_at = now_local_timestamp();
+    save_whats_new(home, &record)?;
+    Ok(record)
+}
+
+pub fn whats_new_should_show(home: &Path, current_version: &str) -> Option<WhatsNewRecord> {
+    let record = load_whats_new(home)?;
+    let pending = record.pending_show
+        && record.version == current_version
+        && record.acknowledged_version != current_version;
+    pending.then_some(record)
+}
+
+pub fn load_pending_release(home: &Path) -> Option<PendingRelease> {
+    let bytes = fs::read(pending_release_path(home)).ok()?;
+    serde_json::from_slice::<PendingRelease>(&bytes).ok()
+}
+
+pub fn save_pending_release(
+    home: &Path,
+    version: &str,
+    lang: &str,
+    notes: &str,
+    release_notes: &[ReleaseNoteSection],
+) -> Result<(), String> {
+    let record = PendingRelease {
+        schema: WHATS_NEW_SCHEMA,
+        version: version.to_string(),
+        lang: lang.to_string(),
+        notes: notes.to_string(),
+        release_notes: release_notes.to_vec(),
+        recorded_at: now_local_timestamp(),
+    };
+    write_json_atomic(&pending_release_path(home), &record)
+}
+
+pub fn clear_pending_release(home: &Path) {
+    let _ = fs::remove_file(pending_release_path(home));
+}
+
+pub fn load_skipped_version(home: &Path) -> Option<String> {
+    let bytes = fs::read(skipped_state_path(home)).ok()?;
+    let state: SkippedState = serde_json::from_slice(&bytes).ok()?;
+    let version = state.skipped_version.trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+pub fn set_skipped_version(home: &Path, version: &str) -> Result<(), String> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return Err("skipped version is empty".to_string());
+    }
+    let state = SkippedState {
+        skipped_version: trimmed.to_string(),
+    };
+    write_json_atomic(&skipped_state_path(home), &state)
+}
+
+pub fn clear_skipped_version(home: &Path) {
+    let _ = fs::remove_file(skipped_state_path(home));
 }
 
 pub fn stage_dir_for(home: &Path, version: &str) -> Result<PathBuf, String> {
@@ -256,6 +457,17 @@ pub fn stage_package(
     package_bytes: &[u8],
     expected_sha256: &str,
 ) -> Result<StagedPackage, String> {
+    stage_package_with_notes(home, version, lang, package_bytes, expected_sha256, &[])
+}
+
+pub fn stage_package_with_notes(
+    home: &Path,
+    version: &str,
+    lang: &str,
+    package_bytes: &[u8],
+    expected_sha256: &str,
+    release_notes: &[ReleaseNoteSection],
+) -> Result<StagedPackage, String> {
     let version = safe_version_component(version)?;
     let expected_sha = expected_sha256.trim().to_ascii_lowercase();
     if expected_sha.len() != 64 || !expected_sha.chars().all(|ch| ch.is_ascii_hexdigit()) {
@@ -294,6 +506,7 @@ pub fn stage_package(
             package_sha256: actual.clone(),
             package_size: package_bytes.len() as u64,
             files,
+            release_notes: release_notes.to_vec(),
         };
         let bytes = serde_json::to_vec_pretty(&staged)
             .map_err(|err| format!("cannot serialize staged manifest: {err}"))?;
@@ -356,7 +569,9 @@ pub fn cleanup_handoff_artifacts(home: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if (name.starts_with("apply-update-") && name.ends_with(".exe")) || name.ends_with(".tmp") {
+        let helper = (name.starts_with("apply-update-") || name.starts_with("apply-rollback-"))
+            && name.ends_with(".exe");
+        if helper || name.ends_with(".tmp") {
             let _ = fs::remove_file(path);
         }
     }
@@ -911,6 +1126,31 @@ pub fn apply_staged_update_with_platform<P: ApplyPlatform>(
         };
     }
 
+    let previous_whats_new = fs::read(whats_new_path(home)).ok();
+    if let Err(err) =
+        record_whats_new_pending(home, expected_version, &staged.lang, &staged.release_notes)
+    {
+        let restore = restore_after_failed_apply(
+            &install_root,
+            &rollback_dir,
+            true,
+            true,
+            true,
+            true,
+            limits,
+        );
+        crate::boot_guard::clear_pending_update(home);
+        clear_staged_update(home);
+        return match restore {
+            Ok(()) => Err(format!(
+                "cannot record release notes for the updated version; restored old package: {err}"
+            )),
+            Err(restore_err) => Err(format!(
+                "cannot record release notes: {err}; rollback also failed: {restore_err}"
+            )),
+        };
+    }
+
     let new_exe = install_root.join("Weir.exe");
     if let Err(err) = platform.launch_new_application(&new_exe, home) {
         let restore = restore_after_failed_apply(
@@ -922,6 +1162,7 @@ pub fn apply_staged_update_with_platform<P: ApplyPlatform>(
             true,
             limits,
         );
+        restore_whats_new_raw(home, previous_whats_new.as_deref());
         crate::boot_guard::clear_pending_update(home);
         clear_staged_update(home);
         return match restore {
@@ -937,6 +1178,7 @@ pub fn apply_staged_update_with_platform<P: ApplyPlatform>(
     if let Ok(version_dir) = stage_dir_for(home, expected_version) {
         remove_payload_leftovers(&version_dir);
     }
+    clear_pending_release(home);
     clear_staged_update(home);
     Ok(AppliedUpdate {
         version: expected_version.to_string(),
@@ -1149,4 +1391,413 @@ pub fn verify_rollback_snapshot(
     let exe_bytes = fs::read(rollback_dir.join("Weir.exe"))
         .map_err(|err| format!("cannot read rollback exe: {err}"))?;
     Ok((manifest, exe_bytes))
+}
+
+/// Scans `runtime/updater/rollback/` and returns the newest snapshot that
+/// passes full manifest + file SHA-256 verification and is older than the
+/// running version.
+pub fn find_valid_rollback_snapshot(
+    home: &Path,
+    current_version: &str,
+) -> Option<RollbackCandidate> {
+    let root = rollback_root(home);
+    let entries = fs::read_dir(&root).ok()?;
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_reparse_or_symlink(&path) || !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if safe_version_component(&name).is_err() || name == current_version {
+            continue;
+        }
+        let Ok((manifest, _)) = verify_rollback_snapshot(&path, &name, "") else {
+            continue;
+        };
+        if crate::model::version_is_newer(&manifest.version, current_version) {
+            continue;
+        }
+        candidates.push(RollbackCandidate {
+            version: manifest.version.clone(),
+            rollback_dir: path,
+            aggregate_sha256: manifest.aggregate_sha256.clone(),
+            created_at: manifest.created_at.clone(),
+        });
+    }
+    candidates.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.version.cmp(&right.version))
+    });
+    candidates.pop()
+}
+
+fn clear_update_etags(home: &Path) {
+    let Ok(entries) = fs::read_dir(updater_root(home)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("etag-") && name.ends_with(".txt") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn stage_rollback_snapshot(
+    snapshot_dir: &Path,
+    manifest: &RollbackManifest,
+    stage_dir: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(stage_dir.join("bin"))
+        .map_err(|err| format!("cannot create rollback stage: {err}"))?;
+    let mut has_exe = false;
+    for file in &manifest.files {
+        if !validate_rollback_path(&file.path) {
+            return Err("rollback manifest contains an unsafe path".to_string());
+        }
+        let source = snapshot_dir.join(&file.path);
+        let bytes = fs::read(&source).map_err(|err| format!("cannot read snapshot file: {err}"))?;
+        let destination = stage_dir.join(&file.path);
+        write_sync_file(&destination, &bytes)?;
+        file.verify(&destination)?;
+        if file.path == "Weir.exe" {
+            has_exe = true;
+        }
+    }
+    if !has_exe {
+        return Err("rollback snapshot is missing Weir.exe".to_string());
+    }
+    Ok(())
+}
+
+fn restore_current_package(
+    install_root: &Path,
+    backup_dir: &Path,
+    moved_current_exe: bool,
+    moved_current_bin: bool,
+    moved_target_exe: bool,
+    moved_target_bin: bool,
+    limits: ApplyLimits,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if moved_target_bin && let Err(err) = remove_dir_safe(&install_root.join("bin")) {
+        errors.push(err);
+    }
+    if moved_target_exe
+        && let Err(err) = fs::remove_file(install_root.join("Weir.exe"))
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        errors.push(format!("cannot remove restored Weir.exe: {err}"));
+    }
+    if moved_current_bin
+        && backup_dir.join("bin").exists()
+        && let Err(err) =
+            move_with_retry(&backup_dir.join("bin"), &install_root.join("bin"), limits)
+    {
+        errors.push(err);
+    }
+    if moved_current_exe
+        && backup_dir.join("Weir.exe").exists()
+        && let Err(err) = move_with_retry(
+            &backup_dir.join("Weir.exe"),
+            &install_root.join("Weir.exe"),
+            limits,
+        )
+    {
+        errors.push(err);
+    }
+    if errors.is_empty() {
+        let _ = remove_dir_safe(backup_dir);
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Restores the complete previous package from a verified rollback snapshot
+/// transactionally, refreshes the installed DisplayVersion, clears update
+/// validators, records the abandoned version in `skipped.json`, and acks any
+/// pending What's New card for that version before launching the old build.
+pub fn perform_manual_rollback_with_platform<P: ApplyPlatform>(
+    home: &Path,
+    install_root: &Path,
+    from_version: &str,
+    target_version: &str,
+    platform: &mut P,
+    limits: ApplyLimits,
+) -> Result<AppliedRollback, String> {
+    if from_version == target_version {
+        return Err("rollback target matches the running version".to_string());
+    }
+    safe_version_component(from_version)?;
+    let target = safe_version_component(target_version)?;
+    let snapshot_dir = rollback_dir_for(home, target)?;
+    let (manifest, _exe_bytes) = verify_rollback_snapshot(&snapshot_dir, target, "")?;
+    let install_root = fs::canonicalize(install_root)
+        .map_err(|err| format!("cannot resolve install root: {err}"))?;
+    let root_bin = install_root.join("bin");
+    if !install_root.join("Weir.exe").is_file()
+        || is_reparse_or_symlink(&install_root.join("Weir.exe"))
+    {
+        return Err("current Weir.exe is missing or unsafe".to_string());
+    }
+    if !root_bin.is_dir() || is_reparse_or_symlink(&root_bin) {
+        return Err("current installation bin directory is missing".to_string());
+    }
+    let portable = install_root.join(".portable").is_file();
+    let stage_dir = handoff_root(home).join(format!("rollback-stage-{}", new_nonce()));
+    if stage_dir.exists() {
+        remove_dir_safe(&stage_dir)?;
+    }
+    if let Err(err) = stage_rollback_snapshot(&snapshot_dir, &manifest, &stage_dir) {
+        let _ = remove_dir_safe(&stage_dir);
+        return Err(err);
+    }
+    let backup_dir = updater_root(home)
+        .join("failed")
+        .join(format!("manual-{}", new_nonce()));
+    if let Err(err) = fs::create_dir_all(&backup_dir) {
+        let _ = remove_dir_safe(&stage_dir);
+        return Err(format!("cannot create rollback backup directory: {err}"));
+    }
+    let previous_whats_new = fs::read(whats_new_path(home)).ok();
+    let previous_skipped = fs::read(skipped_state_path(home)).ok();
+    let previous_guard = fs::read(crate::boot_guard::guard_path(home)).ok();
+
+    let mut moved_current_exe = false;
+    let mut moved_current_bin = false;
+    let mut moved_target_exe = false;
+    let mut moved_target_bin = false;
+    let swap_result = (|| -> Result<(), String> {
+        move_with_retry(
+            &install_root.join("Weir.exe"),
+            &backup_dir.join("Weir.exe"),
+            limits,
+        )?;
+        moved_current_exe = true;
+        move_with_retry(&root_bin, &backup_dir.join("bin"), limits)?;
+        moved_current_bin = true;
+        move_with_retry(
+            &stage_dir.join("Weir.exe"),
+            &install_root.join("Weir.exe"),
+            limits,
+        )?;
+        moved_target_exe = true;
+        move_with_retry(&stage_dir.join("bin"), &root_bin, limits)?;
+        moved_target_bin = true;
+        Ok(())
+    })();
+    if let Err(err) = swap_result {
+        let restore = restore_current_package(
+            &install_root,
+            &backup_dir,
+            moved_current_exe,
+            moved_current_bin,
+            moved_target_exe,
+            moved_target_bin,
+            limits,
+        );
+        let _ = remove_dir_safe(&stage_dir);
+        return match restore {
+            Ok(()) => Err(format!(
+                "manual rollback swap failed and was restored: {err}"
+            )),
+            Err(restore_err) => Err(format!(
+                "manual rollback swap failed: {err}; restoring the current package also failed: {restore_err}"
+            )),
+        };
+    }
+
+    let commit = (|| -> Result<(), String> {
+        if !portable {
+            platform.sync_installed_version(&install_root, &manifest.version)?;
+        }
+        clear_update_etags(home);
+        clear_pending_release(home);
+        set_skipped_version(home, from_version)?;
+        acknowledge_whats_new(home, from_version)?;
+        crate::boot_guard::record_manual_rollback_state(home, from_version, &manifest.version)?;
+        let target_exe = install_root.join("Weir.exe");
+        platform.launch_new_application(&target_exe, home)?;
+        Ok(())
+    })();
+    if let Err(err) = commit {
+        let restore =
+            restore_current_package(&install_root, &backup_dir, true, true, true, true, limits);
+        restore_whats_new_raw(home, previous_whats_new.as_deref());
+        restore_state_raw(skipped_state_path(home), previous_skipped.as_deref());
+        restore_state_raw(
+            crate::boot_guard::guard_path(home),
+            previous_guard.as_deref(),
+        );
+        let _ = remove_dir_safe(&stage_dir);
+        let _ = remove_dir_safe(&backup_dir);
+        return match restore {
+            Ok(()) => Err(format!("manual rollback failed and was restored: {err}")),
+            Err(restore_err) => Err(format!(
+                "manual rollback failed: {err}; restoring the current package also failed: {restore_err}"
+            )),
+        };
+    }
+
+    let files_restored = manifest.files.len();
+    let _ = remove_dir_safe(&backup_dir);
+    let _ = remove_dir_safe(&stage_dir);
+    let _ = remove_dir_safe(&snapshot_dir);
+    clear_staged_update(home);
+    Ok(AppliedRollback {
+        version: manifest.version,
+        previous_version: from_version.to_string(),
+        rollback_dir: snapshot_dir,
+        portable,
+        files_restored,
+    })
+}
+
+fn restore_state_raw(path: PathBuf, previous: Option<&[u8]>) {
+    match previous {
+        Some(bytes) => {
+            let _ = weir_contract::write_bytes_atomic(&path, bytes);
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn parse_rollback_args(args: &[String]) -> Result<(PathBuf, PathBuf, String, String, u32), String> {
+    let value = |key: &str| -> Option<&str> {
+        args.iter()
+            .position(|item| item == key)
+            .and_then(|ix| args.get(ix + 1))
+            .map(String::as_str)
+    };
+    let home = PathBuf::from(value("--home").ok_or_else(|| "missing --home".to_string())?);
+    let root = PathBuf::from(value("--root").ok_or_else(|| "missing --root".to_string())?);
+    let from_version = value("--from-version")
+        .ok_or_else(|| "missing --from-version".to_string())?
+        .to_string();
+    let target_version = value("--target-version")
+        .ok_or_else(|| "missing --target-version".to_string())?
+        .to_string();
+    let parent_pid = value("--parent-pid")
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .unwrap_or(0);
+    Ok((home, root, from_version, target_version, parent_pid))
+}
+
+pub fn trigger_manual_rollback(
+    home: &Path,
+    exe: &Path,
+    from_version: &str,
+    target_version: &str,
+) -> Result<(), String> {
+    if from_version == target_version {
+        return Err("rollback target matches the running version".to_string());
+    }
+    let target = safe_version_component(target_version)?;
+    let snapshot_dir = rollback_dir_for(home, target)?;
+    verify_rollback_snapshot(&snapshot_dir, target, "")?;
+    let install_root = exe
+        .parent()
+        .ok_or_else(|| "cannot resolve install root from executable path".to_string())?;
+    let core = install_root.join("bin").join("weir.exe");
+    let core_meta =
+        fs::symlink_metadata(&core).map_err(|err| format!("missing weir.exe: {err}"))?;
+    if !core_meta.file_type().is_file() || core_meta.len() == 0 || is_reparse_or_symlink(&core) {
+        return Err("handoff helper source is not a usable weir.exe".to_string());
+    }
+    let source_bytes =
+        fs::read(&core).map_err(|err| format!("cannot read handoff helper source: {err}"))?;
+    let source_hash = sha256_hex(&source_bytes);
+    let handoff_dir = handoff_root(home);
+    fs::create_dir_all(&handoff_dir)
+        .map_err(|err| format!("cannot create handoff directory: {err}"))?;
+    let helper = handoff_dir.join(format!("apply-rollback-{}.exe", new_nonce()));
+    write_sync_file(&helper, &source_bytes)?;
+    let copied_hash = sha256_hex(
+        &fs::read(&helper).map_err(|err| format!("cannot re-read handoff helper: {err}"))?,
+    );
+    if copied_hash != source_hash {
+        let _ = fs::remove_file(&helper);
+        return Err("handoff helper copy digest mismatch".to_string());
+    }
+    let run_dir = home.join("run");
+    fs::create_dir_all(&run_dir).map_err(|err| format!("cannot create run directory: {err}"))?;
+    let quit_marker = run_dir.join(weir_contract::SHELL_QUIT_MARKER);
+    weir_contract::write_bytes_atomic(&quit_marker, b"rollback")
+        .map_err(|err| format!("cannot write quit marker: {err}"))?;
+    let mut cmd = Command::new(&helper);
+    cmd.arg("apply-rollback")
+        .arg("--home")
+        .arg(home)
+        .arg("--root")
+        .arg(install_root)
+        .arg("--from-version")
+        .arg(from_version)
+        .arg("--target-version")
+        .arg(target_version)
+        .arg("--parent-pid")
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+    }
+    if let Err(err) = cmd.spawn() {
+        let _ = fs::remove_file(&helper);
+        let _ = fs::remove_file(&quit_marker);
+        return Err(format!("cannot launch rollback handoff helper: {err}"));
+    }
+    append_log(home, "rollback handoff helper launched");
+    Ok(())
+}
+
+pub fn run_apply_rollback_cli(args: &[String]) -> i32 {
+    let Ok((home, root, from_version, target_version, parent_pid)) = parse_rollback_args(args)
+    else {
+        eprintln!("invalid apply-rollback arguments");
+        return 2;
+    };
+    append_log(&home, "apply-rollback helper started");
+    let limits = ApplyLimits::default();
+    wait_for_parent_exit(parent_pid, Duration::from_millis(limits.wait_parent_ms));
+    stop_install_root_processes(
+        &home,
+        &root,
+        Duration::from_millis(limits.supervisor_wait_ms),
+    );
+    let mut platform = SystemPlatform;
+    match perform_manual_rollback_with_platform(
+        &home,
+        &root,
+        &from_version,
+        &target_version,
+        &mut platform,
+        limits,
+    ) {
+        Ok(applied) => {
+            append_log(
+                &home,
+                &format!(
+                    "manual rollback applied version={} files={}",
+                    applied.version, applied.files_restored
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            append_log(&home, &format!("manual rollback failed: {err}"));
+            let old_exe = root.join("Weir.exe");
+            if old_exe.is_file() {
+                let _ = launch_application_process(&old_exe, &home);
+            }
+            1
+        }
+    }
 }

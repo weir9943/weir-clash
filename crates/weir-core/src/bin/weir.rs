@@ -14,5 +14,8 @@ fn main() {
     if args.first().map(String::as_str) == Some("apply-update") {
         std::process::exit(weir_updater::handoff::run_apply_update_cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("apply-rollback") {
+        std::process::exit(weir_updater::handoff::run_apply_rollback_cli(&args[1..]));
+    }
     std::process::exit(weir_core::cli::run());
 }

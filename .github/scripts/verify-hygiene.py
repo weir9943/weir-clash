@@ -6,8 +6,8 @@ Modes:
                  CJK in lang-en code paths, and local identity/path/test fingerprints.
   binary         Scan a release PE for local user/workspace path leaks and, for lang-en,
                  unplanned CJK string literals in read-only data sections.
-  nightly-guard  Compare new update manifests against the currently published rolling
-                 nightly feed manifests and reject version downgrades (fail closed).
+  dev-guard      Compare new Dev update manifests against the currently published rolling
+                 Dev feed manifests and reject version downgrades (fail closed).
 
 The script itself stays ASCII-only. Allowed subscription parser terms are built
 from Unicode escapes so the whitelist never puts CJK text into repository files.
@@ -298,6 +298,8 @@ RELEASE_PINS_TOP_KEYS = {
     "schema_version",
     "version",
     "repo",
+    "release_channel",
+    "rolling_tag",
     "release_contract",
     "mihomo",
     "tun_service",
@@ -577,6 +579,11 @@ def format_hits(hits):
     return summaries
 
 
+def version_base(value):
+    trimmed = str(value).strip().lstrip("v")
+    return re.split(r"[-+]", trimmed, maxsplit=1)[0]
+
+
 def parse_release_version(value):
     """Return a SemVer-comparable key for X.Y.Z, X.Y.Z-(preview|dev|rc).N,
     or the dev-build display form X.Y.Z-dev-N."""
@@ -597,23 +604,23 @@ def parse_release_version(value):
     return (base, 0, kind, int(number))
 
 
-def read_manifest_nightly_version(path: Path) -> str:
+def read_manifest_dev_version(path: Path) -> str:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{path.name} root must be an object")
     channels = data.get("channels")
     if not isinstance(channels, dict):
         raise ValueError(f"{path.name} is missing the channels object")
-    nightly = channels.get("nightly")
-    if not isinstance(nightly, dict):
-        raise ValueError(f"{path.name} is missing channels.nightly")
-    version = nightly.get("version")
+    dev = channels.get("dev")
+    if not isinstance(dev, dict):
+        raise ValueError(f"{path.name} is missing channels.dev")
+    version = dev.get("version")
     if not isinstance(version, str) or not version:
-        raise ValueError(f"{path.name} is missing channels.nightly.version")
+        raise ValueError(f"{path.name} is missing channels.dev.version")
     return version
 
 
-def check_nightly_guard(new_dir: Path, current_dir: Path, expected_version: str):
+def check_dev_guard(new_dir: Path, current_dir: Path, expected_version: str):
     failures = []
     transitions = []
     for lang in ("zh", "en"):
@@ -623,7 +630,7 @@ def check_nightly_guard(new_dir: Path, current_dir: Path, expected_version: str)
             failures.append(f"new {name} is missing from {new_dir}")
             continue
         try:
-            new_version = read_manifest_nightly_version(new_path)
+            new_version = read_manifest_dev_version(new_path)
             new_key = parse_release_version(new_version)
         except (OSError, ValueError) as exc:
             failures.append(f"new {name} cannot be parsed: {exc}")
@@ -637,19 +644,19 @@ def check_nightly_guard(new_dir: Path, current_dir: Path, expected_version: str)
             transitions.append({"lang": lang, "current": "", "new": new_version, "result": "bootstrap"})
             continue
         try:
-            current_version = read_manifest_nightly_version(current_path)
+            current_version = read_manifest_dev_version(current_path)
             current_key = parse_release_version(current_version)
         except (OSError, ValueError) as exc:
-            failures.append(f"published nightly {name} cannot be parsed: {exc}")
+            failures.append(f"published Dev {name} cannot be parsed: {exc}")
             continue
         result = "allowed" if new_key >= current_key else "downgrade"
         transitions.append({"lang": lang, "current": current_version, "new": new_version, "result": result})
         if result == "downgrade":
             failures.append(
-                f"refusing rolling nightly feed downgrade for {lang}: published {current_version}, new {new_version}"
+                f"refusing rolling Dev feed downgrade for {lang}: published {current_version}, new {new_version}"
             )
     return {
-        "mode": "nightly-guard",
+        "mode": "dev-guard",
         "ok": not failures,
         "failures": failures,
         "metrics": {"expected_version": expected_version, "transitions": transitions},
@@ -706,8 +713,33 @@ def check_release_pins(root: Path):
         failures.append("release-pins.json version must be X.Y.Z or X.Y.Z-(preview|dev|rc).N")
     metrics["version"] = pin_version if isinstance(pin_version, str) else ""
     metrics["version_kind"] = version_kind
+    if isinstance(pin_version, str) and pin_version:
+        notes_root = root / "release-notes"
+        notes_candidates = [
+            notes_root / f"RELEASE_NOTES_v{pin_version}.md",
+            notes_root / f"RELEASE_NOTES_v{version_base(pin_version)}.md",
+        ]
+        notes_file = next((item for item in notes_candidates if item.is_file()), None)
+        if notes_file is None:
+            failures.append(
+                "release-notes Markdown for the pinned version is missing from the public repository"
+            )
+        else:
+            notes_text = notes_file.read_text(encoding="utf-8", errors="replace")
+            if "## " not in notes_text or "English" not in notes_text or "\u7b80\u4f53\u4e2d\u6587" not in notes_text:
+                failures.append(
+                    "release-notes Markdown must contain bilingual grouped sections for structured release_notes"
+                )
+            metrics["release_notes_file"] = rel_posix(notes_file, root)
     if pins.get("repo") != "weir9943/weir-clash":
         failures.append("release-pins.json repo must be weir9943/weir-clash")
+    if pins.get("release_channel") != "dev":
+        failures.append("release-pins.json release_channel must be dev")
+    rolling_tag = pins.get("rolling_tag")
+    if not isinstance(rolling_tag, str) or not re.match(r"^[A-Za-z0-9._-]+$", rolling_tag):
+        failures.append("release-pins.json rolling_tag is invalid")
+    metrics["release_channel"] = pins.get("release_channel", "")
+    metrics["rolling_tag"] = rolling_tag if isinstance(rolling_tag, str) else ""
 
     release_contract = pins.get("release_contract") if isinstance(pins.get("release_contract"), dict) else {}
     if release_contract.get("asset_count") != 16:
@@ -826,16 +858,44 @@ def check_release_pins(root: Path):
     metrics["release_asset_count"] = asset_count
     if asset_count != release_contract.get("asset_count"):
         failures.append("release.yml upload asset list count does not match release-pins.json")
-    if "core_recommended\": mihomo_version" not in release_text:
-        failures.append("release.yml update manifest does not read mihomo version from release-pins env")
-    if not re.search(r'"schema":\s*2\b', release_text) or not re.search(
-        r'"min_contract":\s*2\b', release_text
-    ):
-        failures.append("release.yml update manifest must emit schema 2 and min_contract 2")
-    if '"package": package' not in release_text or 'f"Weir-{lang}-portable.zip"' not in release_text:
-        failures.append("release.yml update manifest must declare the portable package payload")
-    if 'pathlib.Path("dist", package_name).read_bytes()' not in release_text:
-        failures.append("release.yml package payload digest must be computed from the portable zip")
+    build_script_path = root / "scripts" / "build_release.ps1"
+    build_script_text = (
+        build_script_path.read_text(encoding="utf-8", errors="replace")
+        if build_script_path.is_file()
+        else ""
+    )
+    manifest_script_path = root / "scripts" / "release_manifest.py"
+    manifest_text = (
+        manifest_script_path.read_text(encoding="utf-8", errors="replace")
+        if manifest_script_path.is_file()
+        else ""
+    )
+    if not manifest_text:
+        failures.append("scripts/release_manifest.py is missing")
+    if "release_channel" not in build_script_text or "$env:WEIR_BUILD_CHANNEL = $releaseChannel" not in build_script_text:
+        failures.append("build_release.ps1 does not pin workspace builds to the Dev channel")
+    if "WEIR_BUILD_FEED_DEV" not in build_script_text or "update-manifest-$feedLang.json" not in build_script_text:
+        failures.append("build_release.ps1 does not compile the rolling Dev feed into release binaries")
+    if "release_manifest.py" not in build_script_text or '"manifest"' not in build_script_text:
+        failures.append("build_release.ps1 lacks the manifest build/sign task")
+    if 'SCHEMA = 2' not in manifest_text or 'MIN_CONTRACT = 2' not in manifest_text:
+        failures.append("release_manifest.py must emit schema 2 and min_contract 2")
+    if 'MANIFEST_CHANNEL = "dev"' not in manifest_text or '"channels": {MANIFEST_CHANNEL: release}' not in manifest_text:
+        failures.append("release_manifest.py must emit the single Dev manifest channel")
+    if '"release_notes": notes_by_lang[lang]' not in manifest_text or "extract_release_notes(" not in manifest_text:
+        failures.append("release_manifest.py must extract structured release_notes from release notes Markdown")
+    if '"package": package' not in manifest_text or 'f"Weir-{lang}-portable.zip"' not in manifest_text:
+        failures.append("release_manifest.py must declare the portable package payload")
+    if 'pins["mihomo"]["version"]' not in manifest_text:
+        failures.append("release_manifest.py does not read mihomo version from release-pins.json")
+    if 'hashlib.sha256(package_data).hexdigest()' not in manifest_text:
+        failures.append("release_manifest.py package digest must be computed from the portable zip")
+    if "-Task manifest" not in release_text or "-SignKey" not in release_text:
+        failures.append("release.yml must build and Minisign-sign Dev manifests through build_release.ps1")
+    if 'export WEIR_FEED_TAG="${WEIR_PIN_TAG:' not in release_text:
+        failures.append("release.yml does not derive the rolling feed tag from release-pins.json")
+    if "WEIR_BUILD_FEED_STABLE" in release_text or "WEIR_BUILD_FEED_NIGHTLY" in release_text:
+        failures.append("release.yml still injects retired stable/nightly feed variables")
 
     for key in RELEASE_LATEST_KEYS:
         if f'"{key}"' not in release_text and f"'{key}'" not in release_text:
@@ -846,47 +906,43 @@ def check_release_pins(root: Path):
         failures.append("release.yml does not update an isolated gh-pages clone")
     if "41898282+github-actions[bot]@users.noreply.github.com" not in release_text:
         failures.append("release.yml gh-pages publisher identity is missing")
-    if "steps.meta.outputs.channel == 'stable'" not in release_text:
-        failures.append("release.yml gh-pages update is not gated to stable releases")
+    if "steps.meta.outputs.channel == 'dev'" not in release_text:
+        failures.append("release.yml Dev release steps are not gated to the Dev channel")
+    if "steps.meta.outputs.channel == 'stable'" in release_text or "steps.meta.outputs.channel == 'preview'" in release_text:
+        failures.append("release.yml still gates feed or website updates to retired channels")
     if "--prerelease" not in release_text:
-        failures.append("release.yml must publish non-stable releases as prereleases")
-    if "steps.meta.outputs.channel == 'preview'" not in release_text:
-        failures.append("release.yml preview feed refresh is not gated to preview releases")
-    if "release upload nightly" not in release_text:
-        failures.append("release.yml preview feed refresh does not update the rolling nightly manifests")
-    if "gh release view nightly" not in release_text:
-        failures.append("release.yml preview feed refresh does not detect an existing rolling nightly release")
-    if '--title "Weir Preview Feed"' not in release_text or '--target "$GITHUB_SHA"' not in release_text:
-        failures.append("release.yml preview feed bootstrap does not create a pinned Weir Preview Feed prerelease")
-    if 'pins["mihomo"]["version"]' not in release_text:
-        failures.append("release.yml gh-pages manifest does not read release-pins.json mihomo version")
+        failures.append("release.yml must publish Dev releases as prereleases")
+    if "--latest" in release_text:
+        failures.append("release.yml must not promote a rolling Dev release to Latest")
+    if "gh release view nightly" in release_text or '--title "Weir Preview Feed"' in release_text:
+        failures.append("release.yml still publishes the retired nightly preview feed")
 
-    # M-05: manual workflow_dispatch stays a nightly-only test build. It must
-    # read the channel input through env, require a branch ref, and never reach
-    # the stable track or gh-pages.
-    if not re.search(r"(?m)^[ \t]+options:[ \t]*\[nightly\][ \t]*$", release_text):
-        failures.append("release.yml workflow_dispatch channel options must be limited to nightly")
-    if re.search(r"(?m)^[ \t]+options:[ \t]*\[[^\]]*\bstable\b", release_text):
-        failures.append("release.yml workflow_dispatch must not expose the stable channel")
-    if not re.search(r"(?m)^[ \t]+DISPATCH_CHANNEL:[ \t]*\$\{\{[ \t]*github\.event\.inputs\.channel[ \t]*\}\}[ \t]*$", release_text):
-        failures.append("release.yml must pass github.event.inputs.channel through env")
-    if release_text.count("github.event.inputs.channel") != 1:
-        failures.append("release.yml interpolates github.event.inputs.channel outside the env binding")
+    # Single rolling Dev channel resolution: tag pushes require vX.Y.Z-dev.N and
+    # manual dispatch stays branch-scoped, always producing channel=dev.
+    if not re.search(r"(?m)^[ \t]*workflow_dispatch:[ \t]*$", release_text):
+        failures.append("release.yml must expose branch-scoped workflow_dispatch")
+    if "github.event.inputs.channel" in release_text or re.search(r"(?m)^[ \t]+options:", release_text):
+        failures.append("release.yml must not expose per-run channel selection")
     if "EVENT_NAME: ${{ github.event_name }}" not in release_text:
         failures.append("release.yml channel resolution must read github.event_name through env")
+    if 'channel="${WEIR_PIN_CHANNEL:-dev}"' not in release_text or 'rolling_tag="${WEIR_PIN_TAG:-}"' not in release_text:
+        failures.append("release.yml must read channel and rolling tag from release-pins.json env")
     push_branch = release_text.find('if [[ "$EVENT_NAME" == "push" ]]')
+    first_dev_echo = release_text.find('echo "channel=dev"')
     dispatch_branch = release_text.find('elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]')
-    stable_echo = release_text.find('echo "channel=stable"')
     branch_guard = release_text.find('if [[ "${GITHUB_REF}" != refs/heads/* ]]')
-    deny_message = release_text.find("manual release dispatch only supports the nightly test-build channel")
-    if release_text.count('echo "channel=stable"') != 1:
-        failures.append("release.yml must define the stable channel exactly once inside the tag push branch")
-    if not (0 <= push_branch < stable_echo < dispatch_branch < branch_guard < deny_message):
-        failures.append("release.yml must gate stable to tag pushes, require a branch for dispatch, and deny non-nightly input")
-    if 'dispatch_channel="${DISPATCH_CHANNEL:-nightly}"' not in release_text:
-        failures.append("release.yml manual dispatch does not read the channel input from env")
+    second_dev_echo = release_text.find('echo "channel=dev"', first_dev_echo + 1)
+    if release_text.count('echo "channel=dev"') != 2:
+        failures.append("release.yml must emit the Dev channel once per push and dispatch branch")
+    if not (0 <= push_branch < first_dev_echo < dispatch_branch < branch_guard < second_dev_echo):
+        failures.append("release.yml must gate Dev tags, require a branch for dispatch, and pin both to channel=dev")
+    for retired in ('echo "channel=stable"', 'echo "channel=preview"', 'echo "channel=nightly"'):
+        if retired in release_text:
+            failures.append("release.yml still defines a retired release channel")
+    if "unsupported Dev release tag" not in release_text or "v[0-9]+\\.[0-9]+\\.[0-9]+-dev\\.[0-9]+" not in release_text:
+        failures.append("release.yml must reject non-Dev tag formats")
 
-    # M-06: repository-level concurrency serializes all release/feed writers.
+    # Repository-level concurrency serializes every feed/website writer.
     concurrency_match = re.search(
         r"(?m)^concurrency:[ \t]*\n[ \t]+group:[ \t]*(\S+)[ \t]*\n[ \t]+cancel-in-progress:[ \t]*false[ \t]*$",
         release_text,
@@ -900,58 +956,56 @@ def check_release_pins(root: Path):
         jobs_idx = release_text.find("\njobs:")
         if jobs_idx >= 0 and release_text.find("concurrency:") > jobs_idx:
             failures.append("release.yml concurrency must be declared at the top level")
-    if "release-${{ github.ref }}" in release_text:
-        failures.append("release.yml still uses the per-ref release concurrency group")
 
-    # M-06: preview feed refresh uploads signatures first and guards downgrades.
-    preview_marker = "- name: Point preview feed at this prerelease"
-    preview_idx = release_text.find(preview_marker)
-    preview_tail = release_text[preview_idx:] if preview_idx >= 0 else ""
-    if preview_idx < 0:
-        failures.append("release.yml is missing the preview feed refresh step")
-    sig_block = re.search(r"(?ms)feed_signatures=\([ \t]*\n(.*?)\n[ \t]*\)", preview_tail)
-    manifest_block = re.search(r"(?ms)feed_manifests=\([ \t]*\n(.*?)\n[ \t]*\)", preview_tail)
-    if not sig_block or not manifest_block:
-        failures.append("release.yml preview feed refresh must group signature and manifest uploads explicitly")
-    else:
-        sig_lines = [line.strip() for line in sig_block.group(1).splitlines() if line.strip()]
-        manifest_lines = [line.strip() for line in manifest_block.group(1).splitlines() if line.strip()]
-        if not sig_lines or not all(line.endswith(".json.minisig") for line in sig_lines):
-            failures.append("release.yml preview feed signature group must contain only .minisig files")
-        if not manifest_lines or not all(line.endswith(".json") for line in manifest_lines):
-            failures.append("release.yml preview feed manifest group must contain only manifest JSON files")
-    sig_upload = 'gh release upload nightly --repo "$GH_REPO" --clobber "${feed_signatures[@]}"'
-    manifest_upload = 'gh release upload nightly --repo "$GH_REPO" --clobber "${feed_manifests[@]}"'
-    if sig_upload not in preview_tail or manifest_upload not in preview_tail:
-        failures.append("release.yml preview feed refresh must upload .minisig files before manifests")
-    elif preview_tail.find(sig_upload) > preview_tail.find(manifest_upload):
-        failures.append("release.yml preview feed refresh uploads manifests before signatures")
-    if 'gh release upload nightly --repo "$GH_REPO" --clobber "${feed_files[@]}"' in preview_tail:
-        failures.append("release.yml preview feed refresh still uploads signatures and manifests in one combined call")
-
+    # Dev feed refresh uploads signatures first and guards downgrades before Publish.
     guard_invocation = (
-        'python .github/scripts/verify-hygiene.py nightly-guard --new-dir dist '
+        'python .github/scripts/verify-hygiene.py dev-guard --new-dir dist '
         '--current-dir "$guard_dir" --expected-version "$WEIR_VERSION"'
     )
-    preview_download = preview_tail.find("gh release download nightly")
-    preview_guard = preview_tail.find(guard_invocation)
-    preview_sig_upload = preview_tail.find(sig_upload)
-    if preview_download < 0:
-        failures.append("release.yml preview feed refresh does not download the currently published nightly manifests")
-    if preview_guard < 0:
-        failures.append("release.yml preview feed refresh is missing the rolling nightly downgrade guard")
-    if not (0 <= preview_download < preview_guard < preview_sig_upload):
-        failures.append("release.yml preview feed downgrade guard must run on the published manifests before uploads")
     publish_marker = "- name: Publish GitHub Release"
     publish_idx = release_text.find(publish_marker)
     if publish_idx < 0:
         failures.append("release.yml is missing the Publish GitHub Release step")
     else:
         before_publish = release_text[:publish_idx]
-        if "Guard rolling nightly feed against version regression" not in before_publish or guard_invocation not in before_publish:
-            failures.append("release.yml nightly publish path is missing the rolling nightly downgrade guard")
-        if "steps.meta.outputs.channel == 'nightly'" not in before_publish:
-            failures.append("release.yml nightly publish downgrade guard is not gated to the nightly channel")
+        guard_marker = "- name: Guard rolling Dev feed against version regression"
+        guard_idx = before_publish.find(guard_marker)
+        if guard_idx < 0 or guard_invocation not in before_publish:
+            failures.append("release.yml Dev publish path is missing the rolling Dev downgrade guard")
+        if "gh release download \"$WEIR_FEED_TAG\"" not in before_publish:
+            failures.append("release.yml Dev downgrade guard does not download the published rolling manifests")
+        if "steps.meta.outputs.channel == 'dev'" not in before_publish[guard_idx:]:
+            failures.append("release.yml Dev downgrade guard is not gated to the Dev channel")
+
+    feed_marker = "- name: Point Dev feed at this release"
+    feed_idx = release_text.find(feed_marker)
+    feed_tail = release_text[feed_idx:] if feed_idx >= 0 else ""
+    if feed_idx < 0:
+        failures.append("release.yml is missing the Dev feed refresh step")
+    else:
+        sig_block = re.search(r"(?ms)feed_signatures=\([ \t]*\n(.*?)\n[ \t]*\)", feed_tail)
+        manifest_block = re.search(r"(?ms)feed_manifests=\([ \t]*\n(.*?)\n[ \t]*\)", feed_tail)
+        if not sig_block or not manifest_block:
+            failures.append("release.yml Dev feed refresh must group signature and manifest uploads explicitly")
+        else:
+            sig_lines = [line.strip() for line in sig_block.group(1).splitlines() if line.strip()]
+            manifest_lines = [line.strip() for line in manifest_block.group(1).splitlines() if line.strip()]
+            if not sig_lines or not all(line.endswith(".json.minisig") for line in sig_lines):
+                failures.append("release.yml Dev feed signature group must contain only .minisig files")
+            if not manifest_lines or not all(line.endswith(".json") for line in manifest_lines):
+                failures.append("release.yml Dev feed manifest group must contain only manifest JSON files")
+        sig_upload = 'gh release upload "$WEIR_FEED_TAG" --repo "$GH_REPO" --clobber "${feed_signatures[@]}"'
+        manifest_upload = 'gh release upload "$WEIR_FEED_TAG" --repo "$GH_REPO" --clobber "${feed_manifests[@]}"'
+        if sig_upload not in feed_tail or manifest_upload not in feed_tail:
+            failures.append("release.yml Dev feed refresh must upload .minisig files before manifests")
+        elif feed_tail.find(sig_upload) > feed_tail.find(manifest_upload):
+            failures.append("release.yml Dev feed refresh uploads manifests before signatures")
+        if 'gh release upload "$WEIR_FEED_TAG" --repo "$GH_REPO" --clobber "${feed_files[@]}"' in feed_tail:
+            failures.append("release.yml Dev feed refresh still uploads signatures and manifests in one combined call")
+        if '--title "Weir Dev Feed"' not in feed_tail or '--target "$GITHUB_SHA"' not in feed_tail:
+            failures.append("release.yml Dev feed bootstrap does not create a pinned Weir Dev Feed prerelease")
+        if 'if [[ "$WEIR_TAG" != "$WEIR_FEED_TAG" ]]' not in feed_tail:
+            failures.append("release.yml Dev feed refresh must avoid re-uploading when publishing directly to the rolling tag")
 
     return {
         "mode": "pins",
@@ -973,6 +1027,8 @@ def emit_release_pins_env(root: Path):
     lines = [
         f"WEIR_PIN_VERSION={pins['version']}",
         f"WEIR_PIN_REPO={pins['repo']}",
+        f"WEIR_PIN_CHANNEL={pins['release_channel']}",
+        f"WEIR_PIN_TAG={pins['rolling_tag']}",
         f"CARGO_AUDIT_VERSION={audit['cargo_audit_version']}",
         f"CARGO_AUDIT_LOCKFILES={' '.join(audit['lockfiles'])}",
         f"MIHOMO_VERSION={mihomo['version']}",
@@ -1309,7 +1365,7 @@ def main():
     p_env = sub.add_parser("env")
     p_env.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
 
-    p_guard = sub.add_parser("nightly-guard")
+    p_guard = sub.add_parser("dev-guard", aliases=["nightly-guard"])
     p_guard.add_argument("--new-dir", default="dist")
     p_guard.add_argument("--current-dir", required=True)
     p_guard.add_argument("--expected-version", default="")
@@ -1325,8 +1381,8 @@ def main():
     args = parser.parse_args()
     if args.mode == "env":
         sys.exit(emit_release_pins_env(Path(args.root).resolve()))
-    if args.mode == "nightly-guard":
-        result = check_nightly_guard(
+    if args.mode in {"dev-guard", "nightly-guard"}:
+        result = check_dev_guard(
             Path(args.new_dir).resolve(),
             Path(args.current_dir).resolve(),
             args.expected_version,

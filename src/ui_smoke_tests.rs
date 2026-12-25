@@ -9,11 +9,11 @@ mod tests {
     use gpui_kit::Modifiers;
     use serde_json::json;
 
+    use crate::app::sync_prefs_from_settings;
     use crate::app::{
         Page, SettingsState, SubscriptionNoticeAction, parse_preferred_port_input,
         subscription_notice_action,
     };
-    use crate::app::{mark_update_channel_selected, sync_prefs_from_settings};
     use crate::command::{command_list_max_height, system_proxy_command_state, tun_command_state};
     use crate::config::{
         RuntimeAccess, runtime_access, runtime_access_blocks_takeover, runtime_read_only_message,
@@ -27,7 +27,7 @@ mod tests {
     };
     use crate::mock::NodeInfo;
     use crate::node_detail_ui::mock_detail;
-    use crate::prefs::{StoredPrefs, UpdateChannel};
+    use crate::prefs::StoredPrefs;
     use crate::proxies::{filtered_node_ids, region_breakdown};
     use crate::settings::{tun_state_copy, update_channel_subtitle};
     use crate::sub_ui::{
@@ -76,16 +76,14 @@ mod tests {
             assert_eq!(page, target);
         }
         let settings = SettingsState::default();
-        assert_eq!(settings.update_mode, "auto");
-        assert!(
-            settings.update_channel == UpdateChannel::Stable
-                || settings.update_channel == UpdateChannel::Preview
+        assert_eq!(settings.update_mode, "notify");
+        assert_eq!(
+            crate::prefs::default_update_channel_for(build_info::BUILD_CHANNEL),
+            "dev"
         );
         assert_eq!(
-            settings.update_channel,
-            UpdateChannel::parse(crate::prefs::default_update_channel_for(
-                build_info::BUILD_CHANNEL
-            ),)
+            crate::prefs::UpdateChannel::parse("stable"),
+            crate::prefs::UpdateChannel::Dev
         );
     }
 
@@ -157,15 +155,33 @@ mod tests {
             "an existing check result uses a compact subtitle"
         );
 
-        // Explicit channel selection survives reload on a preview build.
+        // Single rolling Dev track: retired channel values normalize to Dev.
         let mut prefs = StoredPrefs::default();
-        mark_update_channel_selected(&mut prefs, UpdateChannel::Preview);
-        assert!(prefs.update_channel_explicit);
+        assert_eq!(prefs.update_mode, "notify");
+        assert_eq!(
+            prefs.effective_update_channel(),
+            crate::prefs::UpdateChannel::Dev
+        );
+        let legacy = StoredPrefs::from_json_bytes_with_build(
+            br#"{"update_mode":"auto","update_channel":"preview","update_channel_explicit":true}"#,
+            "stable",
+        )
+        .expect("load legacy channel settings");
+        assert_eq!(
+            legacy.effective_update_channel(),
+            crate::prefs::UpdateChannel::Dev
+        );
+        assert_eq!(legacy.update_channel, "dev");
+        assert!(!legacy.update_channel_explicit);
+        prefs.update_mode = "auto".into();
         let reloaded =
             StoredPrefs::from_json_bytes_with_build(&serde_json::to_vec(&prefs).unwrap(), "stable")
-                .expect("reload explicit preview");
-        assert_eq!(reloaded.effective_update_channel(), UpdateChannel::Preview);
-        assert!(reloaded.update_channel_explicit);
+                .expect("reload Dev prefs");
+        assert_eq!(
+            reloaded.effective_update_channel(),
+            crate::prefs::UpdateChannel::Dev
+        );
+        assert_eq!(reloaded.update_mode, "auto");
 
         // Failed checks collapse to a short classified label.
         let failure = update_failure_status(CheckErrorKind::ProxyUnavailable);

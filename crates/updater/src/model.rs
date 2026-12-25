@@ -6,6 +6,7 @@ pub const UPDATE_CONTRACT_VERSION: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateTrack {
+    Dev,
     Stable,
     Nightly,
 }
@@ -13,6 +14,7 @@ pub enum UpdateTrack {
 impl UpdateTrack {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Dev => "dev",
             Self::Stable => "stable",
             Self::Nightly => "nightly",
         }
@@ -20,8 +22,9 @@ impl UpdateTrack {
 
     pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
-            "nightly" => Self::Nightly,
-            _ => Self::Stable,
+            "stable" => Self::Stable,
+            "nightly" | "preview" => Self::Nightly,
+            _ => Self::Dev,
         }
     }
 }
@@ -46,10 +49,23 @@ impl UpdateMode {
     pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => Self::Off,
-            "notify" => Self::Notify,
-            _ => Self::Auto,
+            "auto" => Self::Auto,
+            _ => Self::Notify,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReleaseNoteSection {
+    pub title: String,
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageProgress {
+    Downloading { downloaded: u64, total: u64 },
+    Verifying,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,6 +106,8 @@ pub struct TrackRelease {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct UpdateChannels {
     #[serde(default)]
+    pub dev: Option<TrackRelease>,
+    #[serde(default)]
     pub stable: Option<TrackRelease>,
     #[serde(default)]
     pub nightly: Option<TrackRelease>,
@@ -102,12 +120,15 @@ pub struct UpdateManifest {
     pub min_contract: u32,
     pub core_recommended: String,
     #[serde(default)]
+    pub release_notes: Vec<ReleaseNoteSection>,
+    #[serde(default)]
     pub channels: UpdateChannels,
 }
 
 impl UpdateManifest {
     pub fn release_for(&self, track: UpdateTrack) -> Option<&TrackRelease> {
         match track {
+            UpdateTrack::Dev => self.channels.dev.as_ref(),
             UpdateTrack::Stable => self.channels.stable.as_ref(),
             UpdateTrack::Nightly => self.channels.nightly.as_ref(),
         }
@@ -338,6 +359,36 @@ mod tests {
             .expect("preview release");
         assert_eq!(preview.version, "0.2.1-preview.1");
         assert!(version_is_newer(&preview.version, "0.2.0"));
+    }
+
+    #[test]
+    fn dev_manifest_parses_structured_release_notes_sections() {
+        let manifest: crate::model::UpdateManifest = serde_json::from_value(serde_json::json!({
+            "schema": 2,
+            "min_contract": 2,
+            "core_recommended": "v1.19.35",
+            "release_notes": [
+                {"title": "New features", "items": ["Right-corner card", "Rollback entry"]},
+                {"title": "Reliability", "items": ["Port apply state machine"]}
+            ],
+            "channels": {}
+        }))
+        .expect("manifest with release notes");
+        assert_eq!(manifest.release_notes.len(), 2);
+        assert_eq!(manifest.release_notes[0].title, "New features");
+        assert_eq!(manifest.release_notes[0].items.len(), 2);
+        assert_eq!(
+            manifest.release_notes[1].items,
+            vec!["Port apply state machine"]
+        );
+        let legacy: crate::model::UpdateManifest = serde_json::from_value(serde_json::json!({
+            "schema": 2,
+            "min_contract": 2,
+            "core_recommended": "v1.19.35",
+            "channels": {}
+        }))
+        .expect("legacy manifest without notes");
+        assert!(legacy.release_notes.is_empty());
     }
 
     #[test]

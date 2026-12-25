@@ -369,7 +369,10 @@ impl Render for WeirApp {
             .or_else(|| self.render_tun_capsule(compact, cx))
             .or_else(|| self.render_update_capsule(compact, cx));
 
+        let capsule_present = capsule.is_some();
+        let update_card = self.render_update_card(compact, capsule_present, cx);
         v_flex()
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .bg(p.bg)
@@ -396,6 +399,7 @@ impl Render for WeirApp {
                 )
             })
             .child(self.render_nav(compact, cx))
+            .when_some(update_card, |this, card| this.child(card))
             .into_any_element()
     }
 }
