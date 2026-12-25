@@ -283,22 +283,24 @@ pub struct SpeedTestSettings {
 /// Explicit speed-test tuning from settings.json with registry defaults.
 pub fn speed_test_settings(home: &Path) -> SpeedTestSettings {
     let map = read_map_or_empty(home);
+    let default_concurrency = config_schema::SPEED_TEST_CONCURRENCY_DEFAULT as usize;
+    let default_timeout = config_schema::SPEED_TEST_TIMEOUT_MS_DEFAULT as u64;
     let concurrency = setting_spec("speed_test_concurrency")
         .map(|spec| match effective_value(&map, spec) {
-            Value::Number(n) => n.as_u64().unwrap_or(10) as usize,
-            _ => 10,
+            Value::Number(n) => n.as_u64().unwrap_or(default_concurrency as u64) as usize,
+            _ => default_concurrency,
         })
-        .unwrap_or(10)
+        .unwrap_or(default_concurrency)
         .clamp(
             config_schema::SPEED_TEST_CONCURRENCY_MIN as usize,
             config_schema::SPEED_TEST_CONCURRENCY_MAX as usize,
         );
     let timeout_ms = setting_spec("speed_test_timeout_ms")
         .map(|spec| match effective_value(&map, spec) {
-            Value::Number(n) => n.as_u64().unwrap_or(4_500),
-            _ => 4_500,
+            Value::Number(n) => n.as_u64().unwrap_or(default_timeout),
+            _ => default_timeout,
         })
-        .unwrap_or(4_500);
+        .unwrap_or(default_timeout);
     let url = map
         .get("speed_test_url")
         .and_then(Value::as_str)
@@ -418,7 +420,7 @@ mod tests {
         );
         assert_eq!(effective_log_level(&home), "warning");
         let speed = speed_test_settings(&home);
-        assert_eq!(speed.concurrency, 10);
+        assert_eq!(speed.concurrency, 6);
         assert_eq!(speed.timeout_ms, 4_500);
         assert_eq!(speed.url, None);
         let _ = fs::remove_dir_all(&home);

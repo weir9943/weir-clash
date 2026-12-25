@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use weir_contract::{
     AgentControl, AppWhitelistEntry, CONTRACT_VERSION, ConfigIssueSnapshot, ConfigStatusSnapshot,
     ControlInfo, DataPlaneSnapshot, FailoverSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot,
-    RpcRequest, RpcResponse, RuntimePaths, SupervisorSnapshot, TunSnapshot, normalize_slot,
-    weir_text,
+    RpcRequest, RpcResponse, RuntimePaths, SupervisorSnapshot, TrayStatus, TunSnapshot,
+    normalize_slot, weir_text,
 };
 
 use crate::agent::{sanitize_external, sanitize_name, sanitize_rule, sanitize_text};
@@ -26,7 +26,7 @@ use crate::config_pipeline::{
     minimal_base_config, preflight_active, preflight_override_text, prepare_active_config,
     prepare_profile_text_result, run_pipeline,
 };
-use crate::data_plane::DataPlaneCollector;
+use crate::data_plane::{DataPlaneCollector, DataPlaneQuery};
 use crate::delay_test::{DelayProbe, DelayTestRunner};
 use crate::mihomo_api;
 use crate::subscription::{CleanOutcome, FetchedSubscription, PendingJob, SubscriptionManager};
@@ -99,9 +99,9 @@ impl OpAccess {
 
 fn classify_op(op: &str, params: &Value) -> OpAccess {
     match op {
-        "ping" | "snapshot" | "agent_status" | "tun_status" | "node_list" | "connections_list"
-        | "config_inspect" | "config_validate" | "test_delays_status" | "node_detail"
-        | "uwp_list" => OpAccess::Read,
+        "ping" | "snapshot" | "status" | "agent_status" | "tun_status" | "node_list"
+        | "connections_list" | "config_inspect" | "config_validate" | "test_delays_status"
+        | "node_detail" | "uwp_list" => OpAccess::Read,
         "config_patch" => {
             if params
                 .get("dry_run")
@@ -119,7 +119,10 @@ fn classify_op(op: &str, params: &Value) -> OpAccess {
 }
 
 fn maintenance_op(op: &str) -> bool {
-    matches!(op, "ping" | "snapshot" | "shutdown" | "switch_slot")
+    matches!(
+        op,
+        "ping" | "snapshot" | "status" | "shutdown" | "switch_slot"
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -242,6 +245,21 @@ struct ProbeFailure {
     attempts: u32,
 }
 
+/// Removes metadata/info rows and duplicate names before scheduling probes.
+fn sanitize_delay_names(names: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if name.trim().is_empty() || weir_contract::is_informational_node(&name) {
+            continue;
+        }
+        if seen.insert(name.clone()) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 pub struct Supervisor {
     paths: RuntimePaths,
     runtime: RuntimeConfig,
@@ -265,6 +283,8 @@ pub struct Supervisor {
     sysproxy_recovered: bool,
     last_override_hash: Option<u64>,
     last_profile_hash: Option<u64>,
+    last_override_stamp: Option<FileStamp>,
+    last_profile_stamp: Option<FileStamp>,
     collector: Option<DataPlaneCollector>,
     delay_url: String,
     delay_runner: DelayTestRunner,
@@ -387,6 +407,48 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    fs::metadata(path).ok().map(|metadata| FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn cached_file_hash(
+    current: Option<FileStamp>,
+    cached_stamp: Option<FileStamp>,
+    cached_hash: Option<u64>,
+    read_hash: impl FnOnce() -> Option<u64>,
+) -> (Option<u64>, Option<FileStamp>) {
+    if current.is_some() && current == cached_stamp && cached_hash.is_some() {
+        return (cached_hash, current);
+    }
+    match current {
+        None => (None, None),
+        Some(stamp) => match read_hash() {
+            Some(hash) => (Some(hash), Some(stamp)),
+            None => (None, None),
+        },
+    }
+}
+
+fn watched_file_hash(
+    path: &Path,
+    cached_stamp: Option<FileStamp>,
+    cached_hash: Option<u64>,
+) -> (Option<u64>, Option<FileStamp>) {
+    let current = file_stamp(path);
+    cached_file_hash(current, cached_stamp, cached_hash, || {
+        fs::read(path).ok().map(|bytes| hash_bytes(&bytes))
+    })
 }
 
 fn bound_log_file(path: &Path, max_bytes: u64, keep: usize) {
@@ -616,7 +678,9 @@ fn static_data_plane_from_paths(paths: &RuntimePaths) -> Option<DataPlaneSnapsho
             .active_profile()
             .map(|path| path.display().to_string())
             .unwrap_or_default(),
-        proxy_rev: hash_bytes(&bytes).max(1),
+        nodes_revision: hash_bytes(&bytes).max(1),
+        proxies_included: true,
+        connections_included: false,
         ..DataPlaneSnapshot::default()
     })
 }
@@ -929,6 +993,8 @@ impl Supervisor {
             sysproxy_recovered: false,
             last_override_hash: None,
             last_profile_hash: None,
+            last_override_stamp: None,
+            last_profile_stamp: None,
             collector,
             delay_url,
             delay_runner: DelayTestRunner::new(),
@@ -1198,16 +1264,19 @@ impl Supervisor {
                 }
                 let active = self.paths.active_override();
                 let mut changed = false;
-                let override_hash = fs::read(&active).ok().map(|bytes| hash_bytes(&bytes));
+                let (override_hash, override_stamp) =
+                    watched_file_hash(&active, self.last_override_stamp, self.last_override_hash);
                 if let Some(hash) = override_hash
                     && self.last_override_hash != Some(hash)
                 {
                     changed = true;
                 }
-                let profile_hash = self
-                    .paths
-                    .active_profile()
-                    .and_then(|profile| fs::read(profile).ok().map(|bytes| hash_bytes(&bytes)));
+                let (profile_hash, profile_stamp) = match self.paths.active_profile() {
+                    Some(profile) => {
+                        watched_file_hash(&profile, self.last_profile_stamp, self.last_profile_hash)
+                    }
+                    None => (None, None),
+                };
                 if self.last_profile_hash != profile_hash {
                     changed = true;
                 }
@@ -1225,8 +1294,10 @@ impl Supervisor {
                 if changed && !self.apply_inflight() {
                     if override_hash.is_some() {
                         self.last_override_hash = override_hash;
+                        self.last_override_stamp = override_stamp;
                     }
                     self.last_profile_hash = profile_hash;
+                    self.last_profile_stamp = profile_stamp;
                     self.spawn_active_config_worker(ConfigJobKind::Watch);
                 }
             }
@@ -1503,7 +1574,11 @@ impl Supervisor {
                 id,
                 json!({ "pong": true, "pid": std::process::id(), "revision": self.revision }),
             ),
-            "snapshot" => RpcResponse::ok(id, self.snapshot_value()),
+            "snapshot" => RpcResponse::ok(id, self.snapshot_value_for_params(&req.params)),
+            "status" => RpcResponse::ok(
+                id,
+                serde_json::to_value(self.tray_status()).unwrap_or(Value::Null),
+            ),
             "agent_status" => RpcResponse::ok(id, self.agent_status_value()),
             "node_list" => self.handle_node_list(id, &req.params),
             "node_detail" => self.handle_node_detail(id, &req.params),
@@ -1754,7 +1829,7 @@ impl Supervisor {
                 if !(self.core_running && self.healthy) {
                     return RpcResponse::err(id, "CORE_OFFLINE", "core is not healthy");
                 }
-                let mut names: Vec<String> = req
+                let names: Vec<String> = req
                     .params
                     .get("names")
                     .and_then(Value::as_array)
@@ -1766,13 +1841,13 @@ impl Supervisor {
                             .collect()
                     })
                     .unwrap_or_default();
-                names.retain(|name| !weir_contract::is_informational_node(name));
-                let proxies = self
-                    .collector
-                    .as_ref()
-                    .map(|c| c.snapshot().proxies)
-                    .unwrap_or_default();
+                let mut names = sanitize_delay_names(names);
                 if names.is_empty() {
+                    let proxies = self
+                        .collector
+                        .as_ref()
+                        .map(|c| c.snapshot().proxies)
+                        .unwrap_or_default();
                     if req.params.get("active").and_then(Value::as_bool) == Some(true) {
                         match proxies
                             .iter()
@@ -1788,11 +1863,7 @@ impl Supervisor {
                             }
                         }
                     } else {
-                        names = proxies
-                            .into_iter()
-                            .map(|p| p.name)
-                            .filter(|name| !weir_contract::is_informational_node(name))
-                            .collect();
+                        names = sanitize_delay_names(proxies.into_iter().map(|p| p.name).collect());
                     }
                 }
                 if names.is_empty() {
@@ -3040,11 +3111,13 @@ impl Supervisor {
         allow_hot_reload: bool,
     ) -> Result<(), TunError> {
         let override_path = self.paths.active_override();
+        let override_stamp = file_stamp(&override_path);
         let bytes = fs::read(&override_path).unwrap_or_default();
         let hash = hash_bytes(&bytes);
-        let profile_hash = self
-            .paths
-            .active_profile()
+        let profile_path = self.paths.active_profile();
+        let profile_stamp = profile_path.as_deref().and_then(file_stamp);
+        let profile_hash = profile_path
+            .as_deref()
             .and_then(|profile| fs::read(profile).ok().map(|bytes| hash_bytes(&bytes)));
         if !force && self.last_override_hash == Some(hash) && self.last_profile_hash == profile_hash
         {
@@ -3052,6 +3125,12 @@ impl Supervisor {
         }
         self.last_override_hash = Some(hash);
         self.last_profile_hash = profile_hash;
+        self.last_override_stamp = override_stamp;
+        self.last_profile_stamp = if profile_hash.is_some() {
+            profile_stamp
+        } else {
+            None
+        };
 
         let previous_runtime_port = self.runtime.mixed_port;
         let previous_effective = self.effective_mixed_port;
@@ -3789,12 +3868,14 @@ impl Supervisor {
                 }
             }
             let result = self.enable_tun();
+            crate::net_conflict::invalidate_external_tun_cache();
             if result.is_ok() {
                 self.paused_takeover.clear();
             }
             result
         } else {
             let result = self.disable_tun();
+            crate::net_conflict::invalidate_external_tun_cache();
             if result.is_ok() {
                 self.paused_takeover.clear();
             }
@@ -4111,6 +4192,8 @@ impl Supervisor {
         }
         self.last_override_hash = None;
         self.last_profile_hash = None;
+        self.last_override_stamp = None;
+        self.last_profile_stamp = None;
         let _ = self.revalidate_config_with_mode(true, false);
         self.collector = None;
         let profile_path = self
@@ -4670,10 +4753,23 @@ impl Supervisor {
             self.fail_profile_job(job, message);
             return;
         }
-        self.last_override_hash = fs::read(self.paths.active_override())
+        let active_override = self.paths.active_override();
+        let override_stamp = file_stamp(&active_override);
+        self.last_override_hash = fs::read(&active_override)
             .ok()
             .map(|bytes| hash_bytes(&bytes));
+        self.last_override_stamp = if self.last_override_hash.is_some() {
+            override_stamp
+        } else {
+            None
+        };
+        let profile_stamp = file_stamp(&profile_path);
         self.last_profile_hash = fs::read(&profile_path).ok().map(|bytes| hash_bytes(&bytes));
+        self.last_profile_stamp = if self.last_profile_hash.is_some() {
+            profile_stamp
+        } else {
+            None
+        };
         let cfg = self.pipeline_config(self.core_running && self.healthy);
         let outcome = commit_composed_config(&self.paths, &composed_text, &cfg);
         match outcome.issue {
@@ -4692,8 +4788,14 @@ impl Supervisor {
                 }
                 let _ = crate::tun::protect_private_file(&profile_path);
                 let _ = crate::tun::protect_private_file(&self.paths.last_good_config);
+                let restored_profile_stamp = file_stamp(&profile_path);
                 self.last_profile_hash =
                     fs::read(&profile_path).ok().map(|bytes| hash_bytes(&bytes));
+                self.last_profile_stamp = if self.last_profile_hash.is_some() {
+                    restored_profile_stamp
+                } else {
+                    None
+                };
                 self.config.checked_at = now();
                 self.config.duration_ms = outcome.duration_ms.max(1);
                 self.config.seq = self.config.seq.saturating_add(1);
@@ -5130,6 +5232,51 @@ impl Supervisor {
     }
 
     fn snapshot(&self) -> SupervisorSnapshot {
+        self.snapshot_with_query(&DataPlaneQuery::full())
+    }
+
+    fn snapshot_value_for_params(&self, params: &Value) -> Value {
+        let Some(object) = params.as_object() else {
+            return self.snapshot_value();
+        };
+        if !object.contains_key("include_proxies") && !object.contains_key("include_connections") {
+            return self.snapshot_value();
+        }
+        let query = DataPlaneQuery {
+            include_proxies: object
+                .get("include_proxies")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            include_connections: object
+                .get("include_connections")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            proxies_since: object.get("proxies_since").and_then(Value::as_u64),
+            connections_since: object.get("connections_since").and_then(Value::as_u64),
+        };
+        serde_json::to_value(self.snapshot_with_query(&query)).unwrap_or(Value::Null)
+    }
+
+    fn tray_status(&self) -> TrayStatus {
+        TrayStatus {
+            core_running: self.core_running,
+            healthy: self.healthy,
+            version: self.version.clone(),
+            tun_enabled: self.tun_enabled,
+            system_proxy_owned: sysproxy_guard::snapshot_for_port(
+                &self.paths.sysproxy_receipt,
+                self.sysproxy_recovered,
+                Some(self.effective_mixed_port()),
+            )
+            .owned_by_weir,
+            paused_takeover: self
+                .paused_takeover
+                .remembered()
+                .map(|mode| mode.as_str().to_string()),
+        }
+    }
+
+    fn snapshot_with_query(&self, query: &DataPlaneQuery) -> SupervisorSnapshot {
         let override_path = self.paths.active_override();
         SupervisorSnapshot {
             contract: CONTRACT_VERSION,
@@ -5171,19 +5318,31 @@ impl Supervisor {
                 .remembered()
                 .map(|mode| mode.as_str().to_string()),
             data: {
-                let mut data = self
-                    .collector
-                    .as_ref()
-                    .map(|c| c.snapshot())
-                    .unwrap_or_default();
+                let mut data = match self.collector.as_ref() {
+                    Some(collector) => collector.snapshot_for(query),
+                    None => DataPlaneSnapshot {
+                        proxies_included: query.include_proxies,
+                        connections_included: query.include_connections,
+                        ..DataPlaneSnapshot::default()
+                    },
+                };
                 data.delay_test = self.delay_runner.snapshot();
                 let live_empty = data.proxies.is_empty() && data.groups.is_empty();
-                if (live_empty || !(self.core_running && self.healthy))
+                if query.include_proxies
+                    && data.proxies_included
+                    && (live_empty || !(self.core_running && self.healthy))
                     && let Some(static_data) = static_data_plane_from_paths(&self.paths)
                 {
-                    let delay_test = data.delay_test;
+                    let mut static_data = static_data;
+                    static_data.delay_test = data.delay_test;
+                    static_data.traffic_down = data.traffic_down;
+                    static_data.traffic_up = data.traffic_up;
+                    static_data.ws_traffic = data.ws_traffic;
+                    static_data.ws_connections = data.ws_connections;
+                    static_data.connections = data.connections;
+                    static_data.connections_rev = data.connections_rev;
+                    static_data.connections_included = data.connections_included;
                     data = static_data;
-                    data.delay_test = delay_test;
                 }
                 data
             },
@@ -5991,6 +6150,7 @@ mod tests {
         paths.ensure_dirs().expect("ensure runtime dirs");
         fs::write(&paths.override_json, "{\n}\n").expect("write override");
         let override_hash = hash_bytes(&fs::read(&paths.override_json).expect("read override"));
+        let override_stamp = file_stamp(&paths.override_json);
         let mixed_port = if api_port == u16::MAX {
             1
         } else {
@@ -6041,6 +6201,8 @@ mod tests {
             sysproxy_recovered: false,
             last_override_hash: Some(override_hash),
             last_profile_hash: None,
+            last_override_stamp: override_stamp,
+            last_profile_stamp: None,
             collector: None,
             delay_url: "http://127.0.0.1/generate_204".to_string(),
             delay_runner: DelayTestRunner::new(),
@@ -6083,6 +6245,89 @@ mod tests {
             #[cfg(target_os = "windows")]
             child_job: None,
         }
+    }
+
+    #[test]
+    fn delay_names_skip_metadata_rows_and_deduplicate() {
+        let names = sanitize_delay_names(vec![
+            "node-a".to_string(),
+            "\u{5269}\u{4f59}\u{6d41}\u{91cf}\u{ff1a}120GB".to_string(),
+            "Expire: 2027-01-01".to_string(),
+            "node-a".to_string(),
+            "node-b".to_string(),
+        ]);
+        assert_eq!(names, vec!["node-a".to_string(), "node-b".to_string()]);
+    }
+
+    #[test]
+    fn light_snapshot_omits_heavy_sections_and_tray_status_stays_minimal() {
+        let home = std::env::temp_dir().join(format!(
+            "weir-light-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sup = build_stress_supervisor(&home, 45000, 54000);
+        let light = sup.snapshot_value_for_params(&json!({
+            "include_proxies": false,
+            "include_connections": false
+        }));
+        assert_eq!(light["data"]["proxies"], json!([]));
+        assert_eq!(light["data"]["connections"], json!([]));
+        assert_eq!(light["data"]["proxies_included"], json!(false));
+        assert_eq!(light["data"]["connections_included"], json!(false));
+        assert_eq!(light["core_running"], json!(true));
+        assert!(light["data"].get("delay_test").is_some());
+
+        let proxies_only = sup.snapshot_value_for_params(&json!({
+            "include_proxies": true,
+            "include_connections": false
+        }));
+        assert_eq!(proxies_only["data"]["proxies_included"], json!(true));
+        assert_eq!(proxies_only["data"]["connections_included"], json!(false));
+
+        let tray = serde_json::to_value(sup.tray_status()).expect("tray status json");
+        assert!(tray.get("data").is_none(), "tray status must stay minimal");
+        assert_eq!(tray["core_running"], json!(true));
+        assert_eq!(tray["healthy"], json!(true));
+        assert_eq!(tray["tun_enabled"], json!(false));
+        assert_eq!(tray["system_proxy_owned"], json!(false));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cached_file_hash_skips_read_when_metadata_matches() {
+        let stamp = Some(FileStamp {
+            len: 128,
+            modified: None,
+        });
+        let (hash, next) = cached_file_hash(stamp, stamp, Some(7), || {
+            panic!("unchanged metadata must not read the file")
+        });
+        assert_eq!(hash, Some(7));
+        assert_eq!(next, stamp);
+    }
+
+    #[test]
+    fn cached_file_hash_reads_when_metadata_changes() {
+        let old = Some(FileStamp {
+            len: 64,
+            modified: None,
+        });
+        let new = Some(FileStamp {
+            len: 65,
+            modified: None,
+        });
+        let mut reads = 0u32;
+        let (hash, next) = cached_file_hash(new, old, Some(7), || {
+            reads += 1;
+            Some(8)
+        });
+        assert_eq!(reads, 1);
+        assert_eq!(hash, Some(8));
+        assert_eq!(next, new);
     }
 
     #[test]
@@ -6544,7 +6789,7 @@ mod tests {
         assert_eq!(snapshot.data.groups[0].nodes.len(), 2);
         assert!(snapshot.data.groups[0].nodes[0].active);
         assert_eq!(snapshot.data.groups[0].nodes[0].region, "JP");
-        assert!(snapshot.data.proxy_rev > 0);
+        assert!(snapshot.data.nodes_revision > 0);
         let _ = fs::remove_dir_all(&home);
     }
 

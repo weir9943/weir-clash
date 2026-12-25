@@ -16,6 +16,7 @@ mod config;
 mod console;
 mod console_ui;
 mod feedback;
+mod live_rates;
 mod local_import;
 mod mock;
 mod node_detail_ui;

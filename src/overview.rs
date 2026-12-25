@@ -7,9 +7,9 @@ use gpui_kit::*;
 use weir_contract::weir_text;
 
 use crate::app::{Page, TakeoverMemory, WeirApp, is_compact, master_pill_text};
-use crate::mock::{ProxyMode, format_rate};
+use crate::mock::ProxyMode;
 use crate::settings::TunServiceAction;
-use crate::theme::{MONO_FAMILY, Palette, SANS_FAMILY, palette, tnum};
+use crate::theme::{Palette, SANS_FAMILY, palette, tnum};
 use crate::widgets::{
     caps_label, flat_card, latency_text, region_badge, sans_title, segmented_control, status_dot,
     tip,
@@ -162,72 +162,6 @@ impl WeirApp {
                     .child(node_label),
             );
 
-        let rate_size = if compact { 17. } else { 20. };
-        let rate_value_w = if compact { 92. } else { 112. };
-        let rate_block = h_flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .w(px(40.))
-                    .flex_shrink_0()
-                    .text_left()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.muted)
-                    .child(weir_text!("下行", "Down")),
-            )
-            .child(
-                div()
-                    .w(px(rate_value_w))
-                    .text_right()
-                    .whitespace_nowrap()
-                    .font_family(MONO_FAMILY)
-                    .font_features(tnum())
-                    .text_size(px(rate_size))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.fg)
-                    .child(format_rate(self.snapshot.traffic_down)),
-            );
-        let up_block = h_flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .w(px(40.))
-                    .flex_shrink_0()
-                    .text_left()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.muted)
-                    .child(weir_text!("上行", "Up")),
-            )
-            .child(
-                div()
-                    .w(px(rate_value_w))
-                    .text_right()
-                    .whitespace_nowrap()
-                    .font_family(MONO_FAMILY)
-                    .font_features(tnum())
-                    .text_size(px(rate_size))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.muted)
-                    .child(format_rate(self.snapshot.traffic_up)),
-            );
-        let rate_link = v_flex()
-            .id("overview-rate-link")
-            .role(Role::Button)
-            .aria_label(weir_text!("查看流量", "View traffic"))
-            .cursor_pointer()
-            .tooltip(tip(weir_text!("查看流量", "View traffic")))
-            .items_end()
-            .gap(px(1.))
-            .mt(px(1.))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.go_to_page(Page::Traffic, window, cx);
-            }))
-            .child(rate_block)
-            .child(up_block);
         let config_badge = self.config_badge(p, compact, cx);
 
         let secondary = v_flex()
@@ -237,7 +171,7 @@ impl WeirApp {
             .items_end()
             .gap(px(if compact { 3. } else { 4. }))
             .child(caps_label(weir_text!("实时速率", "Live rate"), p))
-            .child(rate_link)
+            .child(self.rate_readout.clone())
             .child(
                 div()
                     .mt(px(if compact { 4. } else { 6. }))

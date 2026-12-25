@@ -62,13 +62,13 @@ pub struct SettingSpec {
     pub description: &'static str,
 }
 
-pub const SPEED_TEST_CONCURRENCY_DEFAULT: u32 = 10;
+pub const SPEED_TEST_CONCURRENCY_DEFAULT: u32 = 6;
 pub const SPEED_TEST_CONCURRENCY_MIN: u32 = 1;
 pub const SPEED_TEST_CONCURRENCY_MAX: u32 = 32;
 pub const SPEED_TEST_TIMEOUT_MS_DEFAULT: u32 = 4_500;
 pub const SPEED_TEST_TIMEOUT_MS_MIN: u32 = 1_000;
 pub const SPEED_TEST_TIMEOUT_MS_MAX: u32 = 30_000;
-pub const SPEED_TEST_URL_DEFAULT: &str = "https://www.gstatic.com/generate_204";
+pub const SPEED_TEST_URL_DEFAULT: &str = "http://www.gstatic.com/generate_204";
 pub const LOG_LEVEL_DEFAULT: &str = "warning";
 pub const LOG_LEVEL_VALUES: &[&str] = &["error", "warning", "info", "debug"];
 pub const DEFAULT_MIXED_PORT: u16 = 17890;
@@ -153,10 +153,10 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
             min: SPEED_TEST_CONCURRENCY_MIN,
             max: SPEED_TEST_CONCURRENCY_MAX,
         },
-        default: "10",
+        default: "6",
         effect: SettingEffect::Live,
         group: "advanced",
-        description: "Maximum in-flight latency probes per batch.",
+        description: "Maximum in-flight latency probes per batch (default 6, tuned to avoid connection-pool contention).",
     },
     SettingSpec {
         key: "speed_test_timeout_ms",
@@ -428,7 +428,12 @@ mod tests {
     #[test]
     fn ranges_and_enums_are_enforced() {
         let concurrency = setting_spec("speed_test_concurrency").unwrap();
-        assert!(parse_cli_value(concurrency, "8").is_ok());
+        assert_eq!(parse_cli_value(concurrency, "8").unwrap(), json!(8));
+        assert_eq!(
+            default_json(concurrency),
+            json!(SPEED_TEST_CONCURRENCY_DEFAULT)
+        );
+        assert_eq!(SPEED_TEST_CONCURRENCY_DEFAULT, 6);
         assert!(parse_cli_value(concurrency, "0").is_err());
         assert!(parse_cli_value(concurrency, "33").is_err());
         let timeout = setting_spec("speed_test_timeout_ms").unwrap();

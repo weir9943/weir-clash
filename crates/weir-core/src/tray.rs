@@ -10,7 +10,7 @@ use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem}
 use serde_json::json;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use weir_contract::{
-    RpcResponse, RuntimePaths, SHELL_QUIT_MARKER, SupervisorSnapshot, resolve_home, rpc_call_from,
+    RpcResponse, RuntimePaths, SHELL_QUIT_MARKER, TrayStatus, resolve_home, rpc_call_from,
     weir_text,
 };
 
@@ -47,12 +47,12 @@ fn rpc(
     .ok()
 }
 
-fn fetch_snapshot(port: u16, token: &str) -> Option<SupervisorSnapshot> {
-    let response = rpc(port, token, "snapshot", json!({}), 800)?;
+fn fetch_status(port: u16, token: &str) -> Option<TrayStatus> {
+    let response = rpc(port, token, "status", json!({}), 800)?;
     if !response.ok {
         return None;
     }
-    serde_json::from_value::<SupervisorSnapshot>(response.data).ok()
+    serde_json::from_value::<TrayStatus>(response.data).ok()
 }
 
 fn run_tray(port: u16, token: String) {
@@ -146,8 +146,8 @@ fn run_tray(port: u16, token: String) {
             if event.id == open_id {
                 open_weir();
             } else if event.id == sysproxy_id {
-                if let Some(snapshot) = fetch_snapshot(port, &token) {
-                    let next = !snapshot.system_proxy.owned_by_weir;
+                if let Some(status) = fetch_status(port, &token) {
+                    let next = !status.system_proxy_owned;
                     let outcome = rpc(
                         port,
                         &token,
@@ -158,8 +158,8 @@ fn run_tray(port: u16, token: String) {
                     log_outcome("sysproxy", &outcome, &mut last_error);
                 }
             } else if event.id == tun_id {
-                if let Some(snapshot) = fetch_snapshot(port, &token) {
-                    let next = !snapshot.tun.enabled;
+                if let Some(status) = fetch_status(port, &token) {
+                    let next = !status.tun_enabled;
                     let outcome = rpc(
                         port,
                         &token,
@@ -185,9 +185,9 @@ fn run_tray(port: u16, token: String) {
         }
         if last_poll.elapsed() >= Duration::from_millis(1000) {
             last_poll = std::time::Instant::now();
-            if let Some(snapshot) = fetch_snapshot(port, &token) {
-                sync_menu_state(&sysproxy_item, &tun_item, &snapshot);
-                let _ = tray.set_tooltip(Some(tray_tooltip_text(&snapshot)));
+            if let Some(status) = fetch_status(port, &token) {
+                sync_menu_state(&sysproxy_item, &tun_item, &status);
+                let _ = tray.set_tooltip(Some(tray_tooltip_text(&status)));
                 last_error.clear();
             } else if last_error.is_empty() {
                 last_error = "supervisor unreachable".to_string();
@@ -196,22 +196,22 @@ fn run_tray(port: u16, token: String) {
     }
 }
 
-fn tray_tooltip_text(snapshot: &SupervisorSnapshot) -> String {
-    let core_ready = snapshot.core_running && snapshot.healthy;
-    if snapshot.tun.enabled {
+fn tray_tooltip_text(status: &TrayStatus) -> String {
+    let core_ready = status.core_running && status.healthy;
+    if status.tun_enabled {
         weir_text!(
             "Weir · 正在接管（虚拟网卡 TUN）",
             "Weir · Active (virtual adapter TUN)"
         )
         .to_string()
-    } else if snapshot.system_proxy.owned_by_weir {
+    } else if status.system_proxy_owned {
         weir_text!(
             "Weir · 正在接管（系统代理）",
             "Weir · Active (system proxy)"
         )
         .to_string()
     } else if !core_ready {
-        match snapshot.paused_takeover.as_deref() {
+        match status.paused_takeover.as_deref() {
             Some("tun") => weir_text!(
                 "Weir · 已暂停（点击恢复虚拟网卡）",
                 "Weir · Paused (click to resume virtual adapter)"
@@ -237,14 +237,10 @@ fn tray_tooltip_text(snapshot: &SupervisorSnapshot) -> String {
 /// the overview master switch. While paused with a remembered takeover, the
 /// remembered item invites one-click restore; clicking any takeover item is an
 /// explicit choice that clears that memory in L1 and switches normally.
-fn sync_menu_state(
-    sysproxy_item: &CheckMenuItem,
-    tun_item: &CheckMenuItem,
-    snapshot: &SupervisorSnapshot,
-) {
-    let system_proxy_on = snapshot.system_proxy.owned_by_weir;
-    let tun_on = snapshot.tun.enabled;
-    let core_ready = snapshot.core_running && snapshot.healthy;
+fn sync_menu_state(sysproxy_item: &CheckMenuItem, tun_item: &CheckMenuItem, status: &TrayStatus) {
+    let system_proxy_on = status.system_proxy_owned;
+    let tun_on = status.tun_enabled;
+    let core_ready = status.core_running && status.healthy;
     sysproxy_item.set_checked(system_proxy_on && !tun_on);
     tun_item.set_checked(tun_on);
     if tun_on {
@@ -263,7 +259,7 @@ fn sync_menu_state(
         ));
         sysproxy_item.set_enabled(true);
         sysproxy_item.set_text(weir_text!("系统代理", "System proxy"));
-    } else if !core_ready && snapshot.paused_takeover.as_deref() == Some("tun") {
+    } else if !core_ready && status.paused_takeover.as_deref() == Some("tun") {
         sysproxy_item.set_enabled(true);
         sysproxy_item.set_text(weir_text!(
             "系统代理（点击切换）",
@@ -274,7 +270,7 @@ fn sync_menu_state(
             "虚拟网卡 (TUN)（已暂停 · 点击恢复）",
             "Virtual adapter (TUN) (paused · click to resume)"
         ));
-    } else if !core_ready && snapshot.paused_takeover.as_deref() == Some("system_proxy") {
+    } else if !core_ready && status.paused_takeover.as_deref() == Some("system_proxy") {
         tun_item.set_enabled(true);
         tun_item.set_text(weir_text!(
             "虚拟网卡 (TUN)（点击切换）",
@@ -731,22 +727,15 @@ mod tests {
     use super::*;
     use weir_contract::weir_text;
 
-    fn snapshot(
-        core_ready: bool,
-        sysproxy: bool,
-        tun: bool,
-        paused: Option<&str>,
-    ) -> SupervisorSnapshot {
-        let mut snapshot = SupervisorSnapshot {
+    fn snapshot(core_ready: bool, sysproxy: bool, tun: bool, paused: Option<&str>) -> TrayStatus {
+        TrayStatus {
             core_running: core_ready,
             healthy: core_ready,
             paused_takeover: paused.map(str::to_string),
+            system_proxy_owned: sysproxy,
+            tun_enabled: tun,
             ..Default::default()
-        };
-        snapshot.system_proxy.enabled = sysproxy;
-        snapshot.system_proxy.owned_by_weir = sysproxy;
-        snapshot.tun.enabled = tun;
-        snapshot
+        }
     }
 
     #[test]

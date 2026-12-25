@@ -818,7 +818,7 @@ pub struct AppWhitelistSnapshot {
     pub tun_only: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DataPlaneSnapshot {
     pub traffic_down: f64,
     pub traffic_up: f64,
@@ -831,11 +831,50 @@ pub struct DataPlaneSnapshot {
     pub ws_traffic: bool,
     pub ws_connections: bool,
     #[serde(default)]
-    pub proxy_rev: u64,
+    pub nodes_revision: u64,
     #[serde(default)]
     pub connections_rev: u64,
     #[serde(default)]
     pub delay_test: DelayTestSnapshot,
+    /// True when `proxies`/`groups` reflect the complete current node set.
+    /// Light snapshots leave them empty while still reporting `nodes_revision`.
+    #[serde(default = "default_true")]
+    pub proxies_included: bool,
+    /// True when `connections` reflects the complete current connection table.
+    #[serde(default = "default_true")]
+    pub connections_included: bool,
+}
+
+impl Default for DataPlaneSnapshot {
+    fn default() -> Self {
+        Self {
+            traffic_down: 0.0,
+            traffic_up: 0.0,
+            connections: Vec::new(),
+            proxies: Vec::new(),
+            groups: Vec::new(),
+            group: String::new(),
+            profile_path: String::new(),
+            ws_traffic: false,
+            ws_connections: false,
+            nodes_revision: 0,
+            connections_rev: 0,
+            delay_test: DelayTestSnapshot::default(),
+            proxies_included: true,
+            connections_included: true,
+        }
+    }
+}
+
+/// Minimal status consumed by the tray menu, avoiding a full data-plane snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct TrayStatus {
+    pub core_running: bool,
+    pub healthy: bool,
+    pub version: String,
+    pub tun_enabled: bool,
+    pub system_proxy_owned: bool,
+    pub paused_takeover: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -914,6 +953,10 @@ impl SupervisorSnapshot {
 
 fn default_rpc_source() -> String {
     "ui".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

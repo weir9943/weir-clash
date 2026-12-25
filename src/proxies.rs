@@ -58,41 +58,62 @@ fn node_subtext(node: &NodeInfo) -> String {
 
 /// Visible node ids for the current region/query filter. Informational rows
 /// always sink below real nodes while keeping their relative order.
+fn node_search_key(node: &NodeInfo) -> String {
+    format!(
+        "{}\n{}\n{}\n{}\n{}",
+        node.name, node.code, node.region, node.group, node.protocol
+    )
+    .to_lowercase()
+}
+
+fn filtered_node_ids_impl(
+    nodes: &[NodeInfo],
+    search_keys: Option<&[String]>,
+    region: Option<&'static str>,
+    query: &str,
+) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let mut entries: Vec<(bool, usize, usize)> = Vec::with_capacity(nodes.len());
+    for (pos, node) in nodes.iter().enumerate() {
+        if let Some(wanted) = region
+            && normalize_region(&node.region) != wanted
+        {
+            continue;
+        }
+        if !query.is_empty() {
+            let matched = match search_keys.and_then(|keys| keys.get(pos)) {
+                Some(key) => key.contains(&query),
+                None => {
+                    node.name.to_lowercase().contains(&query)
+                        || node.code.to_lowercase().contains(&query)
+                        || node.region.to_lowercase().contains(&query)
+                        || node.group.to_lowercase().contains(&query)
+                        || node.protocol.to_lowercase().contains(&query)
+                }
+            };
+            if !matched {
+                continue;
+            }
+        }
+        entries.push((is_informational_node(&node.name), pos, node.id));
+    }
+    entries.sort_by_key(|(is_info, pos, _)| (*is_info, *pos));
+    entries.into_iter().map(|(_, _, id)| id).collect()
+}
+
+#[cfg(test)]
 pub(crate) fn filtered_node_ids(
     nodes: &[NodeInfo],
     region: Option<&'static str>,
     query: &str,
 ) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    let mut ids: Vec<usize> = nodes
-        .iter()
-        .filter(|node| {
-            let in_region = region.is_none_or(|wanted| normalize_region(&node.region) == wanted);
-            if !in_region {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            node.name.to_lowercase().contains(&query)
-                || node.code.to_lowercase().contains(&query)
-                || node.region.to_lowercase().contains(&query)
-                || node.group.to_lowercase().contains(&query)
-                || node.protocol.to_lowercase().contains(&query)
-        })
-        .map(|node| node.id)
-        .collect();
-    let info_ids: Vec<usize> = nodes
-        .iter()
-        .filter(|node| is_informational_node(&node.name))
-        .map(|node| node.id)
-        .collect();
-    ids.sort_by_key(|id| info_ids.contains(id));
-    ids
+    filtered_node_ids_impl(nodes, None, region, query)
 }
 
 pub struct ProxiesDelegate {
     pub(crate) nodes: Vec<NodeInfo>,
+    search_keys: Vec<String>,
+    subtexts: Vec<String>,
     pub(crate) filtered: Vec<usize>,
     pub(crate) active_node_id: usize,
     pub(crate) region: Option<&'static str>,
@@ -111,6 +132,8 @@ impl ProxiesDelegate {
     ) -> Self {
         let mut this = Self {
             nodes,
+            search_keys: Vec::new(),
+            subtexts: Vec::new(),
             filtered: Vec::new(),
             active_node_id,
             region: None,
@@ -120,12 +143,33 @@ impl ProxiesDelegate {
             selected_ix: None,
             weak_app,
         };
+        this.refresh_caches();
         this.apply_filter();
         this
     }
 
+    pub(crate) fn set_nodes(&mut self, nodes: Vec<NodeInfo>, active_node_id: usize) {
+        self.nodes = nodes;
+        self.active_node_id = active_node_id;
+        self.refresh_caches();
+        self.apply_filter();
+    }
+
+    fn refresh_caches(&mut self) {
+        self.search_keys = self.nodes.iter().map(node_search_key).collect();
+        self.subtexts = self.nodes.iter().map(node_subtext).collect();
+    }
+
     pub(crate) fn apply_filter(&mut self) {
-        self.filtered = filtered_node_ids(&self.nodes, self.region, &self.query);
+        if self.search_keys.len() != self.nodes.len() || self.subtexts.len() != self.nodes.len() {
+            self.refresh_caches();
+        }
+        self.filtered = filtered_node_ids_impl(
+            &self.nodes,
+            Some(&self.search_keys),
+            self.region,
+            &self.query,
+        );
     }
 
     pub(crate) fn node_id_at(&self, ix: IndexPath) -> Option<usize> {
@@ -173,17 +217,42 @@ impl ListDelegate for ProxiesDelegate {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let node_id = self.filtered.get(ix.row).copied()?;
-        let node = self.nodes.get(node_id)?.clone();
+        let node = self.nodes.get(node_id)?;
         let active = node.id == self.active_node_id;
         let p = palette(cx.theme().is_dark());
-        let (latency, tested) = self.latency_state(&node);
-        let dot_color = latency_color(latency, tested, p);
-        let latency_str = latency_text(latency, tested);
+        let (latency, tested) = self.latency_state(node);
+        let testing = node.testing;
+        let dot_color = if testing {
+            p.muted
+        } else {
+            latency_color(latency, tested, p)
+        };
+        let latency_str = if testing {
+            weir_text!("测速中…", "Testing…").to_string()
+        } else {
+            latency_text(latency, tested)
+        };
+        let text_color = if testing {
+            p.muted
+        } else {
+            match crate::widgets::latency_tier(latency, tested) {
+                crate::widgets::LatencyTier::Untested => p.faint,
+                crate::widgets::LatencyTier::Good => p.fg,
+                crate::widgets::LatencyTier::Elevated => p.muted,
+                crate::widgets::LatencyTier::Bad => p.red.opacity(0.92),
+            }
+        };
+        let node_name = node.name.clone();
+        let subtext = self
+            .subtexts
+            .get(node_id)
+            .cloned()
+            .unwrap_or_else(|| node_subtext(node));
 
         let details = {
             let weak = self.weak_app.clone();
             div()
-                .id(("node-info", node.id))
+                .id(("node-info", node_id))
                 .role(Role::Button)
                 .aria_label(weir_text!("节点详情", "Node details"))
                 .cursor_pointer()
@@ -240,7 +309,7 @@ impl ListDelegate for ProxiesDelegate {
                                 FontWeight::NORMAL
                             })
                             .text_color(p.fg)
-                            .child(node.name.clone()),
+                            .child(node_name.clone()),
                     )
                     .child(
                         div()
@@ -248,7 +317,7 @@ impl ListDelegate for ProxiesDelegate {
                             .truncate()
                             .text_size(px(10.5))
                             .text_color(p.muted)
-                            .child(node_subtext(&node)),
+                            .child(subtext),
                     ),
             )
             .child(
@@ -264,21 +333,16 @@ impl ListDelegate for ProxiesDelegate {
                             .font_family(MONO_FAMILY)
                             .font_features(tnum())
                             .text_size(px(12.))
-                            .text_color(match crate::widgets::latency_tier(latency, tested) {
-                                crate::widgets::LatencyTier::Untested => p.faint,
-                                crate::widgets::LatencyTier::Good => p.fg,
-                                crate::widgets::LatencyTier::Elevated => p.muted,
-                                crate::widgets::LatencyTier::Bad => p.red.opacity(0.92),
-                            })
+                            .text_color(text_color)
                             .child(latency_str),
                     ),
             )
             .child(details);
 
         Some(
-            ListItem::new(("proxy-node", node.id))
+            ListItem::new(("proxy-node", node_id))
                 .selected(active)
-                .accessibility_label(node.name.clone())
+                .accessibility_label(node_name)
                 .h(px(46.))
                 .px(px(12.))
                 .py(px(0.))
@@ -399,6 +463,7 @@ impl WeirApp {
             self.testing_active = true;
             self.testing_generation = None;
             self.test_start_tick = self.snapshot.tick;
+            self.begin_delay_testing(names.clone(), cx);
             self.bridge.send(BridgeCommand::TestDelays(names));
             self.trigger_radial_pulse(crate::widgets::RadialPulseKind::Sonar, cx);
             self.sync_radial(cx);
@@ -436,9 +501,9 @@ impl WeirApp {
         let selected_nodes = self
             .groups
             .get(self.selected_group)
-            .map(|group| group.nodes.clone())
-            .unwrap_or_default();
-        let regions = region_breakdown(&selected_nodes);
+            .map(|group| group.nodes.as_slice())
+            .unwrap_or(&[]);
+        let regions = &self.proxies_regions;
 
         let weak = cx.weak_entity();
         let mut tabs = Vec::with_capacity(regions.len() + 1);
@@ -744,7 +809,33 @@ mod tests {
             timeout: false,
             real: true,
             tested: false,
+            testing: false,
             latency: None,
+        }
+    }
+
+    #[test]
+    fn cached_search_keys_preserve_filter_matches_and_info_sink_order() {
+        let nodes = vec![
+            node(0, "官网：任意.快车.com", OTHER_REGION),
+            node(1, "香港 01", "HK"),
+            node(2, "永久流量:20.0G", OTHER_REGION),
+            node(3, "Tokyo Edge 02", "JP"),
+        ];
+        let keys: Vec<String> = nodes.iter().map(super::node_search_key).collect();
+        for (region, query) in [
+            (None, ""),
+            (None, "香港"),
+            (None, "流量"),
+            (Some("JP"), "tokyo"),
+            (Some("HK"), "vless"),
+            (None, "missing"),
+        ] {
+            assert_eq!(
+                super::filtered_node_ids_impl(&nodes, Some(&keys), region, query),
+                filtered_node_ids(&nodes, region, query),
+                "cached filter diverged for region={region:?} query={query:?}"
+            );
         }
     }
 

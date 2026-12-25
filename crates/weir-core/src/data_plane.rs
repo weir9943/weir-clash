@@ -25,6 +25,27 @@ pub struct DataPlaneCollector {
     stop: Arc<AtomicBool>,
 }
 
+/// Section request used by the light snapshot poller. Revisions allow the
+/// supervisor to skip cloning unchanged node/connection tables entirely.
+#[derive(Clone, Copy, Debug)]
+pub struct DataPlaneQuery {
+    pub include_proxies: bool,
+    pub include_connections: bool,
+    pub proxies_since: Option<u64>,
+    pub connections_since: Option<u64>,
+}
+
+impl DataPlaneQuery {
+    pub fn full() -> Self {
+        Self {
+            include_proxies: true,
+            include_connections: true,
+            proxies_since: None,
+            connections_since: None,
+        }
+    }
+}
+
 impl DataPlaneCollector {
     pub fn start(api_port: u16, secret: String, profile_path: String) -> Self {
         let shared = Arc::new(Mutex::new(DataPlaneSnapshot {
@@ -64,10 +85,61 @@ impl DataPlaneCollector {
     }
 
     pub fn snapshot(&self) -> DataPlaneSnapshot {
-        self.shared
+        self.snapshot_for(&DataPlaneQuery::full())
+    }
+
+    /// Clones only the requested heavy sections. Omitted sections are returned
+    /// empty with `*_included = false` while revisions and live rates stay
+    /// current for the light poller.
+    pub fn snapshot_for(&self, query: &DataPlaneQuery) -> DataPlaneSnapshot {
+        let guard = self
+            .shared
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let include_proxies =
+            query.include_proxies && query.proxies_since != Some(guard.nodes_revision);
+        let include_connections =
+            query.include_connections && query.connections_since != Some(guard.connections_rev);
+        DataPlaneSnapshot {
+            traffic_down: guard.traffic_down,
+            traffic_up: guard.traffic_up,
+            connections: if include_connections {
+                guard.connections.clone()
+            } else {
+                Vec::new()
+            },
+            proxies: if include_proxies {
+                guard.proxies.clone()
+            } else {
+                Vec::new()
+            },
+            groups: if include_proxies {
+                guard.groups.clone()
+            } else {
+                Vec::new()
+            },
+            group: if include_proxies {
+                guard.group.clone()
+            } else {
+                String::new()
+            },
+            profile_path: guard.profile_path.clone(),
+            ws_traffic: guard.ws_traffic,
+            ws_connections: guard.ws_connections,
+            nodes_revision: guard.nodes_revision,
+            connections_rev: guard.connections_rev,
+            delay_test: guard.delay_test.clone(),
+            proxies_included: include_proxies,
+            connections_included: include_connections,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_test_state(snapshot: DataPlaneSnapshot) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(snapshot)),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
@@ -131,7 +203,7 @@ fn poll_loop(
             guard.group = group;
             guard.proxies = proxies;
             guard.groups = groups;
-            guard.proxy_rev = guard.proxy_rev.wrapping_add(1);
+            guard.nodes_revision = guard.nodes_revision.wrapping_add(1);
         }
 
         let spent = started.elapsed();
@@ -949,12 +1021,71 @@ pub(crate) fn global_selector_target(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_proxy_state, global_selector_target, parse_proxies, parse_proxies_with_providers,
+        DataPlaneCollector, DataPlaneQuery, collect_proxy_state, global_selector_target,
+        parse_proxies, parse_proxies_with_providers,
     };
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
+    use weir_contract::{ConnectionSnapshot, DataPlaneSnapshot, ProxyNodeSnapshot};
+
+    #[test]
+    fn snapshot_for_omits_unrequested_sections_and_honors_revision_skips() {
+        let mut source = DataPlaneSnapshot {
+            traffic_down: 123.0,
+            nodes_revision: 5,
+            connections_rev: 9,
+            ..DataPlaneSnapshot::default()
+        };
+        source.proxies.push(ProxyNodeSnapshot {
+            name: "Node A".to_string(),
+            ..Default::default()
+        });
+        source.connections.push(ConnectionSnapshot {
+            id: "conn-1".to_string(),
+            ..Default::default()
+        });
+        let collector = DataPlaneCollector::from_test_state(source);
+
+        let light = collector.snapshot_for(&DataPlaneQuery {
+            include_proxies: false,
+            include_connections: false,
+            proxies_since: None,
+            connections_since: None,
+        });
+        assert!(light.proxies.is_empty());
+        assert!(light.connections.is_empty());
+        assert!(!light.proxies_included);
+        assert!(!light.connections_included);
+        assert_eq!(light.nodes_revision, 5);
+        assert_eq!(light.connections_rev, 9);
+        assert_eq!(light.traffic_down, 123.0);
+
+        let skipped = collector.snapshot_for(&DataPlaneQuery {
+            include_proxies: true,
+            include_connections: true,
+            proxies_since: Some(5),
+            connections_since: Some(9),
+        });
+        assert!(skipped.proxies.is_empty());
+        assert!(skipped.connections.is_empty());
+        assert!(!skipped.proxies_included);
+        assert!(!skipped.connections_included);
+
+        let changed = collector.snapshot_for(&DataPlaneQuery {
+            include_proxies: true,
+            include_connections: true,
+            proxies_since: Some(4),
+            connections_since: Some(8),
+        });
+        assert_eq!(changed.proxies.len(), 1);
+        assert_eq!(changed.connections.len(), 1);
+        assert!(changed.proxies_included);
+        assert!(changed.connections_included);
+        assert_eq!(changed.nodes_revision, 5);
+        assert_eq!(changed.connections_rev, 9);
+    }
 
     #[test]
     fn parse_proxies_keeps_every_selector_group_and_skips_builtin_global() {

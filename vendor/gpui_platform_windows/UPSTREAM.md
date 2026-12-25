@@ -1,7 +1,7 @@
 # Upstream notice
 
 Vendored copy of `gpui_platform_windows` 0.3.0 (Apache-2.0, from the GPUI 0.3.0
-release) with three small Weir patches:
+release) with four small Weir patches:
 
 - `src/platform.rs`, `src/events.rs`: the vsync thread parks on a condition
   variable while every window is hidden, minimized or cloaked and is woken by
@@ -9,6 +9,17 @@ release) with three small Weir patches:
   otherwise wakes at every vblank for the whole minimized period, which breaks
   the strict 0 Hz idle state. The first presentable frame still redraws through
   the existing presentability-transition message.
+
+- `src/platform.rs`, `src/window.rs`, `src/events.rs`: on-demand redraw replaces
+  the previous unconditional per-vblank `RedrawWindow(RDW_INVALIDATE)` for
+  visible windows. A shared `redraw_dirty` flag is set by GPUI's platform frame
+  waker (`frame_waker`/`schedule_frame`, covering entity invalidation,
+  animations, radial pulses, update progress and modal/card state), keyboard,
+  mouse, wheel, IME, resize, DPI, activation and visibility transitions; the
+  vsync thread only invalidates presentable windows whose flag is set and
+  records the vsync signal for that frame. Re-entrant paints mark the flag
+  again so deferred frames retry on the next tick. Idle visible windows now
+  stay at 0 Hz and keep the 5 Hz snapshot/2.5 Hz pulse timing intact.
 
 - `src/platform.rs`: the vsync thread no longer calls
   `RedrawWindow(..., RDW_INVALIDATE)` for windows that are not presentable

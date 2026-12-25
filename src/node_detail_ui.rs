@@ -249,15 +249,28 @@ impl WeirApp {
                 .find(|candidate| candidate.name == node.name)
                 .cloned()
                 .unwrap_or_else(|| node.clone());
+            let testing = live_node.testing;
             let (latency, tested) =
                 live_node.latency_state(app.snapshot.jitter as i32, app.test_shift());
-            let latency_str = latency_text(latency, tested);
-            let dot_color = latency_color(latency, tested, p);
-            let latency_text_color = match latency_tier(latency, tested) {
-                LatencyTier::Untested => p.faint,
-                LatencyTier::Good => p.fg,
-                LatencyTier::Elevated => p.muted,
-                LatencyTier::Bad => p.red.opacity(0.92),
+            let latency_str = if testing {
+                weir_text!("测速中…", "Testing…").to_string()
+            } else {
+                latency_text(latency, tested)
+            };
+            let dot_color = if testing {
+                p.muted
+            } else {
+                latency_color(latency, tested, p)
+            };
+            let latency_text_color = if testing {
+                p.muted
+            } else {
+                match latency_tier(latency, tested) {
+                    LatencyTier::Untested => p.faint,
+                    LatencyTier::Good => p.fg,
+                    LatencyTier::Elevated => p.muted,
+                    LatencyTier::Bad => p.red.opacity(0.92),
+                }
             };
             let active = app
                 .groups
@@ -600,6 +613,7 @@ impl WeirApp {
         self.testing_all = false;
         self.testing_generation = None;
         self.test_start_tick = self.snapshot.tick;
+        self.begin_delay_testing(vec![name.clone()], cx);
         self.bridge.send(BridgeCommand::TestDelays(vec![name]));
         cx.notify();
     }
@@ -651,6 +665,7 @@ mod tests {
             timeout: false,
             real: false,
             tested: true,
+            testing: false,
             latency: Some(70),
         }
     }

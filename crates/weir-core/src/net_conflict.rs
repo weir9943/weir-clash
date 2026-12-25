@@ -4,7 +4,14 @@
 //! enumerates active network adapters and classifies names that belong to
 //! other proxy clients so Weir can warn before enabling its own virtual NIC.
 
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use weir_contract::weir_text;
+
+/// Adapter enumeration is a Win32 boundary walk; a short TTL keeps 5 Hz UI and
+/// 1 Hz tray snapshots from re-entering IP Helper while still noticing changes.
+const ADAPTER_SCAN_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdapterInfo {
@@ -288,10 +295,58 @@ pub fn external_tun_conflict_message(names: &[String]) -> String {
     )
 }
 
+#[derive(Clone, Debug, Default)]
+struct ExternalTunCache {
+    fetched_at: Option<Instant>,
+    names: Vec<String>,
+}
+
+impl ExternalTunCache {
+    fn get(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+        refresh: impl FnOnce() -> Result<Vec<String>, String>,
+    ) -> Result<Vec<String>, String> {
+        if let Some(fetched_at) = self.fetched_at
+            && now.saturating_duration_since(fetched_at) < ttl
+        {
+            return Ok(self.names.clone());
+        }
+        let names = refresh()?;
+        self.fetched_at = Some(now);
+        self.names = names.clone();
+        Ok(names)
+    }
+
+    fn invalidate(&mut self) {
+        self.fetched_at = None;
+        self.names.clear();
+    }
+}
+
+fn external_tun_cache() -> &'static Mutex<ExternalTunCache> {
+    static CACHE: OnceLock<Mutex<ExternalTunCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ExternalTunCache::default()))
+}
+
+/// Forces the next scan to hit `GetAdaptersAddresses` immediately.
+pub fn invalidate_external_tun_cache() {
+    let mut cache = external_tun_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.invalidate();
+}
+
 /// Read-only scan for third-party active proxy TUN adapters.
 pub fn scan_external_tun() -> Result<Vec<String>, String> {
-    let adapters = list_active_adapters()?;
-    Ok(external_proxy_adapters(&adapters))
+    let mut cache = external_tun_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.get(Instant::now(), ADAPTER_SCAN_TTL, || {
+        let adapters = list_active_adapters()?;
+        Ok(external_proxy_adapters(&adapters))
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -395,6 +450,52 @@ fn list_active_adapters() -> Result<Vec<AdapterInfo>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_tun_cache_reuses_scan_within_ttl_and_refreshes_after_expiry() {
+        let mut cache = ExternalTunCache::default();
+        let ttl = Duration::from_secs(4);
+        let t0 = Instant::now();
+        let mut scans = 0u32;
+        let first = cache
+            .get(t0, ttl, || {
+                scans += 1;
+                Ok(vec!["Meta".to_string()])
+            })
+            .expect("initial scan");
+        assert_eq!(first, vec!["Meta".to_string()]);
+        let cached = cache
+            .get(t0 + Duration::from_secs(3), ttl, || {
+                panic!("cache hit must not re-enumerate adapters")
+            })
+            .expect("cached scan");
+        assert_eq!(cached, first);
+        let refreshed = cache
+            .get(t0 + Duration::from_secs(5), ttl, || {
+                scans += 1;
+                Ok(vec!["Other".to_string()])
+            })
+            .expect("expired scan");
+        assert_eq!(refreshed, vec!["Other".to_string()]);
+        assert_eq!(scans, 2);
+    }
+
+    #[test]
+    fn external_tun_cache_does_not_cache_errors() {
+        let mut cache = ExternalTunCache::default();
+        let ttl = Duration::from_secs(4);
+        let t0 = Instant::now();
+        let err = cache
+            .get(t0, ttl, || Err("scan failed".to_string()))
+            .expect_err("first scan error");
+        assert_eq!(err, "scan failed");
+        let recovered = cache
+            .get(t0 + Duration::from_millis(100), ttl, || {
+                Ok(vec!["Meta".to_string()])
+            })
+            .expect("retry succeeds");
+        assert_eq!(recovered, vec!["Meta".to_string()]);
+    }
 
     fn adapter(name: &str, description: &str, if_type: u32, up: bool) -> AdapterInfo {
         AdapterInfo {

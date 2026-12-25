@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use weir_contract::DelayTestSnapshot;
 
-/// Upper bound of in-flight delay probes per batch.
-pub const DELAY_TEST_CONCURRENCY: usize = 10;
+/// Upper bound of in-flight delay probes per batch. Kept below the core's
+/// connection/DNS pool burst limit so queued nodes are not timed artificially high.
+pub const DELAY_TEST_CONCURRENCY: usize = 6;
 /// Per-node probe timeout passed to the core delay endpoint.
 pub const DELAY_TEST_NODE_TIMEOUT_MS: u64 = 4_500;
 /// Minimum interval between visible result batches.

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,10 @@ use serde_json::Value;
 use weir_contract::weir_text;
 
 use crate::app::WeirApp;
+
+/// Bounded stdout/stderr queue. Blocking readers apply natural OS pipe
+/// backpressure while the window is hidden instead of growing memory.
+const CONSOLE_OUTPUT_QUEUE: usize = 512;
 
 pub const AUDIT_CHECK_DEFS: [(&str, &str, &str); 4] = [
     (
@@ -1043,7 +1047,7 @@ pub(crate) fn display_args(args: &[String]) -> String {
 fn spawn_reader<R: Read + Send + 'static>(
     reader: R,
     stream: ConsoleStream,
-    tx: Sender<ConsoleMsg>,
+    tx: SyncSender<ConsoleMsg>,
 ) {
     std::thread::Builder::new()
         .name("weir-console-reader".into())
@@ -1080,7 +1084,7 @@ fn spawn_weir(args: &[String]) -> Result<(Arc<Mutex<Child>>, Receiver<ConsoleMsg
         .map_err(|err| format!("{}: {err}", exe.display()))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let (tx, rx) = channel::<ConsoleMsg>();
+    let (tx, rx) = sync_channel::<ConsoleMsg>(CONSOLE_OUTPUT_QUEUE);
     if let Some(out) = stdout {
         spawn_reader(out, ConsoleStream::Stdout, tx.clone());
     }

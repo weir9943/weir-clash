@@ -256,6 +256,7 @@ mod tests {
             timeout: false,
             real: true,
             tested: true,
+            testing: false,
             latency: Some(42),
         };
         let detail = mock_detail(&node);
@@ -449,6 +450,7 @@ mod tests {
                 timeout: false,
                 real: true,
                 tested: false,
+                testing: false,
                 latency: None,
             },
             NodeInfo {
@@ -463,6 +465,7 @@ mod tests {
                 timeout: false,
                 real: true,
                 tested: false,
+                testing: false,
                 latency: None,
             },
         ];

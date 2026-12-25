@@ -45,6 +45,10 @@ struct TrackedWindow {
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
+    /// On-demand redraw flag: GPUI's platform waker, `schedule_frame`, input
+    /// events and size/visibility transitions set this; the vsync thread only
+    /// invalidates windows that actually have pending frame demand.
+    redraw_dirty: Arc<AtomicBool>,
 }
 
 /// Weir patch: park the vsync thread while every window is hidden, minimized
@@ -69,6 +73,12 @@ pub(crate) fn wake_vsync_thread() {
     let mut seq = park.seq.lock().unwrap_or_else(|error| error.into_inner());
     *seq = seq.wrapping_add(1);
     park.cv.notify_all();
+}
+
+/// Requests one on-demand frame from the next vsync tick.
+pub(crate) fn request_redraw(dirty: &Arc<AtomicBool>) {
+    dirty.store(true, Ordering::Release);
+    wake_vsync_thread();
 }
 
 impl TrackedWindow {
@@ -549,7 +559,12 @@ impl WindowsPlatform {
                     };
                     for hwnd in all_windows.read().iter() {
                         let presentable = is_window_presentable(hwnd.as_raw());
-                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
+                        let was_presentable =
+                            hwnd.presentable.swap(presentable, Ordering::Relaxed);
+                        if was_presentable != presentable {
+                            if presentable {
+                                hwnd.redraw_dirty.store(true, Ordering::Release);
+                            }
                             unsafe {
                                 PostMessageW(
                                     Some(hwnd.as_raw()),
@@ -560,27 +575,27 @@ impl WindowsPlatform {
                             }
                             .log_err();
                         }
-                        if let Some(signal_at) = signal_at {
-                            if presentable {
-                                hwnd.frame_signal.record(signal_at, signal_source);
-                            } else {
-                                // Hidden, minimized or cloaked windows may not
-                                // paint until shown, so don't latch a signal.
-                                hwnd.frame_signal.take();
-                            }
+                        if !presentable {
+                            // Hidden, minimized or cloaked windows may not
+                            // paint until shown, so don't latch a signal.
+                            hwnd.frame_signal.take();
+                            continue;
                         }
-                        // Weir patch: never invalidate a hidden/minimized/cloaked
-                        // window from the vsync thread. Invalidating it every
-                        // vblank kept the UI thread waking at ~60 Hz (≈1 % of a
-                        // core) even though no frame could be presented. When
-                        // the window becomes presentable again the transition
-                        // message and the next vsync redraw it normally.
-                        if presentable {
+                        // Weir patch: redraw only when a frame is demanded
+                        // (GPUI invalidation/animations, input, size/DPI or
+                        // visibility transitions). Idle visible windows stay
+                        // parked at 0 Hz instead of waking for every vblank.
+                        if hwnd.redraw_dirty.swap(false, Ordering::AcqRel) {
+                            if let Some(signal_at) = signal_at {
+                                hwnd.frame_signal.record(signal_at, signal_source);
+                            }
                             unsafe {
                                 RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                     .ok()
                                     .log_err();
                             }
+                        } else {
+                            hwnd.frame_signal.take();
                         }
                     }
                 }
@@ -853,6 +868,7 @@ impl Platform for WindowsPlatform {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
             presentable: AtomicBool::new(false),
+            redraw_dirty: window.state.redraw_dirty.clone(),
         });
         wake_vsync_thread();
 

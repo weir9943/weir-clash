@@ -19,6 +19,7 @@ use gpui_kit::*;
 
 use crate::bridge::{BridgeCommand, BridgeEvent, BridgeHandle, spawn_bridge};
 use crate::config::{ConfigIssue, ConfigUiState};
+use crate::live_rates::{RateReadout, TrafficChart};
 use crate::mock::{
     HISTORY_POINTS, MockState, NodeInfo, ProxyMode, Snapshot, TrafficPoint, build_nodes, spawn_mock,
 };
@@ -247,6 +248,16 @@ pub(crate) fn latency_test_allowed(testing_active: bool, has_active_node: bool) 
     !testing_active && has_active_node
 }
 
+/// Heavy snapshot sections required by each page. Nodes are needed by the
+/// overview and node list; the full connection table only by Traffic.
+pub(crate) fn page_data_needs(page: Page) -> (bool, bool) {
+    match page {
+        Page::Overview | Page::Proxies => (true, false),
+        Page::Traffic => (false, true),
+        Page::Settings => (false, false),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Page {
     #[default]
@@ -305,15 +316,16 @@ pub struct WeirApp {
     mode_pending: Option<ModePending>,
     system_proxy_pending: Option<SystemProxyPending>,
     tun_optimistic: Option<bool>,
-    synced_nodes_proxy_rev: u64,
-    synced_groups_proxy_rev: u64,
+    synced_nodes_revision: u64,
+    synced_groups_revision: u64,
     synced_connections_rev: u64,
     synced_traffic_history: bool,
     history_rev: u64,
-    proxies_regions: Vec<(&'static str, usize)>,
+    pub(crate) proxies_regions: Vec<(&'static str, usize)>,
     delay_generation_seen: u64,
     delay_batch_seq_seen: u64,
     delay_results_cache: std::collections::BTreeMap<String, Option<u16>>,
+    delay_testing_names: std::collections::BTreeSet<String>,
     pub(crate) testing_generation: Option<u64>,
     pub(crate) autostart_pending: bool,
     pub(crate) autostart_probe_requested: bool,
@@ -345,6 +357,8 @@ pub struct WeirApp {
     pub(crate) proxies_search: Entity<InputState>,
     pub(crate) traffic_table: Entity<TableState<ConnectionsDelegate>>,
     pub(crate) traffic_filter: Entity<InputState>,
+    pub(crate) rate_readout: Entity<RateReadout>,
+    pub(crate) traffic_chart: Entity<TrafficChart>,
     pub(crate) command_state: Entity<CommandState>,
     pub(crate) config: ConfigUiState,
     pub(crate) runtime_read_only: bool,
@@ -472,6 +486,7 @@ fn node_info_from_proxy(ix: usize, proxy: &ProxyNodeSnapshot, group_name: &str) 
         timeout: false,
         real: true,
         tested: proxy.tested,
+        testing: false,
         latency: proxy.latency_ms,
     }
 }
@@ -501,15 +516,18 @@ fn primary_nodes_from_data(data: &DataPlaneSnapshot) -> (Vec<NodeInfo>, usize) {
 
 fn overlay_delay_results(
     cache: &std::collections::BTreeMap<String, Option<u16>>,
+    testing_names: &std::collections::BTreeSet<String>,
     nodes: &mut [NodeInfo],
 ) {
-    if cache.is_empty() {
-        return;
-    }
     for node in nodes.iter_mut() {
         if let Some(value) = cache.get(&node.name) {
             node.tested = true;
-            node.latency = *value;
+            node.testing = false;
+            node.latency = value.filter(|ms| *ms > 0);
+        } else if testing_names.contains(&node.name) {
+            node.tested = false;
+            node.testing = true;
+            node.latency = None;
         }
     }
 }
@@ -550,6 +568,10 @@ impl WeirApp {
         } else {
             Vec::new()
         };
+        let initial_regions = groups
+            .first()
+            .map(|group| region_breakdown(&group.nodes))
+            .unwrap_or_default();
         let weak_app = cx.weak_entity();
 
         let mut delegate = ProxiesDelegate::new(nodes.clone(), active_node_id, weak_app.clone());
@@ -618,6 +640,8 @@ impl WeirApp {
         });
 
         let traffic_compact = is_compact(window);
+        let rate_readout = cx.new(|_| RateReadout::new(traffic_compact, weak_app.clone()));
+        let traffic_chart = cx.new(|_| TrafficChart::new(traffic_compact));
         let traffic_table = cx.new(|cx| {
             TableState::new(
                 ConnectionsDelegate::new(&initial, weak_app.clone(), traffic_compact),
@@ -771,15 +795,16 @@ impl WeirApp {
             mode_pending: None,
             system_proxy_pending: None,
             tun_optimistic: None,
-            synced_nodes_proxy_rev: 0,
-            synced_groups_proxy_rev: 0,
+            synced_nodes_revision: 0,
+            synced_groups_revision: 0,
             synced_connections_rev: 0,
             synced_traffic_history: false,
             history_rev: 0,
-            proxies_regions: Vec::new(),
+            proxies_regions: initial_regions,
             delay_generation_seen: 0,
             delay_batch_seq_seen: 0,
             delay_results_cache: std::collections::BTreeMap::new(),
+            delay_testing_names: std::collections::BTreeSet::new(),
             testing_generation: None,
             autostart_pending: false,
             autostart_probe_requested: false,
@@ -811,6 +836,8 @@ impl WeirApp {
             proxies_search,
             traffic_table,
             traffic_filter,
+            rate_readout,
+            traffic_chart,
             command_state,
             config: if launch.mock {
                 ConfigUiState::mock(launch.simulate_config_error)
@@ -1043,6 +1070,8 @@ impl WeirApp {
         })
         .detach();
 
+        let (proxies, connections) = page_data_needs(app.page);
+        app.bridge.set_data_needs(proxies, connections);
         focus_handle.focus(window, cx);
         app
     }
@@ -1202,6 +1231,10 @@ impl WeirApp {
                 changed = true;
             }
         });
+        let rate = self.rate_readout.clone();
+        rate.update(cx, |rate, cx| rate.set_compact(compact, cx));
+        let chart = self.traffic_chart.clone();
+        chart.update(cx, |chart, cx| chart.set_compact(compact, cx));
         if changed {
             cx.notify();
         }
@@ -1473,6 +1506,7 @@ impl WeirApp {
                     self.testing_active = false;
                     self.testing_all = false;
                     self.testing_generation = None;
+                    self.clear_delay_testing_flags(cx);
                     self.proxies_list.update(cx, |_list, cx| cx.notify());
                     if !message.trim().is_empty() {
                         self.tun_error = Some(format!(
@@ -1749,12 +1783,35 @@ impl WeirApp {
                 Page::Settings => false,
             };
         }
+        self.sync_live_rate_entities(cx);
         self.sync_radial(cx);
         if config_recovered {
             self.trigger_radial_pulse(RadialPulseKind::Recover, cx);
         }
         if root_notify_needed(shell_changed, page_changed, testing_flags_changed) {
             cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_live_rate_entities(&mut self, cx: &mut Context<Self>) {
+        let (total, _visible) = {
+            let table = self.traffic_table.read(cx);
+            let delegate = table.delegate();
+            (delegate.total_count(), delegate.visible_count())
+        };
+        let down = self.snapshot.traffic_down;
+        let up = self.snapshot.traffic_up;
+        let history_rev = self.history_rev;
+        if self.page == Page::Overview {
+            let rate = self.rate_readout.clone();
+            rate.update(cx, |rate, cx| rate.set_rates(down, up, cx));
+        }
+        if self.page == Page::Traffic {
+            let chart = self.traffic_chart.clone();
+            let history = &self.snapshot.history;
+            chart.update(cx, |chart, cx| {
+                chart.set_live(down, up, total, history_rev, history, cx)
+            });
         }
     }
 
@@ -1785,6 +1842,7 @@ impl WeirApp {
                     timeout: false,
                     real: true,
                     tested: proxy.tested,
+                    testing: false,
                     latency: proxy.latency_ms,
                 });
             }
@@ -1819,6 +1877,7 @@ impl WeirApp {
                     timeout: false,
                     real: true,
                     tested: proxy.tested,
+                    testing: false,
                     latency: proxy.latency_ms,
                 });
             }
@@ -1840,6 +1899,51 @@ impl WeirApp {
         views
     }
 
+    pub(crate) fn begin_delay_testing(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.delay_testing_names = names.into_iter().collect();
+        self.delay_results_cache.clear();
+        self.delay_batch_seq_seen = 0;
+        self.apply_delay_testing_flags(cx);
+    }
+
+    pub(crate) fn clear_delay_testing_flags(&mut self, cx: &mut Context<Self>) {
+        self.delay_testing_names.clear();
+        self.apply_delay_testing_flags(cx);
+    }
+
+    fn apply_delay_testing_flags(&mut self, cx: &mut Context<Self>) {
+        let names = self.delay_testing_names.clone();
+        let apply = |nodes: &mut Vec<NodeInfo>| {
+            for node in nodes.iter_mut() {
+                if names.contains(&node.name) {
+                    node.tested = false;
+                    node.testing = true;
+                    node.latency = None;
+                } else if node.testing {
+                    node.testing = false;
+                }
+            }
+        };
+        apply(&mut self.nodes);
+        for group in &mut self.groups {
+            apply(&mut group.nodes);
+        }
+        let list = self.proxies_list.clone();
+        list.update(cx, |list, cx| {
+            let delegate = list.delegate_mut();
+            for node in delegate.nodes.iter_mut() {
+                if names.contains(&node.name) {
+                    node.tested = false;
+                    node.testing = true;
+                    node.latency = None;
+                } else if node.testing {
+                    node.testing = false;
+                }
+            }
+            cx.notify();
+        });
+    }
+
     fn sync_delay_test_from_snapshot(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(delay) = self
             .supervisor
@@ -1853,6 +1957,9 @@ impl WeirApp {
             self.delay_generation_seen = delay.generation;
             self.delay_batch_seq_seen = 0;
             self.delay_results_cache.clear();
+            if !self.delay_testing_names.is_empty() {
+                self.apply_delay_testing_flags(cx);
+            }
             if self.testing_active && self.testing_generation.is_none() {
                 self.testing_generation = Some(delay.generation);
             }
@@ -1870,7 +1977,7 @@ impl WeirApp {
             self.testing_active = false;
             self.testing_all = false;
             self.testing_generation = None;
-            self.proxies_list.update(cx, |_list, cx| cx.notify());
+            self.clear_delay_testing_flags(cx);
             if was_testing {
                 self.trigger_radial_pulse(RadialPulseKind::SonarSettle, cx);
             }
@@ -1885,13 +1992,16 @@ impl WeirApp {
         cx: &mut Context<Self>,
     ) {
         for (name, value) in results {
-            self.delay_results_cache.insert(name.clone(), *value);
+            self.delay_testing_names.remove(name);
+            self.delay_results_cache
+                .insert(name.clone(), value.filter(|ms| *ms > 0));
         }
         let apply = |nodes: &mut Vec<NodeInfo>| {
             for node in nodes.iter_mut() {
                 if let Some(value) = results.get(&node.name) {
                     node.tested = true;
-                    node.latency = *value;
+                    node.testing = false;
+                    node.latency = value.filter(|ms| *ms > 0);
                 }
             }
         };
@@ -1906,7 +2016,8 @@ impl WeirApp {
                 for node in delegate.nodes.iter_mut() {
                     if let Some(value) = results.get(&node.name) {
                         node.tested = true;
-                        node.latency = *value;
+                        node.testing = false;
+                        node.latency = value.filter(|ms| *ms > 0);
                     }
                 }
                 cx.notify();
@@ -1918,16 +2029,43 @@ impl WeirApp {
         let Some(supervisor) = self.supervisor.take() else {
             return false;
         };
-        let proxy_rev = supervisor.data.proxy_rev;
-        if self.synced_nodes_proxy_rev != proxy_rev {
+        let nodes_revision = supervisor.data.nodes_revision;
+        if supervisor.data.proxies_included && self.synced_nodes_revision != nodes_revision {
             let (mut nodes, active) = primary_nodes_from_data(&supervisor.data);
-            overlay_delay_results(&self.delay_results_cache, &mut nodes);
+            overlay_delay_results(
+                &self.delay_results_cache,
+                &self.delay_testing_names,
+                &mut nodes,
+            );
             self.nodes = nodes;
             self.active_node_id = active;
-            self.synced_nodes_proxy_rev = proxy_rev;
+            let mut views = self.build_group_views(&supervisor.data);
+            for view in &mut views {
+                overlay_delay_results(
+                    &self.delay_results_cache,
+                    &self.delay_testing_names,
+                    &mut view.nodes,
+                );
+            }
+            let previous_name = self
+                .groups
+                .get(self.selected_group)
+                .map(|group| group.name.clone());
+            let next_selected = previous_name
+                .and_then(|name| views.iter().position(|group| group.name == name))
+                .unwrap_or(0)
+                .min(views.len().saturating_sub(1));
+            self.groups = views;
+            self.selected_group = next_selected;
+            self.synced_groups_revision = nodes_revision;
+            self.proxies_regions = self
+                .groups
+                .get(self.selected_group)
+                .map(|group| region_breakdown(&group.nodes))
+                .unwrap_or_default();
+            self.synced_nodes_revision = nodes_revision;
         }
         let fp = overview_fp(
-            &supervisor.data,
             &self.nodes,
             self.active_node_id,
             self.testing_active,
@@ -1942,11 +2080,15 @@ impl WeirApp {
         let Some(supervisor) = self.supervisor.take() else {
             return false;
         };
-        let proxy_rev = supervisor.data.proxy_rev;
-        if self.synced_groups_proxy_rev != proxy_rev {
+        let nodes_revision = supervisor.data.nodes_revision;
+        if supervisor.data.proxies_included && self.synced_groups_revision != nodes_revision {
             let mut views = self.build_group_views(&supervisor.data);
             for view in &mut views {
-                overlay_delay_results(&self.delay_results_cache, &mut view.nodes);
+                overlay_delay_results(
+                    &self.delay_results_cache,
+                    &self.delay_testing_names,
+                    &mut view.nodes,
+                );
             }
             let previous_name = self
                 .groups
@@ -1958,7 +2100,7 @@ impl WeirApp {
                 .min(views.len().saturating_sub(1));
             self.groups = views;
             self.selected_group = next_selected;
-            self.synced_groups_proxy_rev = proxy_rev;
+            self.synced_groups_revision = nodes_revision;
             if let Some(primary) = self.groups.first() {
                 self.nodes = primary.nodes.clone();
                 self.active_node_id = primary.active_node_id;
@@ -1966,13 +2108,7 @@ impl WeirApp {
                 self.nodes.clear();
                 self.active_node_id = 0;
             }
-            self.synced_nodes_proxy_rev = proxy_rev;
-            let selected_nodes = self
-                .groups
-                .get(self.selected_group)
-                .map(|group| group.nodes.as_slice())
-                .unwrap_or(&[]);
-            self.proxies_regions = region_breakdown(selected_nodes);
+            self.synced_nodes_revision = nodes_revision;
             self.push_selected_group_to_delegate(cx);
         }
         let group_summary: Vec<(String, usize)> = self
@@ -1996,7 +2132,7 @@ impl WeirApp {
             return false;
         };
         let connections_rev = supervisor.data.connections_rev;
-        if self.synced_connections_rev != connections_rev {
+        if supervisor.data.connections_included && self.synced_connections_rev != connections_rev {
             self.synced_connections_rev = connections_rev;
             let table = self.traffic_table.clone();
             let connections = &supervisor.data.connections;
@@ -2015,7 +2151,7 @@ impl WeirApp {
             let delegate = table.delegate();
             (delegate.total_count(), delegate.visible_count())
         };
-        let fp = traffic_fp(&supervisor.data, self.history_rev, total, visible);
+        let fp = traffic_fp(total, visible);
         self.supervisor = Some(supervisor);
         self.diff.observe_traffic(fp)
     }
@@ -2063,6 +2199,7 @@ impl WeirApp {
             .get(self.selected_group)
             .map(|group| group.nodes.clone())
             .unwrap_or_default();
+        self.proxies_regions = region_breakdown(&nodes);
         let active = self
             .groups
             .get(self.selected_group)
@@ -2076,10 +2213,8 @@ impl WeirApp {
         let region = self.proxy_region;
         self.proxies_list.update(cx, |list, cx| {
             let delegate = list.delegate_mut();
-            delegate.nodes = nodes;
-            delegate.active_node_id = active;
             delegate.region = region;
-            delegate.apply_filter();
+            delegate.set_nodes(nodes, active);
             cx.notify();
         });
     }
@@ -2110,13 +2245,15 @@ impl WeirApp {
             self.proxies_regions.clear();
             self.selected_group = 0;
             self.snapshot = Snapshot::empty();
-            self.synced_nodes_proxy_rev = 0;
-            self.synced_groups_proxy_rev = 0;
+            self.history_rev = self.history_rev.wrapping_add(1);
+            self.synced_nodes_revision = 0;
+            self.synced_groups_revision = 0;
             self.synced_connections_rev = 0;
             self.synced_traffic_history = false;
             self.delay_generation_seen = 0;
             self.delay_batch_seq_seen = 0;
             self.delay_results_cache.clear();
+            self.delay_testing_names.clear();
             let table = self.traffic_table.clone();
             let snapshot = &self.snapshot;
             table.update(cx, |table, cx| {
@@ -2125,13 +2262,12 @@ impl WeirApp {
             });
             self.proxies_list.update(cx, |list, cx| {
                 let delegate = list.delegate_mut();
-                delegate.nodes.clear();
-                delegate.active_node_id = 0;
                 delegate.region = None;
-                delegate.apply_filter();
+                delegate.set_nodes(Vec::new(), 0);
                 cx.notify();
             });
         }
+        self.sync_live_rate_entities(cx);
         self.sync_radial(cx);
         cx.notify();
     }
@@ -2157,6 +2293,7 @@ impl WeirApp {
 
     fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         self.snapshot = snapshot;
+        self.history_rev = self.history_rev.wrapping_add(1);
         let jitter = self.snapshot.jitter as i32;
 
         if self.page == Page::Proxies {
@@ -2176,6 +2313,7 @@ impl WeirApp {
                 cx.notify();
             });
         }
+        self.sync_live_rate_entities(cx);
         self.sync_radial(cx);
         cx.notify();
     }
@@ -2429,6 +2567,8 @@ impl WeirApp {
         }
         self.page = page;
         self.page_fade_seq = self.page_fade_seq.wrapping_add(1);
+        let (need_proxies, need_connections) = page_data_needs(page);
+        self.bridge.set_data_needs(need_proxies, need_connections);
         match page {
             Page::Proxies => {
                 let jitter = self.snapshot.jitter as i32;
@@ -2444,6 +2584,12 @@ impl WeirApp {
                     self.push_selected_group_to_delegate(cx);
                 } else {
                     let _ = self.sync_proxies_visible(cx);
+                    // Entering the node page must reflect latency/testing state
+                    // that changed while another page was active. On a first
+                    // visit groups are empty until the forced snapshot lands.
+                    if !self.groups.is_empty() {
+                        self.push_selected_group_to_delegate(cx);
+                    }
                 }
                 self.sync_proxy_list_selection(window, cx);
             }
@@ -2468,25 +2614,12 @@ impl WeirApp {
             }
             Page::Overview => {
                 if !self.mock_mode {
-                    let rev = self
-                        .supervisor
-                        .as_ref()
-                        .map(|supervisor| supervisor.data.proxy_rev)
-                        .unwrap_or(0);
-                    if self.synced_nodes_proxy_rev != rev
-                        && let Some(supervisor) = self.supervisor.as_ref()
-                    {
-                        let (mut nodes, active) = primary_nodes_from_data(&supervisor.data);
-                        overlay_delay_results(&self.delay_results_cache, &mut nodes);
-                        self.nodes = nodes;
-                        self.active_node_id = active;
-                        self.synced_nodes_proxy_rev = rev;
-                    }
                     let _ = self.sync_overview_visible();
                 }
             }
             Page::Settings => self.ensure_autostart_probe(cx),
         }
+        self.sync_live_rate_entities(cx);
         self.sync_radial(cx);
         cx.notify();
     }
@@ -2508,6 +2641,7 @@ impl WeirApp {
             self.testing_all = false;
             self.testing_generation = None;
             self.test_start_tick = self.snapshot.tick;
+            self.begin_delay_testing(vec![node.name.clone()], cx);
             self.bridge
                 .send(BridgeCommand::TestDelays(vec![node.name.clone()]));
             self.trigger_radial_pulse(RadialPulseKind::Sonar, cx);

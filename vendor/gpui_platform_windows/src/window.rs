@@ -6,7 +6,10 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once, atomic::AtomicBool},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -58,6 +61,7 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    pub redraw_dirty: Arc<AtomicBool>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -112,6 +116,15 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
     windows_build_number: u32,
+}
+
+impl WindowsWindowInner {
+    /// Marks the window for one on-demand vsync redraw.
+    #[inline]
+    pub(crate) fn mark_redraw(&self) {
+        self.state.redraw_dirty.store(true, Ordering::Release);
+        crate::platform::wake_vsync_thread();
+    }
 }
 
 impl WindowsWindowState {
@@ -174,6 +187,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            redraw_dirty: Arc::new(AtomicBool::new(true)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -991,6 +1005,15 @@ impl PlatformWindow for WindowsWindow {
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.state.callbacks.request_frame.set(Some(callback));
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let dirty = self.state.redraw_dirty.clone();
+        Some(Rc::new(move || crate::platform::request_redraw(&dirty)))
+    }
+
+    fn schedule_frame(&self) {
+        self.mark_redraw();
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {

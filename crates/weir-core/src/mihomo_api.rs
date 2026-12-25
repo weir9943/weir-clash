@@ -458,6 +458,32 @@ pub fn put_proxy(api_port: u16, secret: &str, group: &str, name: &str) -> Result
     }
 }
 
+fn delay_expected_status(test_url: &str) -> u16 {
+    let path = test_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(test_url)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if path.ends_with("/generate_204") || path.ends_with("/204") {
+        204
+    } else {
+        // Custom non-204 probe targets commonly answer 200; never accept an
+        // interception page such as 403/502 for either expectation.
+        200
+    }
+}
+
+fn delay_path(name: &str, test_url: &str, timeout_ms: u64) -> String {
+    format!(
+        "/proxies/{}/delay?timeout={}&url={}&expected={}",
+        percent_encode(name),
+        timeout_ms,
+        percent_encode(test_url),
+        delay_expected_status(test_url)
+    )
+}
+
 pub fn get_delay(
     api_port: u16,
     secret: &str,
@@ -465,12 +491,7 @@ pub fn get_delay(
     test_url: &str,
     timeout_ms: u64,
 ) -> Result<u16, String> {
-    let path = format!(
-        "/proxies/{}/delay?timeout={}&url={}",
-        percent_encode(name),
-        timeout_ms,
-        percent_encode(test_url)
-    );
+    let path = delay_path(name, test_url, timeout_ms);
     let wait = Duration::from_millis(timeout_ms + 900);
     let (status, body) = http_request(api_port, "GET", &path, secret, None, wait)?;
     if status != 200 {
@@ -480,8 +501,9 @@ pub fn get_delay(
     value
         .get("delay")
         .and_then(Value::as_u64)
+        .filter(|delay| *delay > 0)
         .map(|delay| delay.min(u16::MAX as u64) as u16)
-        .ok_or_else(|| "missing delay field".to_string())
+        .ok_or_else(|| "missing or non-positive delay field".to_string())
 }
 
 pub fn get_connections(api_port: u16, secret: &str) -> Result<Value, String> {
@@ -755,6 +777,128 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    fn serve_delay_once(
+        status_line: &'static str,
+        body: String,
+        delay: Duration,
+    ) -> (u16, JoinHandle<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake delay API");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake delay API");
+        let port = listener
+            .local_addr()
+            .expect("fake delay API address")
+            .port();
+        let handle = std::thread::spawn(move || {
+            let mut request_line = String::new();
+            let deadline = Instant::now() + ACCEPT_TIMEOUT;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let mut stream = configure_test_stream(stream).expect("configure mock");
+                        let mut reader = BufReader::new(&mut stream);
+                        let _ = reader.read_line(&mut request_line);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) if line == "\r\n" || line == "\n" => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        drop(reader);
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        let _ = write_test_response(
+                            &mut stream,
+                            status_line,
+                            Some("application/json"),
+                            &body,
+                        );
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(LISTENER_POLL_INTERVAL);
+                    }
+                    Err(_) => break,
+                }
+            }
+            request_line
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn get_delay_uses_expected_204_and_api_delay_not_wall_clock() {
+        let (port, server) = serve_delay_once(
+            "200 OK",
+            r#"{"delay":37}"#.to_string(),
+            Duration::from_millis(120),
+        );
+        let delay = get_delay(
+            port,
+            "test-secret",
+            "node-a",
+            "http://www.gstatic.com/generate_204",
+            1_500,
+        )
+        .expect("delay probe");
+        let request_line = server.join().expect("fake delay API thread");
+        assert_eq!(delay, 37, "must return the core API delay value");
+        assert!(request_line.contains("expected=204"), "{request_line}");
+        assert!(
+            request_line.contains("url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"),
+            "{request_line}"
+        );
+    }
+
+    #[test]
+    fn delay_path_expects_204_for_default_and_200_for_custom_targets() {
+        let default_path = delay_path("node-a", "http://www.gstatic.com/generate_204", 4_500);
+        assert!(default_path.ends_with("&expected=204"), "{default_path}");
+        let custom_path = delay_path("node-a", "https://probe.example/health", 4_500);
+        assert!(custom_path.ends_with("&expected=200"), "{custom_path}");
+        let custom_204 = delay_path("node-a", "https://probe.example/204", 4_500);
+        assert!(custom_204.ends_with("&expected=204"), "{custom_204}");
+    }
+
+    #[test]
+    fn get_delay_rejects_non_204_interception_and_zero_delay() {
+        let (port, server) = serve_once(
+            "504 Gateway Timeout",
+            r#"{"message":"delay test failed: status code error: 403 Forbidden"}"#.to_string(),
+            Duration::ZERO,
+        );
+        let err = get_delay(
+            port,
+            "test-secret",
+            "node-a",
+            "http://www.gstatic.com/generate_204",
+            1_500,
+        )
+        .expect_err("non-204 interception must fail the probe");
+        server.join().expect("fake delay API thread");
+        assert!(err.contains("HTTP 504"), "{err}");
+
+        let (port, server) = serve_once("200 OK", r#"{"delay":0}"#.to_string(), Duration::ZERO);
+        let err = get_delay(
+            port,
+            "test-secret",
+            "node-a",
+            "http://www.gstatic.com/generate_204",
+            1_500,
+        )
+        .expect_err("zero delay must not be treated as a valid latency");
+        server.join().expect("fake delay API thread");
+        assert!(err.contains("non-positive delay"), "{err}");
     }
 
     #[test]

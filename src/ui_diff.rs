@@ -1,9 +1,7 @@
 //! Field-level visibility fingerprints used to gate root page re-renders.
 
-use crate::mock::{NodeInfo, format_rate};
-use weir_contract::{
-    AppWhitelistSnapshot, DataPlaneSnapshot, SubscriptionSnapshot, SupervisorSnapshot,
-};
+use crate::mock::NodeInfo;
+use weir_contract::{AppWhitelistSnapshot, SubscriptionSnapshot, SupervisorSnapshot};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ShellFp {
@@ -124,8 +122,6 @@ pub(crate) fn shell_fp(snapshot: &SupervisorSnapshot) -> ShellFp {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OverviewFp {
-    pub rate_down: String,
-    pub rate_up: String,
     pub active_name: String,
     pub active_protocol: String,
     pub active_group: String,
@@ -136,7 +132,6 @@ pub(crate) struct OverviewFp {
 }
 
 pub(crate) fn overview_fp(
-    data: &DataPlaneSnapshot,
     nodes: &[NodeInfo],
     active_node_id: usize,
     testing_active: bool,
@@ -148,8 +143,6 @@ pub(crate) fn overview_fp(
         .map(|node| node.latency_state(jitter, test_shift))
         .unwrap_or((None, false));
     OverviewFp {
-        rate_down: format_rate(data.traffic_down.max(0.0)),
-        rate_up: format_rate(data.traffic_up.max(0.0)),
         active_name: node.map(|node| node.name.clone()).unwrap_or_default(),
         active_protocol: node.map(|node| node.protocol.clone()).unwrap_or_default(),
         active_group: node.map(|node| node.group.clone()).unwrap_or_default(),
@@ -187,23 +180,12 @@ pub(crate) fn proxies_header_fp(
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TrafficFp {
-    pub rate_down: String,
-    pub rate_up: String,
-    pub history_rev: u64,
     pub total_count: usize,
     pub visible_count: usize,
 }
 
-pub(crate) fn traffic_fp(
-    data: &DataPlaneSnapshot,
-    history_rev: u64,
-    total_count: usize,
-    visible_count: usize,
-) -> TrafficFp {
+pub(crate) fn traffic_fp(total_count: usize, visible_count: usize) -> TrafficFp {
     TrafficFp {
-        rate_down: format_rate(data.traffic_down.max(0.0)),
-        rate_up: format_rate(data.traffic_up.max(0.0)),
-        history_rev,
         total_count,
         visible_count,
     }
@@ -332,6 +314,7 @@ mod tests {
             timeout: false,
             real: true,
             tested: latency.is_some(),
+            testing: false,
             latency,
         }
     }
@@ -345,7 +328,7 @@ mod tests {
         second.revision = 99;
         second.updated_at = "u2".to_string();
         second.data.traffic_down = 4096.0;
-        second.data.proxy_rev = 42;
+        second.data.nodes_revision = 42;
         let mut diff = UiDiff::default();
         assert!(diff.observe_shell(&first));
         assert!(
@@ -367,7 +350,7 @@ mod tests {
         data.traffic_up = 0.0;
         let nodes = vec![node("Tokyo-01", Some(42))];
         let mut diff = UiDiff::default();
-        let first = overview_fp(&data, &nodes, 0, false, 0, 0);
+        let first = overview_fp(&nodes, 0, false, 0, 0);
         assert!(diff.observe_overview(first.clone()));
         let shell_changed = false;
         let page_changed = diff.observe_overview(first);
@@ -376,20 +359,21 @@ mod tests {
 
         // A new tick/revision or connection churn is invisible on Overview.
         data.connections_rev += 7;
-        data.proxy_rev += 3;
-        let page_changed = diff.observe_overview(overview_fp(&data, &nodes, 0, false, 0, 0));
+        data.nodes_revision += 3;
+        let page_changed = diff.observe_overview(overview_fp(&nodes, 0, false, 0, 0));
         assert!(!page_changed);
         assert!(!root_notify_needed(false, page_changed, false));
 
-        // Visible rate changes must notify the overview.
+        // Live traffic rates are rendered by the isolated rate entity, so the
+        // static overview shell must not be rebuilt for rate-only changes.
         data.traffic_down = 3000.0;
-        let page_changed = diff.observe_overview(overview_fp(&data, &nodes, 0, false, 0, 0));
-        assert!(page_changed);
-        assert!(root_notify_needed(false, page_changed, false));
+        let page_changed = diff.observe_overview(overview_fp(&nodes, 0, false, 0, 0));
+        assert!(!page_changed);
+        assert!(!root_notify_needed(false, page_changed, false));
 
         // Latency change on the active node is visible on Overview.
         let slow = vec![node("Tokyo-01", Some(180))];
-        let page_changed = diff.observe_overview(overview_fp(&data, &slow, 0, false, 0, 0));
+        let page_changed = diff.observe_overview(overview_fp(&slow, 0, false, 0, 0));
         assert!(page_changed);
     }
 
@@ -411,19 +395,14 @@ mod tests {
     }
 
     #[test]
-    fn traffic_fingerprint_tracks_history_rates_and_counts() {
-        let data = base_snapshot().data;
+    fn traffic_fingerprint_tracks_counts_and_isolation_keeps_rates_out() {
         let mut diff = UiDiff::default();
-        assert!(diff.observe_traffic(traffic_fp(&data, 0, 0, 0)));
-        assert!(!diff.observe_traffic(traffic_fp(&data, 0, 0, 0)));
-        // Appending a history point or changing counts is visible.
-        assert!(diff.observe_traffic(traffic_fp(&data, 1, 0, 0)));
-        assert!(diff.observe_traffic(traffic_fp(&data, 1, 4, 3)));
-        assert!(!diff.observe_traffic(traffic_fp(&data, 1, 4, 3)));
-        let mut flowing = data.clone();
-        flowing.traffic_up = 2048.0;
-        assert!(diff.observe_traffic(traffic_fp(&flowing, 1, 4, 3)));
+        assert!(diff.observe_traffic(traffic_fp(0, 0)));
+        assert!(!diff.observe_traffic(traffic_fp(0, 0)));
+        // Connection count changes still update the static page counters.
+        assert!(diff.observe_traffic(traffic_fp(4, 3)));
+        assert!(!diff.observe_traffic(traffic_fp(4, 3)));
         diff.invalidate_traffic();
-        assert!(diff.observe_traffic(traffic_fp(&flowing, 1, 4, 3)));
+        assert!(diff.observe_traffic(traffic_fp(4, 3)));
     }
 }

@@ -1,6 +1,7 @@
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,8 @@ use weir_contract::{
 };
 
 pub const BRIDGE_INTERVAL: Duration = Duration::from_millis(200);
+const FAST_COMMAND_QUEUE: usize = 64;
+const SLOW_COMMAND_QUEUE: usize = 16;
 const SNAPSHOT_FAILURE_LIMIT: u32 = 4;
 const SLOW_FAILURE_LIMIT: u32 = 8;
 const RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
@@ -276,6 +279,10 @@ fn read_fresh_control(
 #[derive(Clone, Debug)]
 pub enum BridgeCommand {
     RevalidateConfig,
+    SetDataNeeds {
+        proxies: bool,
+        connections: bool,
+    },
     SetPreferredMixedPort {
         port: Option<u16>,
         request_seq: u64,
@@ -330,6 +337,45 @@ pub enum BridgeCommand {
     UwpClear,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeLane {
+    Fast,
+    Slow,
+}
+
+impl BridgeCommand {
+    fn lane(&self) -> BridgeLane {
+        match self {
+            Self::RevalidateConfig
+            | Self::NodeDetail { .. }
+            | Self::UwpList
+            | Self::UwpExempt { .. }
+            | Self::UwpClear
+            | Self::SubscriptionAdd { .. }
+            | Self::SubscriptionImportYaml { .. }
+            | Self::LocalNodesImport { .. }
+            | Self::SubscriptionSelect(_)
+            | Self::SubscriptionRefresh(_)
+            | Self::SubscriptionDelete(_)
+            | Self::SubscriptionSetAuto { .. }
+            | Self::SetAppWhitelist { .. }
+            | Self::InstallTunService
+            | Self::UninstallTunService
+            | Self::UpdateTunService => BridgeLane::Slow,
+            Self::SetDataNeeds { .. }
+            | Self::SetPreferredMixedPort { .. }
+            | Self::SetMode(_)
+            | Self::SetSystemProxy(_)
+            | Self::SetCoreEnabled(_)
+            | Self::SelectProxy { .. }
+            | Self::TestDelays(_)
+            | Self::CloseConnection(_)
+            | Self::SetTunEnabled(_)
+            | Self::ClearPausedTakeover => BridgeLane::Fast,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum BridgeEvent {
     Snapshot(Box<SupervisorSnapshot>),
@@ -357,13 +403,38 @@ pub enum BridgeEvent {
 
 pub struct BridgeHandle {
     pub rx: Receiver<BridgeEvent>,
-    tx: Sender<BridgeCommand>,
+    fast_tx: SyncSender<BridgeCommand>,
+    slow_tx: SyncSender<BridgeCommand>,
     visible: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl BridgeHandle {
     pub fn send(&self, command: BridgeCommand) {
-        let _ = self.tx.send(command);
+        let lane = command.lane();
+        let result = match lane {
+            BridgeLane::Fast => self.fast_tx.try_send(command),
+            BridgeLane::Slow => self.slow_tx.try_send(command),
+        };
+        match result {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!(
+                    target: "weir::bridge",
+                    ?lane,
+                    "bounded command queue is full; dropping command to keep the UI responsive"
+                );
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Declares which heavy snapshot sections the active page needs. Switching
+    /// to a section resets its revision cursor so the next snapshot includes it.
+    pub fn set_data_needs(&self, proxies: bool, connections: bool) {
+        self.send(BridgeCommand::SetDataNeeds {
+            proxies,
+            connections,
+        });
     }
 
     /// Pauses/resumes the 5 Hz snapshot poller. While hidden the bridge thread parks
@@ -415,9 +486,379 @@ fn wait_until_visible(visible: &Arc<(Mutex<bool>, Condvar)>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DataNeeds {
+    proxies: bool,
+    connections: bool,
+}
+
+struct BridgeSharedState {
+    control: Option<ControlInfo>,
+    ui_token: String,
+}
+
+struct BridgeShared {
+    state: Mutex<BridgeSharedState>,
+    seq: AtomicU64,
+}
+
+impl BridgeShared {
+    fn new(ui_token: String) -> Self {
+        Self {
+            state: Mutex::new(BridgeSharedState {
+                control: None,
+                ui_token,
+            }),
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, BridgeSharedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn publish_control(&self, control: Option<&ControlInfo>) {
+        self.lock_state().control = control.cloned();
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_ui_shared(
+    info: &ControlInfo,
+    shared: &Arc<BridgeShared>,
+    paths: &RuntimePaths,
+    expected_exe: Option<&str>,
+    seq: u64,
+    op: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<RpcResponse, String> {
+    let mut token = shared.lock_state().ui_token.clone();
+    let result = call_ui(
+        info,
+        &mut token,
+        paths,
+        expected_exe,
+        seq,
+        op,
+        params,
+        timeout,
+    );
+    let mut state = shared.lock_state();
+    if state.ui_token != token {
+        state.ui_token = token;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bridge_command(
+    info: &ControlInfo,
+    shared: &Arc<BridgeShared>,
+    paths: &RuntimePaths,
+    expected_exe: Option<&str>,
+    seq: u64,
+    command: BridgeCommand,
+    event_tx: &SyncSender<BridgeEvent>,
+) {
+    let port_request_seq = match &command {
+        BridgeCommand::SetPreferredMixedPort { request_seq, .. } => Some(*request_seq),
+        _ => None,
+    };
+    let (op, params, timeout_ms, report): (&str, serde_json::Value, u64, bool) = match command {
+        BridgeCommand::SetDataNeeds { .. } => return,
+        BridgeCommand::NodeDetail { name, group } => (
+            "node_detail",
+            json!({ "name": name, "group": group }),
+            5_000,
+            false,
+        ),
+        BridgeCommand::UwpList => ("uwp_list", json!({}), 25_000, false),
+        BridgeCommand::UwpExempt {
+            target,
+            all,
+            exempt,
+        } => (
+            "uwp_exempt",
+            json!({ "target": target, "all": all, "exempt": exempt }),
+            180_000,
+            false,
+        ),
+        BridgeCommand::UwpClear => ("uwp_clear", json!({}), 90_000, false),
+        BridgeCommand::RevalidateConfig => ("revalidate_config", json!({}), 6_000, false),
+        BridgeCommand::SetPreferredMixedPort { port, .. } => (
+            "set_preferred_mixed_port",
+            json!({ "port": port }),
+            30_000,
+            false,
+        ),
+        BridgeCommand::SetMode(mode) => ("set_mode", json!({ "mode": mode }), 4_000, true),
+        BridgeCommand::SetSystemProxy(enabled) => (
+            "set_system_proxy",
+            json!({ "enabled": enabled }),
+            10_000,
+            true,
+        ),
+        BridgeCommand::SetCoreEnabled(enabled) => (
+            "set_core_enabled",
+            json!({ "enabled": enabled }),
+            60_000,
+            true,
+        ),
+        BridgeCommand::SelectProxy { group, name } => (
+            "select_proxy",
+            json!({ "group": group, "name": name }),
+            4_000,
+            false,
+        ),
+        BridgeCommand::TestDelays(names) => ("test_delays", json!({ "names": names }), 4_000, true),
+        BridgeCommand::CloseConnection(id) => {
+            ("connection_close", json!({ "id": id }), 3_000, false)
+        }
+        BridgeCommand::SetTunEnabled(enabled) => (
+            "set_tun_enabled",
+            json!({ "enabled": enabled }),
+            60_000,
+            true,
+        ),
+        BridgeCommand::InstallTunService => ("install_tun_service", json!({}), 200_000, true),
+        BridgeCommand::UninstallTunService => ("uninstall_tun_service", json!({}), 200_000, true),
+        BridgeCommand::UpdateTunService => ("update_tun_service", json!({}), 200_000, true),
+        BridgeCommand::ClearPausedTakeover => ("clear_paused_takeover", json!({}), 4_000, false),
+        BridgeCommand::SubscriptionAdd { url, name } => (
+            "subscription_add",
+            json!({ "url": url, "name": name }),
+            8_000,
+            true,
+        ),
+        BridgeCommand::SubscriptionImportYaml { name, yaml } => (
+            "subscription_import_yaml",
+            json!({ "name": name, "yaml": yaml }),
+            30_000,
+            true,
+        ),
+        BridgeCommand::LocalNodesImport { text } => {
+            ("local_nodes_import", json!({ "text": text }), 30_000, true)
+        }
+        BridgeCommand::SubscriptionSelect(id) => {
+            ("subscription_select", json!({ "id": id }), 30_000, true)
+        }
+        BridgeCommand::SubscriptionRefresh(id) => {
+            ("subscription_refresh", json!({ "id": id }), 4_000, false)
+        }
+        BridgeCommand::SubscriptionDelete(id) => {
+            ("subscription_delete", json!({ "id": id }), 30_000, true)
+        }
+        BridgeCommand::SubscriptionSetAuto { id, auto } => (
+            "subscription_set_auto",
+            json!({ "id": id, "auto_update": auto }),
+            4_000,
+            false,
+        ),
+        BridgeCommand::SetAppWhitelist {
+            enabled,
+            target_group,
+            apps,
+        } => {
+            let apps: Vec<serde_json::Value> = apps
+                .into_iter()
+                .map(|(kind, value)| json!({ "kind": kind, "value": value }))
+                .collect();
+            (
+                "app_whitelist_set",
+                json!({
+                    "enabled": enabled,
+                    "target_group": target_group,
+                    "apps": apps,
+                }),
+                30_000,
+                true,
+            )
+        }
+    };
+    let is_data_op = matches!(op, "node_detail" | "uwp_list" | "uwp_exempt" | "uwp_clear");
+    let outcome = call_ui_shared(
+        info,
+        shared,
+        paths,
+        expected_exe,
+        seq,
+        op,
+        params,
+        Duration::from_millis(timeout_ms),
+    );
+    if let Some(request_seq) = port_request_seq {
+        match outcome {
+            Ok(response) if response.ok => {
+                let snapshot = serde_json::from_value::<SupervisorSnapshot>(response.data).ok();
+                let conflict = snapshot
+                    .as_ref()
+                    .and_then(|value| value.mixed_port_conflict);
+                let actual_port = snapshot.as_ref().map(|value| value.mixed_port);
+                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
+                    request_seq,
+                    ok: true,
+                    message: String::new(),
+                    conflict,
+                    actual_port,
+                });
+            }
+            Ok(response) => {
+                let message = response
+                    .error
+                    .map(|error| error.message)
+                    .unwrap_or_else(|| "rejected".to_string());
+                tracing::warn!(
+                    target: "weir::bridge",
+                    op = "set_preferred_mixed_port",
+                    "port command rejected"
+                );
+                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
+                    request_seq,
+                    ok: false,
+                    message,
+                    conflict: None,
+                    actual_port: None,
+                });
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "weir::bridge",
+                    op = "set_preferred_mixed_port",
+                    "port command transport failed"
+                );
+                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
+                    request_seq,
+                    ok: false,
+                    message: weir_contract::weir_text!(
+                        "与后台核心通信失败，请重试",
+                        "Could not reach the background core. Please retry."
+                    )
+                    .to_string(),
+                    conflict: None,
+                    actual_port: None,
+                });
+            }
+        }
+        return;
+    }
+    match outcome {
+        Ok(response) if response.ok => {
+            tracing::info!(target: "weir::bridge", op, "command accepted");
+            if is_data_op {
+                let _ = event_tx.try_send(BridgeEvent::Data {
+                    op,
+                    ok: true,
+                    data: response.data,
+                    message: String::new(),
+                });
+            } else if report {
+                let message = response
+                    .data
+                    .get("resume_warning")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let report_op = if op == "test_delays" {
+                    "test_delays_accepted"
+                } else {
+                    op
+                };
+                let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                    op: report_op,
+                    ok: true,
+                    message,
+                });
+            }
+        }
+        Ok(response) => {
+            let message = response
+                .error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "rejected".to_string());
+            tracing::warn!(target: "weir::bridge", op, %message, "command rejected");
+            if is_data_op {
+                let _ = event_tx.try_send(BridgeEvent::Data {
+                    op,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    message,
+                });
+            } else if report {
+                let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                    op,
+                    ok: false,
+                    message,
+                });
+            }
+        }
+        Err(err) => {
+            tracing::warn!(target: "weir::bridge", op, %err, "command transport failed");
+            if is_data_op {
+                let _ = event_tx.try_send(BridgeEvent::Data {
+                    op,
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    message: weir_contract::weir_text!(
+                        "与后台核心通信失败，请重试",
+                        "Could not reach the background core. Please retry."
+                    )
+                    .to_string(),
+                });
+            } else if report {
+                let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                    op,
+                    ok: false,
+                    message: if op == "set_tun_enabled" {
+                        weir_contract::weir_text!(
+                            "操作超时：请稍后在界面确认虚拟网卡状态",
+                            "Operation timed out. Check the virtual adapter status in the app later."
+                        )
+                        .to_string()
+                    } else {
+                        weir_contract::weir_text!(
+                            "与后台核心通信失败，请重试",
+                            "Could not reach the background core. Please retry."
+                        )
+                        .to_string()
+                    },
+                });
+            }
+        }
+    }
+}
+
+fn snapshot_params(
+    needs: DataNeeds,
+    sent_proxies_rev: Option<u64>,
+    sent_connections_rev: Option<u64>,
+) -> serde_json::Value {
+    let mut params = serde_json::Map::new();
+    params.insert("include_proxies".to_string(), json!(needs.proxies));
+    params.insert("include_connections".to_string(), json!(needs.connections));
+    if needs.proxies
+        && let Some(rev) = sent_proxies_rev
+    {
+        params.insert("proxies_since".to_string(), json!(rev));
+    }
+    if needs.connections
+        && let Some(rev) = sent_connections_rev
+    {
+        params.insert("connections_since".to_string(), json!(rev));
+    }
+    serde_json::Value::Object(params)
+}
+
 pub fn spawn_bridge() -> BridgeHandle {
     let (event_tx, event_rx) = sync_channel::<BridgeEvent>(16);
-    let (cmd_tx, cmd_rx) = channel::<BridgeCommand>();
+    let (cmd_tx, cmd_rx) = sync_channel::<BridgeCommand>(FAST_COMMAND_QUEUE);
+    let (slow_tx, slow_rx) = sync_channel::<BridgeCommand>(SLOW_COMMAND_QUEUE);
     let visible = Arc::new((Mutex::new(true), Condvar::new()));
     let thread_visible = visible.clone();
 
@@ -444,6 +885,42 @@ pub fn spawn_bridge() -> BridgeHandle {
                     return;
                 }
             };
+            let shared = Arc::new(BridgeShared::new(ui_token.clone()));
+            let slow_shared = shared.clone();
+            let slow_paths = paths.clone();
+            let slow_expected = expected_exe.clone();
+            let slow_event_tx = event_tx.clone();
+            std::thread::Builder::new()
+                .name("weir-bridge-slow".into())
+                .spawn(move || {
+                    while let Ok(command) = slow_rx.recv() {
+                        let control = slow_shared.lock_state().control.clone();
+                        let Some(info) = control else {
+                            tracing::warn!(
+                                target: "weir::bridge",
+                                "dropping queued bridge command while supervisor is offline"
+                            );
+                            continue;
+                        };
+                        let seq = slow_shared.next_seq();
+                        run_bridge_command(
+                            &info,
+                            &slow_shared,
+                            &slow_paths,
+                            slow_expected.as_deref(),
+                            seq,
+                            command,
+                            &slow_event_tx,
+                        );
+                    }
+                })
+                .expect("failed to spawn weir slow bridge thread");
+            let mut data_needs = DataNeeds {
+                proxies: true,
+                connections: false,
+            };
+            let mut sent_proxies_rev: Option<u64> = None;
+            let mut sent_connections_rev: Option<u64> = None;
             let mut respawn_backoff = RESPAWN_BACKOFF;
             let ui_version = weir_contract::build_info::DISPLAY_VERSION;
             let install_root = std::env::current_exe()
@@ -467,6 +944,25 @@ pub fn spawn_bridge() -> BridgeHandle {
                 // Commands are fire-and-forget from the UI thread; the next
                 // snapshot reflects the supervisor's authoritative state.
                 while let Ok(command) = cmd_rx.try_recv() {
+                    if matches!(&command, BridgeCommand::SetDataNeeds { .. }) {
+                        let BridgeCommand::SetDataNeeds {
+                            proxies,
+                            connections,
+                        } = command
+                        else {
+                            unreachable!();
+                        };
+                        // Page transitions force one fresh copy of every
+                        // newly needed section so cached UI groups/tables can
+                        // be rebuilt even if the supervisor revision is equal.
+                        sent_proxies_rev = None;
+                        sent_connections_rev = None;
+                        data_needs = DataNeeds {
+                            proxies,
+                            connections,
+                        };
+                        continue;
+                    }
                     let port_request_seq = match &command {
                         BridgeCommand::SetPreferredMixedPort { request_seq, .. } => {
                             Some(*request_seq)
@@ -853,6 +1349,8 @@ pub fn spawn_bridge() -> BridgeHandle {
 
                 if let Some(info) = control.as_ref() {
                     seq = seq.wrapping_add(1);
+                    let snapshot_request =
+                        snapshot_params(data_needs, sent_proxies_rev, sent_connections_rev);
                     match call_ui(
                         info,
                         &mut ui_token,
@@ -860,7 +1358,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                         expected_exe.as_deref(),
                         seq,
                         "snapshot",
-                        json!({}),
+                        snapshot_request,
                         Duration::from_millis(450),
                     ) {
                         Ok(response) if response.ok => {
@@ -888,9 +1386,22 @@ pub fn spawn_bridge() -> BridgeHandle {
                                             );
                                             handshake_notice.clear();
                                         }
-                                        let _ = event_tx.try_send(BridgeEvent::Snapshot(Box::new(
-                                            snapshot,
-                                        )));
+                                        let nodes_revision = snapshot.data.nodes_revision;
+                                        let connections_rev = snapshot.data.connections_rev;
+                                        let proxies_included = snapshot.data.proxies_included;
+                                        let connections_included =
+                                            snapshot.data.connections_included;
+                                        if event_tx
+                                            .try_send(BridgeEvent::Snapshot(Box::new(snapshot)))
+                                            .is_ok()
+                                        {
+                                            if proxies_included {
+                                                sent_proxies_rev = Some(nodes_revision);
+                                            }
+                                            if connections_included {
+                                                sent_connections_rev = Some(connections_rev);
+                                            }
+                                        }
                                     }
                                     crate::runtime::SupervisorHandshake::RestartSupervisor {
                                         supervisor_version,
@@ -920,6 +1431,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                                             std::thread::sleep(Duration::from_millis(80));
                                         }
                                         control = None;
+                                        shared.publish_control(None);
                                         rejected_control = None;
                                         consecutive_failures = 0;
                                         slow_failures = 0;
@@ -947,6 +1459,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                                             "supervisor/disk version mismatch blocks incompatible RPCs"
                                         );
                                         control = None;
+                                        shared.publish_control(None);
                                         rejected_control = None;
                                         next_spawn =
                                             Instant::now() + Duration::from_secs(3600);
@@ -1060,6 +1573,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                     }
                 }
 
+                shared.publish_control(control.as_ref());
                 std::thread::sleep(BRIDGE_INTERVAL);
             }
         })
@@ -1067,7 +1581,8 @@ pub fn spawn_bridge() -> BridgeHandle {
 
     BridgeHandle {
         rx: event_rx,
-        tx: cmd_tx,
+        fast_tx: cmd_tx,
+        slow_tx,
         visible,
     }
 }
@@ -1274,6 +1789,105 @@ mod tests {
             "failed owner verification must discard the control record"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_routes_slow_rpcs_and_keeps_test_delays_off_the_slow_lane() {
+        assert_eq!(
+            BridgeCommand::TestDelays(vec!["node-a".to_string()]).lane(),
+            BridgeLane::Fast,
+            "test_delays only accepts work; probes run in the supervisor worker pool"
+        );
+        assert_eq!(
+            BridgeCommand::SetMode("rule".into()).lane(),
+            BridgeLane::Fast
+        );
+        assert_eq!(
+            BridgeCommand::SetPreferredMixedPort {
+                port: Some(17890),
+                request_seq: 1
+            }
+            .lane(),
+            BridgeLane::Fast
+        );
+        assert_eq!(
+            BridgeCommand::UwpExempt {
+                target: None,
+                all: true,
+                exempt: true
+            }
+            .lane(),
+            BridgeLane::Slow
+        );
+        assert_eq!(
+            BridgeCommand::SubscriptionRefresh("sub-1".into()).lane(),
+            BridgeLane::Slow
+        );
+        assert_eq!(BridgeCommand::InstallTunService.lane(), BridgeLane::Slow);
+        assert_eq!(
+            BridgeCommand::NodeDetail {
+                name: "node-a".into(),
+                group: "PROXY".into()
+            }
+            .lane(),
+            BridgeLane::Slow
+        );
+    }
+
+    #[test]
+    fn snapshot_params_carry_revision_cursors_only_for_needed_sections() {
+        let light = snapshot_params(
+            DataNeeds {
+                proxies: false,
+                connections: false,
+            },
+            Some(3),
+            Some(7),
+        );
+        assert_eq!(light["include_proxies"], json!(false));
+        assert_eq!(light["include_connections"], json!(false));
+        assert!(light.get("proxies_since").is_none());
+        assert!(light.get("connections_since").is_none());
+
+        let proxies = snapshot_params(
+            DataNeeds {
+                proxies: true,
+                connections: false,
+            },
+            Some(3),
+            Some(7),
+        );
+        assert_eq!(proxies["include_proxies"], json!(true));
+        assert_eq!(proxies["proxies_since"], json!(3));
+        assert!(proxies.get("connections_since").is_none());
+
+        let traffic = snapshot_params(
+            DataNeeds {
+                proxies: false,
+                connections: true,
+            },
+            Some(3),
+            Some(7),
+        );
+        assert_eq!(traffic["include_connections"], json!(true));
+        assert_eq!(traffic["connections_since"], json!(7));
+        assert!(traffic.get("proxies_since").is_none());
+    }
+
+    #[test]
+    fn bounded_command_channels_reject_when_full() {
+        let (tx, rx) = sync_channel::<BridgeCommand>(1);
+        tx.try_send(BridgeCommand::TestDelays(vec!["node-a".to_string()]))
+            .expect("first command fits");
+        assert!(matches!(
+            tx.try_send(BridgeCommand::TestDelays(vec!["node-b".to_string()])),
+            Err(TrySendError::Full(_))
+        ));
+        drop(rx);
+        assert!(matches!(
+            tx.try_send(BridgeCommand::SetMode("rule".into())),
+            Err(TrySendError::Disconnected(_))
+        ));
     }
 
     #[test]

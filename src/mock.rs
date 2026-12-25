@@ -66,6 +66,7 @@ pub struct NodeInfo {
     pub timeout: bool,
     pub real: bool,
     pub tested: bool,
+    pub testing: bool,
     pub latency: Option<u16>,
 }
 
@@ -379,6 +380,7 @@ pub fn build_nodes() -> Vec<NodeInfo> {
                 timeout,
                 real: false,
                 tested: true,
+                testing: false,
                 latency: None,
             });
         }

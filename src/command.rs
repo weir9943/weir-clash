@@ -360,18 +360,11 @@ impl WeirApp {
             )],
         });
 
-        let mut node_ids = vec![self.active_node_id];
-        for candidate in [0usize, 72, 136, 194, 264, 318] {
-            if !node_ids.contains(&candidate) {
-                node_ids.push(candidate);
-            }
-        }
         let jitter = self.snapshot.jitter as i32;
         let test_shift = self.test_shift();
-        let node_rows = node_ids
-            .into_iter()
-            .take(6)
-            .filter_map(|id| self.nodes.get(id))
+        let node_rows = self
+            .nodes
+            .iter()
             .map(|node| {
                 let latency = node
                     .latency_ms(jitter, test_shift)

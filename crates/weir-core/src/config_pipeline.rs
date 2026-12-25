@@ -155,6 +155,9 @@ fn apply_base_defaults(base: &mut Map<String, Value>, cfg: &PipelineConfig) {
         "profile".into(),
         json!({ "store-selected": true, "store-fake-ip": true }),
     );
+    // Unified delay removes cold TCP/TLS/QUIC handshake time from latency
+    // probes; user override fields applied later may still turn it off.
+    base.insert("unified-delay".into(), json!(true));
     base.insert("rules".into(), json!(["MATCH,DIRECT"]));
 }
 
@@ -1413,6 +1416,9 @@ pub(crate) fn compose_config(
         // Profile DNS is external input: never let `dns.listen` survive.
         strip_dns_listen(&mut composed);
     }
+    // Keep the RTT measurement default even when a subscription embeds a
+    // conflicting flag; explicit user override fields below still win.
+    composed.insert("unified-delay".into(), json!(true));
     for (key, value) in &doc.legacy {
         if matches!(key.as_str(), "rule-providers" | "proxy-providers") {
             crate::subscription::validate_provider_section_json(key, value)
@@ -1744,11 +1750,37 @@ mod tests {
         assert_eq!(value["bind-address"], "127.0.0.1");
         assert_eq!(value["allow-lan"], false);
         assert_eq!(value["mode"], "rule");
+        assert_eq!(value["unified-delay"], true);
         assert_eq!(value["rules"][0], "MATCH,DIRECT");
         assert_eq!(
             value["secret"],
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn compose_enables_unified_delay_by_default_and_allows_user_override() {
+        let cfg = test_cfg();
+        let empty_doc = override_doc::validate_document(&json!({})).unwrap();
+        let whitelist = app_whitelist::AppWhitelistConfig::default();
+        let composed = compose_config(None, &empty_doc, &whitelist, &cfg).expect("default compose");
+        assert_eq!(composed["unified-delay"], json!(true));
+
+        let profile = json!({ "unified-delay": false, "rules": ["MATCH,DIRECT"] });
+        let profile_map = profile.as_object().expect("profile object");
+        let composed = compose_config(Some(profile_map), &empty_doc, &whitelist, &cfg)
+            .expect("profile compose");
+        assert_eq!(
+            composed["unified-delay"],
+            json!(true),
+            "profile content must not disable unified delay"
+        );
+
+        let override_doc =
+            override_doc::validate_document(&json!({ "unified-delay": false })).unwrap();
+        let composed = compose_config(Some(profile_map), &override_doc, &whitelist, &cfg)
+            .expect("override compose");
+        assert_eq!(composed["unified-delay"], json!(false));
     }
 
     #[test]

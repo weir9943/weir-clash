@@ -2,18 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, SelectionKey, Sizable as _,
-    chart::AreaChart,
-    h_flex,
+    ActiveTheme as _, Icon, IconName, SelectionKey, Sizable as _, h_flex,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
     v_flex,
 };
 use gpui_kit::*;
 
 use crate::app::{WeirApp, is_compact};
-use crate::mock::{ConnectionRow, Snapshot, format_bytes, format_duration, format_rate};
-use crate::theme::{MONO_FAMILY, Palette, palette, tnum};
-use crate::widgets::{caps_label, sans_title, search_input, status_dot};
+use crate::mock::{ConnectionRow, Snapshot, format_bytes, format_duration};
+use crate::theme::{MONO_FAMILY, palette, tnum};
+use crate::widgets::{sans_title, search_input};
 use weir_contract::{ConnectionSnapshot, weir_text};
 
 const SCROLL_LOCK_MS: u64 = 450;
@@ -24,6 +22,9 @@ pub struct ConnectionsDelegate {
     all: Vec<ConnectionRow>,
     visible: Vec<usize>,
     filter: String,
+    filter_query: String,
+    filter_keys: Vec<String>,
+    filter_keys_dirty: bool,
     compact: bool,
     columns: Vec<Column>,
     weak_app: Option<WeakEntity<WeirApp>>,
@@ -47,22 +48,36 @@ fn live_row(snapshot: &ConnectionSnapshot, id: u64) -> ConnectionRow {
     }
 }
 
-fn update_row(row: &mut ConnectionRow, snapshot: &ConnectionSnapshot) {
+fn update_row(row: &mut ConnectionRow, snapshot: &ConnectionSnapshot) -> bool {
+    let mut metadata_changed = false;
     if row.host != snapshot.host {
         row.host.clone_from(&snapshot.host);
+        metadata_changed = true;
     }
     if row.process != snapshot.process {
         row.process.clone_from(&snapshot.process);
+        metadata_changed = true;
     }
     if row.rule != snapshot.rule {
         row.rule.clone_from(&snapshot.rule);
+        metadata_changed = true;
     }
     if row.network != snapshot.network {
         row.network.clone_from(&snapshot.network);
+        metadata_changed = true;
     }
     row.upload = snapshot.upload;
     row.download = snapshot.download;
     row.duration_secs = snapshot.duration_secs;
+    metadata_changed
+}
+
+fn connection_search_key(conn: &ConnectionRow) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        conn.host, conn.process, conn.rule, conn.network
+    )
+    .to_lowercase()
 }
 
 fn row_key_for(conn: &ConnectionRow) -> SelectionKey {
@@ -159,6 +174,9 @@ impl ConnectionsDelegate {
             all: snapshot.connections.clone(),
             visible: Vec::new(),
             filter: String::new(),
+            filter_query: String::new(),
+            filter_keys: Vec::new(),
+            filter_keys_dirty: true,
             compact,
             columns: columns_for(compact),
             weak_app: Some(weak_app),
@@ -190,6 +208,7 @@ impl ConnectionsDelegate {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        self.filter_keys_dirty = true;
         self.apply_filter();
     }
 
@@ -205,6 +224,22 @@ impl ConnectionsDelegate {
     }
 
     fn apply_live_ordered(&mut self, connections: &[ConnectionSnapshot]) {
+        let same_order = self.all.len() == connections.len()
+            && self
+                .all
+                .iter()
+                .zip(connections)
+                .all(|(row, snapshot)| row.conn_id == snapshot.id);
+        if same_order {
+            let mut metadata_changed = false;
+            for (row, snapshot) in self.all.iter_mut().zip(connections) {
+                metadata_changed |= update_row(row, snapshot);
+            }
+            if metadata_changed {
+                self.filter_keys_dirty = true;
+            }
+            return;
+        }
         let mut pool: HashMap<String, ConnectionRow> = self
             .all
             .drain(..)
@@ -222,6 +257,9 @@ impl ConnectionsDelegate {
             }
         }
         self.all = next;
+        // Row order changed, so positional search keys must be rebuilt for the
+        // next filtered query.
+        self.filter_keys_dirty = true;
     }
 
     fn apply_live_frozen(&mut self, connections: &[ConnectionSnapshot]) {
@@ -229,39 +267,50 @@ impl ConnectionsDelegate {
             .iter()
             .map(|snapshot| (snapshot.id.as_str(), snapshot))
             .collect();
+        let mut metadata_changed = false;
         for row in &mut self.all {
             if let Some(snapshot) = incoming.get(row.conn_id.as_str()) {
-                update_row(row, snapshot);
+                metadata_changed |= update_row(row, snapshot);
             }
         }
+        let before = self.all.len();
         self.all
             .retain(|row| incoming.contains_key(row.conn_id.as_str()));
+        if self.all.len() != before {
+            metadata_changed = true;
+        }
         let existing: HashSet<String> = self.all.iter().map(|row| row.conn_id.clone()).collect();
         for snapshot in connections {
             if !existing.contains(snapshot.id.as_str()) {
                 let id = self.next_row_id;
                 self.next_row_id = self.next_row_id.saturating_add(1);
                 self.all.push(live_row(snapshot, id));
+                metadata_changed = true;
             }
         }
+        self.filter_keys_dirty |= metadata_changed;
     }
 
     fn apply_filter(&mut self) {
         let query = self.filter.trim().to_lowercase();
         if query.is_empty() {
             self.visible = (0..self.all.len()).collect();
+            self.filter_query.clear();
             return;
         }
+        if self.filter_keys_dirty
+            || self.filter_query != query
+            || self.filter_keys.len() != self.all.len()
+        {
+            self.filter_keys = self.all.iter().map(connection_search_key).collect();
+            self.filter_query = query.clone();
+            self.filter_keys_dirty = false;
+        }
         self.visible = self
-            .all
+            .filter_keys
             .iter()
             .enumerate()
-            .filter(|(_, conn)| {
-                conn.host.to_lowercase().contains(&query)
-                    || conn.process.to_lowercase().contains(&query)
-                    || conn.rule.to_lowercase().contains(&query)
-                    || conn.network.to_lowercase().contains(&query)
-            })
+            .filter(|(_, key)| key.contains(&query))
             .map(|(ix, _)| ix)
             .collect();
     }
@@ -319,6 +368,9 @@ impl ConnectionsDelegate {
             all: Vec::new(),
             visible: Vec::new(),
             filter: String::new(),
+            filter_query: String::new(),
+            filter_keys: Vec::new(),
+            filter_keys_dirty: true,
             compact: false,
             columns: columns_for(false),
             weak_app: None,
@@ -546,6 +598,9 @@ impl WeirApp {
         let Some(supervisor) = self.supervisor.as_ref() else {
             return;
         };
+        if !supervisor.data.connections_included {
+            return;
+        }
         let table = self.traffic_table.clone();
         let connections = &supervisor.data.connections;
         table.update(cx, |table, cx| {
@@ -554,41 +609,12 @@ impl WeirApp {
         });
     }
 
-    fn metric_block(
-        &self,
-        label: &'static str,
-        value: String,
-        dot: Hsla,
-        p: Palette,
-        compact: bool,
-    ) -> impl IntoElement {
-        v_flex()
-            .gap(px(3.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(status_dot(dot, 5.5))
-                    .child(caps_label(label, p)),
-            )
-            .child(
-                div()
-                    .font_family(crate::theme::SANS_FAMILY)
-                    .font_features(tnum())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(if compact { 22. } else { 26. }))
-                    .text_color(p.fg)
-                    .child(value),
-            )
-    }
-
     pub(crate) fn render_traffic(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(self.dark);
         let compact = is_compact(window);
         let pad_x = if compact { 28. } else { 48. };
         let visible_count = self.traffic_table.read(cx).delegate().visible_count();
         let total_count = self.traffic_table.read(cx).delegate().total_count();
-        let history = self.snapshot.history.clone();
 
         let header = h_flex().w_full().items_end().justify_between().child(
             v_flex()
@@ -608,78 +634,6 @@ impl WeirApp {
                         )),
                 ),
         );
-
-        // Polyline interpolation with a hard >= 0 clamp: a linear segment
-        // between non-negative samples can never dip below the zero axis.
-        let chart = AreaChart::new(history)
-            .id("traffic-rate-chart")
-            .x(|d| d.label.clone())
-            .y(|d| d.down.max(0.0))
-            .stroke(p.fg)
-            .fill(p.fg.opacity(if self.dark { 0.18 } else { 0.11 }))
-            .linear()
-            .name("Down")
-            .y(|d| d.up.max(0.0))
-            .stroke(p.muted)
-            .fill(p.muted.opacity(if self.dark { 0.10 } else { 0.07 }))
-            .linear()
-            .name("Up")
-            .x_axis(false)
-            .grid(false)
-            .y_axis(false)
-            .appear(false)
-            .tick_margin(1);
-
-        let chart_card = v_flex()
-            .w_full()
-            .h(px(if compact { 152. } else { 176. }))
-            .flex_shrink_0()
-            .mt(if compact { px(10.) } else { px(14.) })
-            .px(px(18.))
-            .pt(px(12.))
-            .pb(px(8.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .rounded(px(16.))
-            .gap(px(4.))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .items_start()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .items_start()
-                            .gap(px(30.))
-                            .child(self.metric_block(
-                                weir_text!("下载", "Download"),
-                                format_rate(self.snapshot.traffic_down),
-                                p.fg,
-                                p,
-                                compact,
-                            ))
-                            .child(self.metric_block(
-                                weir_text!("上传", "Upload"),
-                                format_rate(self.snapshot.traffic_up),
-                                p.muted,
-                                p,
-                                compact,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .pt(px(2.))
-                            .text_size(px(10.5))
-                            .text_color(p.muted)
-                            .child(format!(
-                                weir_text!("{} 条连接", "{} connections"),
-                                total_count
-                            )),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().w_full().child(chart));
 
         let filter_row = h_flex()
             .w_full()
@@ -756,7 +710,7 @@ impl WeirApp {
             .pt(px(if compact { 12. } else { 20. }))
             .pb(px(if compact { 8. } else { 12. }))
             .child(header)
-            .child(chart_card)
+            .child(self.traffic_chart.clone())
             .child(filter_row)
             .child(table_card)
             .into_any_element()
@@ -794,6 +748,20 @@ mod tests {
         assert_eq!(full.len(), 8);
         assert!(full.iter().any(|column| column.key.as_ref() == "process"));
         assert!(full.iter().any(|column| column.key.as_ref() == "network"));
+    }
+
+    #[test]
+    fn filter_cache_tracks_order_and_metadata_changes() {
+        let mut delegate =
+            ConnectionsDelegate::new_for_test(vec![snapshot("a", 1), snapshot("b", 2)]);
+        delegate.set_filter("example".to_string());
+        assert_eq!(delegate.visible_count(), 2);
+        delegate.apply_live(&[snapshot("b", 20), snapshot("a", 10)]);
+        assert_eq!(delegate.visible_count(), 2);
+        let mut changed = snapshot("a", 10);
+        changed.host = "elsewhere.test".to_string();
+        delegate.apply_live(&[changed, snapshot("b", 20)]);
+        assert_eq!(delegate.visible_count(), 1);
     }
 
     #[test]
