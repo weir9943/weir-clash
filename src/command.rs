@@ -21,6 +21,24 @@ pub(crate) fn command_list_max_height(viewport_height: f32) -> f32 {
     (viewport_height - 220.0).clamp(180.0, 560.0)
 }
 
+pub(crate) fn command_nodes_caption(node_count: usize, group_count: Option<usize>) -> String {
+    match group_count {
+        Some(groups) => format!(
+            weir_text!("{} 个节点 · {} 个分组", "{} nodes · {} groups"),
+            node_count, groups
+        ),
+        None => format!(weir_text!("{} 个节点", "{} nodes"), node_count),
+    }
+}
+
+pub(crate) fn command_escape_hint(query_present: bool) -> &'static str {
+    if query_present {
+        weir_text!("清空", "Clear")
+    } else {
+        weir_text!("关闭", "Close")
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum CommandTarget {
     Navigate(Page),
@@ -158,11 +176,7 @@ impl WeirApp {
                 ),
                 command_row(
                     weir_text!("节点", "Nodes"),
-                    format!(
-                        weir_text!("{} 个节点 · {} 个分组", "{} nodes · {} groups"),
-                        self.groups.iter().map(|g| g.nodes.len()).sum::<usize>(),
-                        self.groups.len()
-                    ),
+                    self.palette_nodes_caption(),
                     vec![
                         "nodes",
                         "servers",
@@ -472,8 +486,9 @@ impl WeirApp {
                                         ),
                                     ))
                             })
-                            .footer(|_, _, cx| {
+                            .footer(|state, _, cx| {
                                 let p = palette(cx.theme().is_dark());
+                                let esc_label = command_escape_hint(!state.query(cx).is_empty());
                                 h_flex()
                                     .w_full()
                                     .items_center()
@@ -496,11 +511,7 @@ impl WeirApp {
                                                 weir_text!("确认", "Confirm"),
                                                 p,
                                             ))
-                                            .child(footer_hint(
-                                                "Esc",
-                                                weir_text!("关闭", "Close"),
-                                                p,
-                                            )),
+                                            .child(footer_hint("Esc", esc_label, p)),
                                     )
                                     .child(
                                         div()
@@ -721,7 +732,10 @@ fn footer_hint(
 
 #[cfg(test)]
 mod tests {
-    use super::{command_list_max_height, system_proxy_command_state, tun_command_state};
+    use super::{
+        command_escape_hint, command_list_max_height, command_nodes_caption,
+        system_proxy_command_state, tun_command_state,
+    };
     use crate::app::TakeoverMemory;
     use weir_contract::weir_text;
 
@@ -739,6 +753,23 @@ mod tests {
                 "viewport {viewport}: list {list} leaves no room for chrome"
             );
         }
+    }
+
+    #[test]
+    fn command_palette_copy_tracks_escape_and_unique_node_counts() {
+        assert_eq!(command_escape_hint(false), weir_text!("关闭", "Close"));
+        assert_eq!(command_escape_hint(true), weir_text!("清空", "Clear"));
+        assert_eq!(
+            command_nodes_caption(150, Some(2)),
+            format!(
+                weir_text!("{} 个节点 · {} 个分组", "{} nodes · {} groups"),
+                150, 2
+            )
+        );
+        assert_eq!(
+            command_nodes_caption(150, None),
+            format!(weir_text!("{} 个节点", "{} nodes"), 150)
+        );
     }
 
     #[test]

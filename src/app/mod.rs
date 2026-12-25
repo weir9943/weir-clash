@@ -392,6 +392,7 @@ pub struct WeirApp {
     pub(crate) feedback_status: Option<String>,
     pub(crate) onboarding_url_input: Entity<InputState>,
     pub(crate) subscription_url_input: Entity<InputState>,
+    pub(crate) subscription_sheet_open: bool,
     pub(crate) mixed_port_input: Entity<InputState>,
     pub(crate) whitelist_path_input: Entity<InputState>,
     pub(crate) pending_import: Option<crate::local_import::PendingImport>,
@@ -419,6 +420,10 @@ pub struct WeirApp {
 pub(crate) fn is_compact(window: &Window) -> bool {
     let viewport = window.viewport_size();
     viewport.width < px(960.) || viewport.height < px(700.)
+}
+
+pub(crate) fn mixed_port_placeholder() -> &'static str {
+    weir_text!("如 17890", "e.g. 17890")
 }
 
 /// Builds a gentle, read-only coexistence reminder for external proxies or
@@ -628,10 +633,8 @@ impl WeirApp {
                 "App name, .exe or folder path…"
             ))
         });
-        let mixed_port_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(weir_text!("固定端口，如 54134", "Fixed port, e.g. 54134"))
-        });
+        let mixed_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(mixed_port_placeholder()));
         let uwp_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(weir_text!(
                 "搜索 UWP 应用名、包族或 SID…",
@@ -875,6 +878,7 @@ impl WeirApp {
             feedback_status: None,
             onboarding_url_input,
             subscription_url_input,
+            subscription_sheet_open: false,
             mixed_port_input,
             whitelist_path_input,
             pending_import: None,
@@ -1199,6 +1203,16 @@ impl WeirApp {
         self.external_notice = None;
         self.version_notice = None;
         cx.notify();
+    }
+
+    pub(crate) fn palette_nodes_caption(&self) -> String {
+        let node_count = self.nodes.len();
+        let groups_fresh = self
+            .supervisor
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.data.nodes_revision == self.synced_groups_revision);
+        let group_count = (groups_fresh && !self.groups.is_empty()).then_some(self.groups.len());
+        crate::command::command_nodes_caption(node_count, group_count)
     }
 
     pub(crate) fn test_shift(&self) -> i32 {
@@ -2282,6 +2296,7 @@ impl WeirApp {
             || self.core_pending
             || self.takeover_notice.is_some()
             || self.tun_error.is_some()
+            || self.tun_notice.is_some()
             || self.external_notice.is_some()
             || self.version_notice.is_some()
     }

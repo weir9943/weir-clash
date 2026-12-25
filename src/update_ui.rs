@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, button::Button,
@@ -23,7 +24,49 @@ const CARD_BOTTOM: f32 = 78.;
 const CARD_BOTTOM_COMPACT: f32 = 68.;
 const CARD_RIGHT: f32 = 24.;
 const CARD_RIGHT_COMPACT: f32 = 16.;
-const BOTTOM_CAPSULE_CLEARANCE: f32 = 48.;
+const UPDATE_CARD_RESERVE: f32 = 112.;
+const UPDATE_CARD_RESERVE_DOWNLOADING: f32 = 126.;
+const UPDATE_CARD_OVERVIEW_MIN_HEIGHT: f32 = 740.;
+
+pub(crate) fn update_card_reserve_height(card: &UpdateCardState) -> f32 {
+    match card {
+        UpdateCardState::Hidden => 0.,
+        UpdateCardState::Downloading { .. } => UPDATE_CARD_RESERVE_DOWNLOADING,
+        _ => UPDATE_CARD_RESERVE,
+    }
+}
+
+/// Passive and active update cards yield to bottom capsules and never overlap
+/// the overview controls. Short windows defer the floating card until there
+/// is enough room for the reserved band.
+pub(crate) fn update_card_should_float(
+    card: &UpdateCardState,
+    hidden: bool,
+    capsule_present: bool,
+    overview_page: bool,
+    viewport_height: f32,
+) -> bool {
+    if hidden || matches!(card, UpdateCardState::Hidden) || capsule_present {
+        return false;
+    }
+    if overview_page {
+        let extra = update_card_reserve_height(card) - UPDATE_CARD_RESERVE;
+        if viewport_height < UPDATE_CARD_OVERVIEW_MIN_HEIGHT + extra {
+            return false;
+        }
+    }
+    true
+}
+
+fn update_card_animation_key(card: &UpdateCardState) -> usize {
+    match card {
+        UpdateCardState::Hidden => 0,
+        UpdateCardState::WhatsNew { .. } => 1,
+        UpdateCardState::Available { .. } => 2,
+        UpdateCardState::Downloading { .. } => 3,
+        UpdateCardState::Ready { .. } => 4,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) enum UpdateCardState {
@@ -1026,10 +1069,28 @@ impl WeirApp {
         }
     }
 
+    pub(crate) fn floating_update_card_allowed(
+        &self,
+        capsule_present: bool,
+        overview_page: bool,
+        viewport_height: f32,
+    ) -> bool {
+        update_card_should_float(
+            &self.update_ui.card,
+            self.update_ui.hidden,
+            capsule_present,
+            overview_page,
+            viewport_height,
+        )
+    }
+
+    pub(crate) fn floating_update_card_reserve(&self) -> f32 {
+        update_card_reserve_height(&self.update_ui.card)
+    }
+
     pub(crate) fn render_update_card(
         &self,
         compact: bool,
-        capsule_present: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.update_ui.card_is_visible() {
@@ -1357,6 +1418,12 @@ impl WeirApp {
                     )
             }
         };
+        let base_bottom = if compact {
+            CARD_BOTTOM_COMPACT
+        } else {
+            CARD_BOTTOM
+        };
+        let animation_key = update_card_animation_key(&self.update_ui.card);
         Some(
             div()
                 .id("update-floating-card")
@@ -1366,15 +1433,7 @@ impl WeirApp {
                 } else {
                     CARD_RIGHT
                 }))
-                .bottom(px((if compact {
-                    CARD_BOTTOM_COMPACT
-                } else {
-                    CARD_BOTTOM
-                }) + if capsule_present {
-                    BOTTOM_CAPSULE_CLEARANCE
-                } else {
-                    0.
-                }))
+                .bottom(px(base_bottom))
                 .w(px(width))
                 .rounded(px(14.))
                 .border_1()
@@ -1382,6 +1441,15 @@ impl WeirApp {
                 .bg(p.bg)
                 .p(px(14.))
                 .child(card)
+                .with_animation(
+                    ("weir-update-card", animation_key),
+                    Animation::new(Duration::from_millis(180))
+                        .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                    move |this, delta| {
+                        this.opacity(0.55 + 0.45 * delta)
+                            .bottom(px(base_bottom - 6. * (1. - delta)))
+                    },
+                )
                 .into_any_element(),
         )
     }
@@ -1498,7 +1566,10 @@ impl WeirApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpdateCardState, UpdateModalKind, UpdateUiState, download_status_line};
+    use super::{
+        UpdateCardState, UpdateModalKind, UpdateUiState, download_status_line,
+        update_card_reserve_height, update_card_should_float,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1636,6 +1707,77 @@ mod tests {
             "a different running version never shows stale What's New notes"
         );
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn update_card_yields_to_bottom_capsule_and_keeps_overview_clear() {
+        let passive = UpdateCardState::WhatsNew {
+            version: "0.3.2-dev-35".into(),
+            notes: notes(),
+        };
+        let available = UpdateCardState::Available {
+            version: "0.3.3-dev-36".into(),
+            notes: notes(),
+        };
+        let ready = UpdateCardState::Ready {
+            version: "0.3.3-dev-36".into(),
+            notes: notes(),
+        };
+        let downloading = UpdateCardState::Downloading {
+            version: "0.3.3-dev-36".into(),
+            downloaded: 0,
+            total: 0,
+            verifying: false,
+        };
+        for card in [&passive, &available, &ready] {
+            assert!(update_card_should_float(card, false, false, true, 740.));
+            assert!(!update_card_should_float(card, false, true, true, 740.));
+            assert!(!update_card_should_float(card, false, false, true, 739.));
+            assert!(!update_card_should_float(card, true, false, true, 740.));
+            assert_eq!(update_card_reserve_height(card), 112.);
+            assert!(update_card_should_float(card, false, false, true, 999.));
+        }
+        assert_eq!(update_card_reserve_height(&downloading), 126.);
+        assert!(!update_card_should_float(
+            &downloading,
+            false,
+            false,
+            true,
+            740.
+        ));
+        assert!(update_card_should_float(
+            &downloading,
+            false,
+            false,
+            true,
+            760.
+        ));
+        assert!(update_card_should_float(
+            &downloading,
+            false,
+            false,
+            false,
+            640.
+        ));
+        assert!(!update_card_should_float(
+            &downloading,
+            false,
+            true,
+            false,
+            760.
+        ));
+        assert_eq!(
+            update_card_reserve_height(&UpdateCardState::Hidden),
+            0.,
+            "hidden cards never reserve layout space"
+        );
+        assert!(!update_card_should_float(
+            &UpdateCardState::Hidden,
+            false,
+            false,
+            false,
+            740.
+        ));
     }
 
     #[test]

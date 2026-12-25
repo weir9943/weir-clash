@@ -72,21 +72,28 @@ impl WeirApp {
         self.send_whitelist(next, cx);
     }
 
-    pub(crate) fn add_whitelist_entry(&mut self, kind: &str, value: &str, cx: &mut Context<Self>) {
+    pub(crate) fn add_whitelist_entry(
+        &mut self,
+        kind: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if value.trim().is_empty() {
-            return;
+            return false;
         }
         let mut next = self.current_whitelist();
         let entry = AppWhitelistEntry {
             kind: kind.to_string(),
             value: value.trim().to_string(),
         };
-        if !next.apps.iter().any(|existing| {
+        if next.apps.iter().any(|existing| {
             existing.kind == entry.kind && existing.value.eq_ignore_ascii_case(&entry.value)
         }) {
-            next.apps.push(entry);
-            self.send_whitelist(next, cx);
+            return false;
         }
+        next.apps.push(entry);
+        self.send_whitelist(next, cx);
+        true
     }
 
     pub(crate) fn remove_whitelist_entry(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -100,6 +107,7 @@ impl WeirApp {
     pub(crate) fn add_whitelist_from_input(
         &mut self,
         source: Entity<InputState>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let raw = source.read(cx).value().trim().to_string();
@@ -108,7 +116,9 @@ impl WeirApp {
         }
         let looks_like_path = raw.contains('\\') || raw.contains('/') || raw.contains(':');
         let kind = if looks_like_path { "path" } else { "name" };
-        self.add_whitelist_entry(kind, &raw, cx);
+        if self.add_whitelist_entry(kind, &raw, cx) {
+            source.update(cx, |input, cx| input.set_value("", window, cx));
+        }
     }
 
     pub(crate) fn apply_whitelist_exe_path(
@@ -410,10 +420,10 @@ impl WeirApp {
                                         .px(px(10.))
                                         .rounded(px(8.))
                                         .label(weir_text!("添加", "Add"))
-                                        .on_click(move |_, _window, cx| {
+                                        .on_click(move |_, window, cx| {
                                             let input = input_for_click.clone();
                                             let _ = weak_input.update(cx, |app, cx| {
-                                                app.add_whitelist_from_input(input, cx);
+                                                app.add_whitelist_from_input(input, window, cx);
                                             });
                                         }),
                                 ),

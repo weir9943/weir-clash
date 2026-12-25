@@ -3,7 +3,7 @@
 //! sends ids/URLs and renders snapshot state.
 
 use gpui_kit::component::{
-    Disableable as _, IconName, Placement, Sizable as _, WindowExt as _,
+    Disableable as _, Icon, IconName, Placement, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -31,6 +31,31 @@ pub(crate) enum LocalYamlReadError {
     Unreadable,
     TooLarge,
     InvalidUtf8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubscriptionSheetFeedback {
+    pub is_error: bool,
+    pub message: String,
+}
+
+pub(crate) fn subscription_sheet_feedback(
+    error: Option<&str>,
+    notice: Option<&str>,
+) -> Option<SubscriptionSheetFeedback> {
+    if let Some(message) = error.map(str::trim).filter(|message| !message.is_empty()) {
+        return Some(SubscriptionSheetFeedback {
+            is_error: true,
+            message: message.to_string(),
+        });
+    }
+    notice
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(|message| SubscriptionSheetFeedback {
+            is_error: false,
+            message: message.to_string(),
+        })
 }
 
 pub(crate) fn read_local_yaml_file(path: &std::path::Path) -> Result<String, LocalYamlReadError> {
@@ -474,7 +499,20 @@ impl WeirApp {
             .into_any_element()
     }
 
+    pub(crate) fn close_subscription_sheet_feedback(&mut self, cx: &mut Context<Self>) {
+        if !self.subscription_sheet_open {
+            return;
+        }
+        self.subscription_sheet_open = false;
+        self.tun_error = None;
+        self.tun_notice = None;
+        cx.notify();
+    }
+
     pub(crate) fn open_subscription_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.subscription_sheet_open = true;
+        self.tun_error = None;
+        self.tun_notice = None;
         let weak = cx.weak_entity();
         window.open_sheet_at(Placement::Right, cx, move |sheet, _window, cx| {
             let Some(entity) = weak.upgrade() else {
@@ -484,8 +522,11 @@ impl WeirApp {
             let p = palette(app.dark);
             let subs = app.subscription_snapshot();
             let input = app.subscription_url_input.clone();
+            let feedback = subscription_sheet_feedback(app.tun_error.as_deref(), app.tun_notice.as_deref())
+                .map(|feedback| subscription_feedback_banner(feedback, p));
             let weak_add = weak.clone();
             let weak_pick = weak.clone();
+            let weak_close = weak.clone();
             let input_for_click = input.clone();
             let busy = subs.busy;
 
@@ -603,6 +644,11 @@ impl WeirApp {
                     24.,
                     p.fg,
                 ))
+                .on_close(move |_, _, cx| {
+                    let _ = weak_close.update(cx, |app, cx| {
+                        app.close_subscription_sheet_feedback(cx);
+                    });
+                })
                 .child(
                     v_flex()
                         .id("sub-sheet-scroll")
@@ -611,6 +657,7 @@ impl WeirApp {
                         .pt(px(2.))
                         .overflow_y_scrollbar()
                         .child(header)
+                        .when_some(feedback, |this, feedback| this.child(feedback))
                         .child(
                             div()
                                 .w_full()
@@ -622,6 +669,43 @@ impl WeirApp {
                 )
         });
     }
+}
+
+fn subscription_feedback_banner(feedback: SubscriptionSheetFeedback, p: Palette) -> AnyElement {
+    let accent = if feedback.is_error { p.red } else { p.green };
+    h_flex()
+        .id("sub-sheet-feedback")
+        .w_full()
+        .items_start()
+        .gap(px(8.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(accent.opacity(0.35))
+        .bg(p.surface)
+        .child(
+            div()
+                .flex_shrink_0()
+                .pt(px(1.))
+                .text_size(px(14.))
+                .text_color(accent)
+                .child(Icon::new(if feedback.is_error {
+                    IconName::TriangleAlert
+                } else {
+                    IconName::Check
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(p.fg)
+                .child(feedback.message),
+        )
+        .into_any_element()
 }
 
 fn subscription_entry_card(
@@ -835,7 +919,7 @@ fn subscription_entry_card(
 mod tests {
     use super::{
         LOCAL_YAML_MAX_BYTES, LocalFileImport, LocalYamlReadError, read_local_yaml_file,
-        route_local_file_import, subscription_onboarding_needed,
+        route_local_file_import, subscription_onboarding_needed, subscription_sheet_feedback,
     };
     use weir_contract::weir_text;
 
@@ -850,6 +934,23 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn subscription_sheet_inline_feedback_prefers_errors_and_ignores_blank() {
+        assert_eq!(subscription_sheet_feedback(None, None), None);
+        assert_eq!(subscription_sheet_feedback(Some("  "), Some("\t")), None);
+        let error = subscription_sheet_feedback(
+            Some("invalid profile input"),
+            Some("importing local profile"),
+        )
+        .expect("error feedback");
+        assert!(error.is_error);
+        assert!(error.message.starts_with("invalid profile"));
+        let notice = subscription_sheet_feedback(None, Some("local profile imported"))
+            .expect("notice feedback");
+        assert!(!notice.is_error);
+        assert_eq!(notice.message, "local profile imported");
     }
 
     #[test]

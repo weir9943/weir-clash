@@ -638,7 +638,7 @@ impl WeirApp {
             .items_center()
             .gap(px(6.))
             .child(
-                div().w(px(if compact { 84. } else { 100. })).child(
+                div().w(px(if compact { 92. } else { 108. })).child(
                     Input::new(&input)
                         .w_full()
                         .h(px(28.))
@@ -667,9 +667,9 @@ impl WeirApp {
                     .px(px(8.))
                     .rounded(px(8.))
                     .label(weir_text!("默认", "Default"))
-                    .on_click(move |_, _window, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = weak_reset.update(cx, |app, cx| {
-                            app.reset_preferred_mixed_port(cx);
+                            app.reset_preferred_mixed_port(window, cx);
                         });
                     }),
             );

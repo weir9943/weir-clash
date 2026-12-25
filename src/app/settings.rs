@@ -342,7 +342,13 @@ impl WeirApp {
         }
     }
 
-    pub(crate) fn reset_preferred_mixed_port(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reset_preferred_mixed_port(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mixed_port_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.send_preferred_mixed_port(None, cx);
     }
 

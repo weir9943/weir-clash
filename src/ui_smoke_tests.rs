@@ -11,8 +11,8 @@ mod tests {
 
     use crate::app::sync_prefs_from_settings;
     use crate::app::{
-        Page, SettingsState, SubscriptionNoticeAction, parse_preferred_port_input,
-        subscription_notice_action,
+        Page, SettingsState, SubscriptionNoticeAction, mixed_port_placeholder,
+        parse_preferred_port_input, subscription_notice_action,
     };
     use crate::command::{command_list_max_height, system_proxy_command_state, tun_command_state};
     use crate::config::{
@@ -635,6 +635,10 @@ mod tests {
 
     #[test]
     fn smoke_13_preferred_mixed_port_parser_accepts_fixed_and_auto_only() {
+        assert_eq!(
+            mixed_port_placeholder(),
+            weir_text!("如 17890", "e.g. 17890")
+        );
         assert_eq!(parse_preferred_port_input("54134").unwrap(), Some(54134));
         assert_eq!(parse_preferred_port_input(" 17890 ").unwrap(), Some(17890));
         assert_eq!(parse_preferred_port_input("").unwrap(), None);

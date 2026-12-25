@@ -342,6 +342,22 @@ impl Render for WeirApp {
         }
         let p = palette(self.dark);
         let compact = is_compact(window);
+        let capsule = self
+            .render_import_capsule(compact, cx)
+            .or_else(|| self.render_config_capsule(compact, cx))
+            .or_else(|| self.render_tun_capsule(compact, cx))
+            .or_else(|| self.render_update_capsule(compact, cx));
+        let capsule_present = capsule.is_some();
+        let float_update_card = self.floating_update_card_allowed(
+            capsule_present,
+            self.page == Page::Overview,
+            window.viewport_size().height.as_f32(),
+        );
+        let update_card_reserve = if float_update_card {
+            self.floating_update_card_reserve()
+        } else {
+            0.
+        };
         let content = match self.page {
             Page::Overview => self.render_overview(window, cx),
             Page::Proxies => self.render_proxies(window, cx),
@@ -362,15 +378,19 @@ impl Render for WeirApp {
         } else {
             content
         };
-
-        let capsule = self
-            .render_import_capsule(compact, cx)
-            .or_else(|| self.render_config_capsule(compact, cx))
-            .or_else(|| self.render_tun_capsule(compact, cx))
-            .or_else(|| self.render_update_capsule(compact, cx));
-
-        let capsule_present = capsule.is_some();
-        let update_card = self.render_update_card(compact, capsule_present, cx);
+        let update_card = if float_update_card {
+            self.render_update_card(compact, cx)
+        } else {
+            None
+        };
+        let content_region = v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(div().flex_1().min_h_0().w_full().child(content))
+            .when(update_card_reserve > 0., |this| {
+                this.child(div().w_full().flex_shrink_0().h(px(update_card_reserve)))
+            });
         v_flex()
             .relative()
             .size_full()
@@ -386,7 +406,7 @@ impl Render for WeirApp {
             .on_action(cx.listener(Self::on_go_traffic))
             .on_action(cx.listener(Self::on_go_settings))
             .child(self.render_titlebar(cx))
-            .child(div().flex_1().min_h_0().w_full().child(content))
+            .child(content_region)
             .when_some(capsule, |this, capsule| {
                 this.child(
                     h_flex()
