@@ -811,17 +811,26 @@ impl WeirApp {
         if self.needs_subscription_onboarding() {
             return self.render_subscription_onboarding(p, compact, cx);
         }
-        let pad_x = if compact { 28. } else { 48. };
+        let pad_x = crate::page_layout::page_pad_x(compact);
 
         v_flex()
             .size_full()
-            .px(px(pad_x))
-            .pt(px(if compact { 12. } else { 20. }))
-            .pb(px(if compact { 8. } else { 12. }))
-            .gap(px(if compact { 10. } else { 12. }))
-            .child(self.overview_header(p, compact))
-            .child(self.overview_stage(p, compact, cx))
-            .child(self.overview_cards(p, compact, cx))
+            .items_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(crate::page_layout::PAGE_MAX_WIDTH))
+                    .mx_auto()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(pad_x))
+                    .pt(px(if compact { 12. } else { 20. }))
+                    .pb(px(if compact { 8. } else { 12. }))
+                    .gap(px(if compact { 10. } else { 12. }))
+                    .child(self.overview_header(p, compact))
+                    .child(self.overview_stage(p, compact, cx))
+                    .child(self.overview_cards(p, compact, cx)),
+            )
             .into_any_element()
     }
 }

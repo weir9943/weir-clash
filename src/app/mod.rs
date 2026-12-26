@@ -2258,8 +2258,10 @@ impl WeirApp {
             return false;
         };
         let connections_rev = supervisor.data.connections_rev;
+        let mut connections_changed = false;
         if supervisor.data.connections_included && self.synced_connections_rev != connections_rev {
             self.synced_connections_rev = connections_rev;
+            connections_changed = true;
             let table = self.traffic_table.clone();
             let connections = &supervisor.data.connections;
             table.update(cx, |table, cx| {
@@ -2279,7 +2281,8 @@ impl WeirApp {
         };
         let fp = traffic_fp(total, visible);
         self.supervisor = Some(supervisor);
-        self.diff.observe_traffic(fp)
+        let fp_changed = self.diff.observe_traffic(fp);
+        fp_changed || connections_changed
     }
 
     fn ensure_history_shape(&mut self) {

@@ -21,6 +21,7 @@
 - **15-second Boot Guard and one-click rollback:** startup validates the new package within a 15-second Boot Guard window and automatically rolls back the whole package on failure; users can also trigger a verified rollback manually at any time.
 - **Strict front-end/back-end version handshake:** UI, supervisor, and core reject mismatched versions with a clear prompt so every component stays on the same signed Dev release.
 - **ETag-safe checks, downloads, and visible retry:** manual checks and explicit downloads bypass `If-None-Match`; background HTTP 304 responses revalidate against the signed cached manifest instead of masking a newer release, downloads enter a visible progress or `Failed` retry/close state, and `supervisor.log` records redacted update lifecycle events.
+- **Weak-network resilient downloads:** updates stay proxy-first with bounded retries, stream the package into a temporary `.part` file with HTTP Range resume after mid-stream disconnects, and automatically fall back to direct transfer with redacted route transitions when the proxy remains unavailable, while safely resetting on a `200 OK` Range fallback.
 
 **简体中文**
 
@@ -29,6 +30,7 @@
 - **15 秒 Boot Guard 与一键回退：** 启动时在 15 秒 Boot Guard 窗口内校验新包，失败即自动整包回滚；用户也可随时手动触发可校验的一键回退。
 - **前后端版本强握手：** UI、supervisor 与内核版本不一致时会明确提示并拒绝错配，确保所有组件始终处于同一签名 Dev 发布轨道。
 - **ETag 安全拉取、下载与可见重试：** 手动检查与显式下载不再携带 `If-None-Match`；后台 HTTP 304 会结合已验签缓存清单重新比较而非掩盖更高版本，下载进入可见进度或 `Failed` 重试/关闭态，`supervisor.log` 记录脱敏后的更新生命周期事件。
+- **弱网下载韧性：** 更新保持代理优先并有界重试，整包流式写入临时 `.part` 文件并在断流后按 HTTP Range 断点续传；代理持续不可用时自动下调直连并记录脱敏路由跃迁，服务端返回 `200 OK` 时安全重置，避免损坏整包。
 
 ## Port & TUN Stability / 端口与 TUN 稳态修复
 
@@ -72,6 +74,8 @@
 - **Settings footer clipping:** the settings scroll content and footer are protected from vertical compression and keep safe bottom padding, so `Advanced & maintenance` and the version status line remain fully visible with any bottom capsule.
 - **Drawer update actions and true floating card:** the update channel area exposes inline new-version actions, sheet dismissal preserves the available update card, opening the centered update dialog collapses the drawer, and the compact update card is an absolute root overlay with capsule-avoidance offset and zero flow height.
 - **Long-run stability hardening:** the redacted URL registry is a bounded 256-entry LRU, initial windows fit scaled monitor work areas while DPI changes stay dirty and collapse-safe, resume/network-change checks debounce for two seconds and only self-heal confirmed failures, and diagnostics export a redacted 64-entry trajectory with process resource summaries.
+- **Widescreen page alignment and table layout:** Overview, Nodes, Traffic, and Settings share one centered max-width container, the traffic table uses weighted flexible text columns with compact right-aligned metrics and a trailing close action, the bottom status capsule floats without consuming flow height, and the startup missing-font warning is removed.
+- **Manual update check recovery:** closing a failed update card keeps direct View, Download, Retry, and Restart actions in the drawer, and an explicit Check now clears dismissed markers so a newly available build restores the floating card and download controls.
 
 **简体中文**
 
@@ -83,3 +87,5 @@
 - **设置页底栏防裁切：** 设置滚动内容与底栏避免被垂直压缩并保留底部安全留白，任何底部胶囊状态下「高级与维护」与版本状态行均完整可见。
 - **抽屉内更新入口与真悬浮卡片：** 更新通道区域内联展示新版入口与操作，抽屉遮罩关闭保留已存在的更新卡片，打开居中更新弹窗时自动收起抽屉；紧凑更新卡片改为根视口绝对定位浮层，底部胶囊仅抬高偏移且占流高度为零。
 - **长稳专项加固：** 脱敏 URL 注册表改为 256 条有界 LRU；首启窗口按缩放显示器工作区适配，DPI 切换保持脏重绘与防塌缩；休眠/网卡变更经两秒防抖后先失效网卡缓存再健康探测，仅在确认异常时触发有界自愈；诊断包导出含进程资源摘要与 64 条脱敏轨迹环形缓冲区。
+- **宽屏排版与表格列宽：** 概览、节点、流量与设置共享统一居中最大宽度容器；流量表采用按比例分配的弹性文本列，协议/上传/下载/时长保持紧凑并右对齐、关闭按钮紧贴行尾；底部提示胶囊改为零占流绝对浮层，同时消除启动字体缺失告警。
+- **手动检查更新恢复：** 关闭失败更新浮卡后，抽屉仍保留查看/下载/重试/重启等兜底操作；显式点击「检查更新」会清除关闭标记，重新发现新版时立即恢复浮卡与下载入口。

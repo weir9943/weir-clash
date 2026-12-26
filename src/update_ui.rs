@@ -27,8 +27,65 @@ const CARD_RIGHT_COMPACT: f32 = 16.;
 const UPDATE_CARD_RESERVE: f32 = 112.;
 const UPDATE_CARD_RESERVE_DOWNLOADING: f32 = 126.;
 const UPDATE_CARD_OVERVIEW_MIN_HEIGHT: f32 = 740.;
-const UPDATE_CARD_CAPSULE_CLEARANCE: f32 = 44.;
+pub(crate) const BOTTOM_CAPSULE_HEIGHT: f32 = 36.;
+pub(crate) const BOTTOM_CAPSULE_CARD_GAP: f32 = 8.;
+pub(crate) const UPDATE_CARD_CAPSULE_CLEARANCE: f32 =
+    BOTTOM_CAPSULE_HEIGHT + BOTTOM_CAPSULE_CARD_GAP;
 const UPDATE_CARD_FLOW_HEIGHT: f32 = 0.;
+const BOTTOM_CAPSULE_FLOW_HEIGHT: f32 = 0.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BottomOverlayMetrics {
+    pub nav_height: f32,
+    pub capsule_bottom: f32,
+    pub capsule_height: f32,
+    pub capsule_flow_height: f32,
+    pub card_base_bottom: f32,
+    pub card_capsule_clearance: f32,
+    pub card_raised_bottom: f32,
+}
+
+pub(crate) fn bottom_nav_height(compact: bool) -> f32 {
+    if compact { 54. } else { 62. }
+}
+
+pub(crate) fn bottom_overlay_metrics(compact: bool) -> BottomOverlayMetrics {
+    let nav_height = bottom_nav_height(compact);
+    let card_base_bottom = if compact {
+        CARD_BOTTOM_COMPACT
+    } else {
+        CARD_BOTTOM
+    };
+    BottomOverlayMetrics {
+        nav_height,
+        capsule_bottom: nav_height + 4.,
+        capsule_height: BOTTOM_CAPSULE_HEIGHT,
+        capsule_flow_height: BOTTOM_CAPSULE_FLOW_HEIGHT,
+        card_base_bottom,
+        card_capsule_clearance: UPDATE_CARD_CAPSULE_CLEARANCE,
+        card_raised_bottom: card_base_bottom + UPDATE_CARD_CAPSULE_CLEARANCE,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BottomCapsuleOverlayPlacement {
+    pub absolute: bool,
+    pub bottom: f32,
+    pub height: f32,
+    pub flow_height: f32,
+    pub mouse_passthrough_outside_content: bool,
+}
+
+pub(crate) fn bottom_capsule_overlay_placement(compact: bool) -> BottomCapsuleOverlayPlacement {
+    let metrics = bottom_overlay_metrics(compact);
+    BottomCapsuleOverlayPlacement {
+        absolute: true,
+        bottom: metrics.capsule_bottom,
+        height: metrics.capsule_height,
+        flow_height: metrics.capsule_flow_height,
+        mouse_passthrough_outside_content: true,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct UpdateCardOverlayPlacement {
@@ -42,11 +99,7 @@ pub(crate) fn update_card_overlay_placement(
     compact: bool,
     capsule_present: bool,
 ) -> UpdateCardOverlayPlacement {
-    let base_bottom = if compact {
-        CARD_BOTTOM_COMPACT
-    } else {
-        CARD_BOTTOM
-    };
+    let metrics = bottom_overlay_metrics(compact);
     UpdateCardOverlayPlacement {
         absolute: true,
         right: if compact {
@@ -55,9 +108,9 @@ pub(crate) fn update_card_overlay_placement(
             CARD_RIGHT
         },
         bottom: if capsule_present {
-            base_bottom + UPDATE_CARD_CAPSULE_CLEARANCE
+            metrics.card_raised_bottom
         } else {
-            base_bottom
+            metrics.card_base_bottom
         },
         flow_height: UPDATE_CARD_FLOW_HEIGHT,
     }
@@ -207,6 +260,7 @@ pub(crate) struct UpdateUiState {
     pub current_notes: Vec<ReleaseNoteSection>,
     pub rollback: Option<RollbackCandidate>,
     pub last_error: Option<String>,
+    offer: Option<UpdateDrawerEntry>,
 }
 
 impl Default for UpdateUiState {
@@ -219,7 +273,34 @@ impl Default for UpdateUiState {
             current_notes: Vec::new(),
             rollback: None,
             last_error: None,
+            offer: None,
         }
+    }
+}
+
+fn offer_from_card(card: &UpdateCardState) -> Option<UpdateDrawerEntry> {
+    match card {
+        UpdateCardState::Available { version, .. } => Some(UpdateDrawerEntry {
+            version: version.clone(),
+            stage: UpdateDrawerStage::Available,
+            failure_reason: None,
+        }),
+        UpdateCardState::Downloading { version, .. } => Some(UpdateDrawerEntry {
+            version: version.clone(),
+            stage: UpdateDrawerStage::Downloading,
+            failure_reason: None,
+        }),
+        UpdateCardState::Ready { version, .. } => Some(UpdateDrawerEntry {
+            version: version.clone(),
+            stage: UpdateDrawerStage::Ready,
+            failure_reason: None,
+        }),
+        UpdateCardState::Failed { version, reason } => Some(UpdateDrawerEntry {
+            version: version.clone(),
+            stage: UpdateDrawerStage::Failed,
+            failure_reason: Some(reason.clone()),
+        }),
+        UpdateCardState::Hidden | UpdateCardState::WhatsNew { .. } => None,
     }
 }
 
@@ -277,6 +358,7 @@ impl UpdateUiState {
                     cached
                 },
             };
+            state.offer = offer_from_card(&state.card);
             return state;
         }
         if (simulate_available || allow_cached_available)
@@ -288,6 +370,7 @@ impl UpdateUiState {
                 version: pending.version,
                 notes: pending.release_notes,
             };
+            state.offer = offer_from_card(&state.card);
         }
         state
     }
@@ -296,16 +379,41 @@ impl UpdateUiState {
         !self.hidden && !matches!(self.card, UpdateCardState::Hidden)
     }
 
+    pub(crate) fn clear_dismissed_for_manual_check(&mut self, home: &Path) {
+        weir_updater::clear_skipped_version(home);
+        self.hidden = false;
+    }
+
     pub(crate) fn on_available(
         &mut self,
         home: &Path,
         version: String,
         notes: Vec<ReleaseNoteSection>,
     ) -> bool {
-        if matches!(self.card, UpdateCardState::WhatsNew { .. }) {
-            return false;
-        }
+        self.on_available_inner(home, version, notes, false)
+    }
+
+    pub(crate) fn on_manual_available(
+        &mut self,
+        home: &Path,
+        version: String,
+        notes: Vec<ReleaseNoteSection>,
+    ) -> bool {
         if load_skipped_version(home).as_deref() == Some(version.as_str()) {
+            weir_updater::clear_skipped_version(home);
+        }
+        self.hidden = false;
+        self.on_available_inner(home, version, notes, true)
+    }
+
+    fn on_available_inner(
+        &mut self,
+        home: &Path,
+        version: String,
+        notes: Vec<ReleaseNoteSection>,
+        manual: bool,
+    ) -> bool {
+        if !manual && matches!(self.card, UpdateCardState::WhatsNew { .. }) {
             return false;
         }
         if let UpdateCardState::Downloading {
@@ -313,11 +421,30 @@ impl UpdateUiState {
         } = &self.card
             && active == &version
         {
+            if manual {
+                self.hidden = false;
+            }
             return false;
         }
         if let UpdateCardState::Ready { version: ready, .. } = &self.card
             && ready == &version
         {
+            if manual {
+                self.hidden = false;
+            }
+            self.offer = Some(UpdateDrawerEntry {
+                version,
+                stage: UpdateDrawerStage::Ready,
+                failure_reason: None,
+            });
+            return false;
+        }
+        if !manual && load_skipped_version(home).as_deref() == Some(version.as_str()) {
+            self.offer = Some(UpdateDrawerEntry {
+                version,
+                stage: UpdateDrawerStage::Available,
+                failure_reason: None,
+            });
             return false;
         }
         let notes = if notes.is_empty() {
@@ -325,17 +452,51 @@ impl UpdateUiState {
         } else {
             notes
         };
-        self.card = UpdateCardState::Available { version, notes };
+        self.card = UpdateCardState::Available {
+            version: version.clone(),
+            notes,
+        };
+        self.offer = Some(UpdateDrawerEntry {
+            version,
+            stage: UpdateDrawerStage::Available,
+            failure_reason: None,
+        });
         self.hidden = false;
         self.last_error = None;
         true
     }
 
     pub(crate) fn on_ready(&mut self, version: String, notes: Vec<ReleaseNoteSection>) -> bool {
-        if matches!(self.card, UpdateCardState::WhatsNew { .. }) {
+        self.on_ready_inner(version, notes, false)
+    }
+
+    pub(crate) fn on_manual_ready(
+        &mut self,
+        version: String,
+        notes: Vec<ReleaseNoteSection>,
+    ) -> bool {
+        self.hidden = false;
+        self.on_ready_inner(version, notes, true)
+    }
+
+    fn on_ready_inner(
+        &mut self,
+        version: String,
+        notes: Vec<ReleaseNoteSection>,
+        manual: bool,
+    ) -> bool {
+        if !manual && matches!(self.card, UpdateCardState::WhatsNew { .. }) {
             return false;
         }
-        self.card = UpdateCardState::Ready { version, notes };
+        self.card = UpdateCardState::Ready {
+            version: version.clone(),
+            notes,
+        };
+        self.offer = Some(UpdateDrawerEntry {
+            version,
+            stage: UpdateDrawerStage::Ready,
+            failure_reason: None,
+        });
         self.hidden = false;
         self.last_error = None;
         true
@@ -349,14 +510,29 @@ impl UpdateUiState {
             {
                 version.clone()
             }
-            _ => return false,
+            _ => match &self.offer {
+                Some(entry)
+                    if matches!(
+                        entry.stage,
+                        UpdateDrawerStage::Available | UpdateDrawerStage::Failed
+                    ) && entry.version == target =>
+                {
+                    entry.version.clone()
+                }
+                _ => return false,
+            },
         };
         self.card = UpdateCardState::Downloading {
-            version,
+            version: version.clone(),
             downloaded: 0,
             total: 0,
             verifying: false,
         };
+        self.offer = Some(UpdateDrawerEntry {
+            version,
+            stage: UpdateDrawerStage::Downloading,
+            failure_reason: None,
+        });
         self.hidden = false;
         self.last_error = None;
         true
@@ -410,8 +586,13 @@ impl UpdateUiState {
         }
         self.card = UpdateCardState::Failed {
             version: version.to_string(),
-            reason,
+            reason: reason.clone(),
         };
+        self.offer = Some(UpdateDrawerEntry {
+            version: version.to_string(),
+            stage: UpdateDrawerStage::Failed,
+            failure_reason: Some(reason),
+        });
         self.hidden = false;
         self.last_error = Some(version.to_string());
         true
@@ -435,8 +616,13 @@ impl UpdateUiState {
         }
         self.card = UpdateCardState::Failed {
             version: version.to_string(),
-            reason,
+            reason: reason.clone(),
         };
+        self.offer = Some(UpdateDrawerEntry {
+            version: version.to_string(),
+            stage: UpdateDrawerStage::Failed,
+            failure_reason: Some(reason),
+        });
         self.hidden = false;
         self.last_error = Some(version.to_string());
         true
@@ -446,7 +632,13 @@ impl UpdateUiState {
         let UpdateCardState::Available { version, .. } = &self.card else {
             return false;
         };
-        let _ = set_skipped_version(home, version);
+        let version = version.clone();
+        let _ = set_skipped_version(home, &version);
+        self.offer = Some(UpdateDrawerEntry {
+            version,
+            stage: UpdateDrawerStage::Available,
+            failure_reason: None,
+        });
         self.card = UpdateCardState::Hidden;
         self.hidden = false;
         true
@@ -456,6 +648,9 @@ impl UpdateUiState {
         match self.card {
             UpdateCardState::Hidden => false,
             _ => {
+                if self.offer.is_none() {
+                    self.offer = offer_from_card(&self.card);
+                }
                 self.hidden = true;
                 true
             }
@@ -464,6 +659,9 @@ impl UpdateUiState {
 
     pub(crate) fn defer_ready(&mut self) -> bool {
         if matches!(self.card, UpdateCardState::Ready { .. }) {
+            if self.offer.is_none() {
+                self.offer = offer_from_card(&self.card);
+            }
             self.hidden = true;
             true
         } else {
@@ -472,28 +670,44 @@ impl UpdateUiState {
     }
 
     pub(crate) fn open_notes_modal(&mut self, home: &Path) -> bool {
-        let next = match &self.card {
-            UpdateCardState::Available { version, notes } => UpdateModalState {
-                kind: UpdateModalKind::Available,
-                version: version.clone(),
-                notes: if notes.is_empty() {
+        let (kind, version, notes) = match &self.card {
+            UpdateCardState::Available { version, notes } => (
+                UpdateModalKind::Available,
+                version.clone(),
+                if notes.is_empty() {
                     pending_notes(home, version)
                 } else {
                     notes.clone()
                 },
-            },
-            UpdateCardState::Ready { version, notes } => UpdateModalState {
-                kind: UpdateModalKind::Ready,
-                version: version.clone(),
-                notes: if notes.is_empty() {
+            ),
+            UpdateCardState::Ready { version, notes } => (
+                UpdateModalKind::Ready,
+                version.clone(),
+                if notes.is_empty() {
                     pending_notes(home, version)
                 } else {
                     notes.clone()
                 },
-            },
-            _ => return false,
+            ),
+            _ => {
+                let Some(entry) = self.offer.as_ref() else {
+                    return false;
+                };
+                let kind = match entry.stage {
+                    UpdateDrawerStage::Available => UpdateModalKind::Available,
+                    UpdateDrawerStage::Ready => UpdateModalKind::Ready,
+                    UpdateDrawerStage::Downloading | UpdateDrawerStage::Failed => return false,
+                };
+                let version = entry.version.clone();
+                let notes = pending_notes(home, &version);
+                (kind, version, notes)
+            }
         };
-        self.modal = Some(next);
+        self.modal = Some(UpdateModalState {
+            kind,
+            version,
+            notes,
+        });
         true
     }
 
@@ -545,12 +759,24 @@ impl UpdateUiState {
             self.card = UpdateCardState::Hidden;
             self.hidden = false;
         }
+        if self.offer.as_ref().is_some_and(|entry| {
+            matches!(
+                entry.stage,
+                UpdateDrawerStage::Available | UpdateDrawerStage::Ready
+            )
+        }) {
+            self.offer = None;
+        }
     }
 
     pub(crate) fn current_available_version(&self) -> Option<&str> {
         match &self.card {
             UpdateCardState::Available { version, .. } => Some(version.as_str()),
-            _ => None,
+            _ => self
+                .offer
+                .as_ref()
+                .filter(|entry| matches!(entry.stage, UpdateDrawerStage::Available))
+                .map(|entry| entry.version.as_str()),
         }
     }
 
@@ -558,29 +784,21 @@ impl UpdateUiState {
         match &self.card {
             UpdateCardState::Available { version, .. }
             | UpdateCardState::Failed { version, .. } => Some(version.as_str()),
-            _ => None,
+            _ => self
+                .offer
+                .as_ref()
+                .filter(|entry| {
+                    matches!(
+                        entry.stage,
+                        UpdateDrawerStage::Available | UpdateDrawerStage::Failed
+                    )
+                })
+                .map(|entry| entry.version.as_str()),
         }
     }
 
     pub(crate) fn drawer_entry(&self) -> Option<UpdateDrawerEntry> {
-        let (version, stage, failure_reason) = match &self.card {
-            UpdateCardState::Available { version, .. } => {
-                (version, UpdateDrawerStage::Available, None)
-            }
-            UpdateCardState::Downloading { version, .. } => {
-                (version, UpdateDrawerStage::Downloading, None)
-            }
-            UpdateCardState::Ready { version, .. } => (version, UpdateDrawerStage::Ready, None),
-            UpdateCardState::Failed { version, reason } => {
-                (version, UpdateDrawerStage::Failed, Some(reason.clone()))
-            }
-            _ => return None,
-        };
-        Some(UpdateDrawerEntry {
-            version: version.clone(),
-            stage,
-            failure_reason,
-        })
+        offer_from_card(&self.card).or_else(|| self.offer.clone())
     }
 
     pub(crate) fn on_advanced_sheet_closed(&mut self) -> bool {
@@ -1217,6 +1435,45 @@ impl WeirApp {
         if self.update_ui.on_ready(version, notes) {
             cx.notify();
         }
+    }
+
+    fn sync_update_slots_from_offer(&mut self) {
+        let Some(entry) = self.update_ui.drawer_entry() else {
+            return;
+        };
+        match entry.stage {
+            UpdateDrawerStage::Available | UpdateDrawerStage::Failed => {
+                self.update_available = Some(entry.version);
+                self.update_ready = None;
+            }
+            UpdateDrawerStage::Ready => {
+                self.update_ready = Some(entry.version);
+                self.update_available = None;
+            }
+            UpdateDrawerStage::Downloading => {}
+        }
+    }
+
+    pub(crate) fn on_manual_update_available_event(
+        &mut self,
+        version: String,
+        cx: &mut Context<Self>,
+    ) {
+        let home = crate::config::runtime_home();
+        let notes = pending_notes(&home, &version);
+        self.update_ui.clear_dismissed_for_manual_check(&home);
+        self.update_ui.on_manual_available(&home, version, notes);
+        self.sync_update_slots_from_offer();
+        cx.notify();
+    }
+
+    pub(crate) fn on_manual_update_ready_event(&mut self, version: String, cx: &mut Context<Self>) {
+        let home = crate::config::runtime_home();
+        let notes = pending_notes(&home, &version);
+        self.update_ui.clear_dismissed_for_manual_check(&home);
+        self.update_ui.on_manual_ready(version, notes);
+        self.sync_update_slots_from_offer();
+        cx.notify();
     }
 
     pub(crate) fn on_update_download_progress(

@@ -5,7 +5,7 @@ mod test_zip;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use test_http::{MockHttpRequest, MockHttpResponse, MockHttpServer};
@@ -191,6 +191,209 @@ fn engine_for(root: &Path, feed: &FlowFeed, current_version: &str) -> UpdateEngi
     }
 }
 
+#[derive(Clone)]
+struct FixturePayload {
+    public_key: String,
+    manifest_path: String,
+    manifest: Vec<u8>,
+    manifest_signature: String,
+    manifest_etag: String,
+    redirect_path: String,
+    redirect_location: String,
+    package_path: String,
+    package_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct LoggedRequest {
+    target: String,
+    path: String,
+}
+
+fn large_incompressible_bytes(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9u32;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state & 0xff) as u8
+        })
+        .collect()
+}
+
+fn fixture_payload(base: &str, large_package: bool) -> FixturePayload {
+    let lang = weir_contract::build_info::LANG_CODE.to_string();
+    let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+        .expect("generate test keypair");
+    let public_key = pair.pk.to_box().expect("public key box").into_string();
+    let ui_bytes = if large_package {
+        large_incompressible_bytes(128 * 1024)
+    } else {
+        b"MZ-weir-mock-ui-0.3.3-dev-39".to_vec()
+    };
+    let core_bytes = b"weir-mock-core-0.3.3-dev-39".to_vec();
+    let package_bytes = valid_package_bytes(&ui_bytes, &core_bytes, &[]);
+    let ui_sig = sign_bytes(&pair, &ui_bytes);
+    let core_sig = sign_bytes(&pair, &core_bytes);
+    let manifest_path = format!("/dev/update-manifest-{lang}.json");
+    let redirect_path = format!("/assets/redirect-{lang}-portable.zip");
+    let package_path = format!("/assets/Weir-{lang}-portable.zip");
+    let ui_url = format!("{base}/assets/Weir-{lang}.exe");
+    let core_url = format!("{base}/assets/mihomo.exe");
+    let package_url = format!("{base}{redirect_path}");
+    let redirect_location = format!("{base}{package_path}");
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schema": 2,
+        "min_contract": 2,
+        "core_recommended": "v1.19.35",
+        "release_notes": [{
+            "title": "Updates",
+            "items": ["Proxy-first transfer with retry and range resume"],
+        }],
+        "channels": {
+            "dev": {
+                "version": TARGET_VERSION,
+                "published_at": "2026-12-26T00:00:00Z",
+                "notes": "Weir 0.3.3-dev-39 mock release",
+                "lang": lang,
+                "ui": {
+                    "url": ui_url,
+                    "sha256": sha256_hex(&ui_bytes),
+                    "size": ui_bytes.len(),
+                    "signature": ui_sig,
+                },
+                "core": {
+                    "url": core_url,
+                    "sha256": sha256_hex(&core_bytes),
+                    "size": core_bytes.len(),
+                    "signature": core_sig,
+                },
+                "package": {
+                    "url": package_url,
+                    "sha256": sha256_hex(&package_bytes),
+                    "size": package_bytes.len(),
+                },
+            }
+        }
+    }))
+    .expect("serialize mock manifest");
+    let manifest_signature = sign_bytes(&pair, &manifest);
+    let manifest_etag = format!("\"{}\"", &sha256_hex(&manifest)[..24]);
+    FixturePayload {
+        public_key,
+        manifest_path,
+        manifest,
+        manifest_signature,
+        manifest_etag,
+        redirect_path,
+        redirect_location,
+        package_path,
+        package_bytes,
+    }
+}
+
+fn static_fixture_response(
+    payload: &FixturePayload,
+    request: &MockHttpRequest,
+) -> Option<MockHttpResponse> {
+    if request.path == payload.manifest_path {
+        return Some(
+            MockHttpResponse::new(200, payload.manifest.clone())
+                .header("ETag", payload.manifest_etag.clone()),
+        );
+    }
+    if request.path == format!("{}.minisig", payload.manifest_path) {
+        return Some(MockHttpResponse::new(
+            200,
+            payload.manifest_signature.clone().into_bytes(),
+        ));
+    }
+    if request.path == payload.redirect_path {
+        return Some(
+            MockHttpResponse::new(302, Vec::new())
+                .header("Location", payload.redirect_location.clone()),
+        );
+    }
+    None
+}
+
+fn start_payload_server<F>(
+    large_package: bool,
+    requests: Arc<Mutex<Vec<LoggedRequest>>>,
+    mut package_handler: F,
+) -> (MockHttpServer, FixturePayload)
+where
+    F: FnMut(&FixturePayload, &MockHttpRequest) -> MockHttpResponse + Send + 'static,
+{
+    let slot = Arc::new(Mutex::new(None::<FixturePayload>));
+    let slot_for_build = Arc::clone(&slot);
+    let server = MockHttpServer::start(move |base| {
+        let payload = fixture_payload(base, large_package);
+        *slot_for_build.lock().expect("payload slot") = Some(payload.clone());
+        move |request: &MockHttpRequest| {
+            requests.lock().expect("request log").push(LoggedRequest {
+                target: request.target.clone(),
+                path: request.path.clone(),
+            });
+            if let Some(response) = static_fixture_response(&payload, request) {
+                return response;
+            }
+            if request.path == payload.package_path {
+                return package_handler(&payload, request);
+            }
+            MockHttpResponse::new(404, Vec::new())
+        }
+    });
+    let payload = slot
+        .lock()
+        .expect("payload slot")
+        .take()
+        .expect("fixture payload initialized");
+    (server, payload)
+}
+
+fn engine_for_feed(root: &Path, feed_url: String, public_key: &str) -> UpdateEngine {
+    UpdateEngine {
+        home: root.join("runtime"),
+        feed_url: String::new(),
+        feed_dev: Some(feed_url),
+        feed_stable: None,
+        feed_nightly: None,
+        current_version: CURRENT_VERSION.to_string(),
+        current_track: Some(UpdateTrack::Dev),
+        public_key: public_key.to_string(),
+        exe: root.join("Weir.exe"),
+    }
+}
+
+fn part_file_sizes(home: &Path) -> Vec<u64> {
+    let mut sizes = Vec::new();
+    let Ok(entries) = fs::read_dir(home.join("updater")) else {
+        return sizes;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".part")
+            && let Ok(metadata) = entry.metadata()
+        {
+            sizes.push(metadata.len());
+        }
+    }
+    sizes.sort_unstable();
+    sizes
+}
+
+fn range_offset(range: &str) -> Option<usize> {
+    let rest = range.strip_prefix("bytes=")?;
+    let (start, _end) = rest.split_once('-')?;
+    start.parse::<usize>().ok()
+}
+
+fn route_log(home: &Path) -> String {
+    fs::read_to_string(home.join("logs").join("supervisor.log")).unwrap_or_default()
+}
+
 #[test]
 fn scenario_a_notify_cache_then_download_bypasses_etag_and_reaches_ready() {
     let root = temp_root("scenario-a");
@@ -369,5 +572,288 @@ fn scenario_c_package_http_500_fails_visibly_then_retry_reaches_ready() {
         load_staged_update(&home).expect("staged").version,
         TARGET_VERSION
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scenario_1_proxy_priority_uses_proxy_and_never_touches_direct() {
+    let root = temp_root("scenario-1-proxy-priority");
+    seed_root(&root);
+    let direct_requests = Arc::new(Mutex::new(Vec::new()));
+    let direct_log = Arc::clone(&direct_requests);
+    let direct = MockHttpServer::start(move |_base| {
+        move |request: &MockHttpRequest| {
+            direct_log.lock().expect("direct log").push(LoggedRequest {
+                target: request.target.clone(),
+                path: request.path.clone(),
+            });
+            MockHttpResponse::new(404, Vec::new())
+        }
+    });
+    let direct_base = direct.url("");
+    let payload = fixture_payload(&direct_base, false);
+    let proxy_requests = Arc::new(Mutex::new(Vec::new()));
+    let proxy_log = Arc::clone(&proxy_requests);
+    let proxy_payload = payload.clone();
+    let proxy = MockHttpServer::start(move |_base| {
+        move |request: &MockHttpRequest| {
+            proxy_log.lock().expect("proxy log").push(LoggedRequest {
+                target: request.target.clone(),
+                path: request.path.clone(),
+            });
+            if let Some(response) = static_fixture_response(&proxy_payload, request) {
+                return response;
+            }
+            if request.path == proxy_payload.package_path {
+                return MockHttpResponse::new(200, proxy_payload.package_bytes.clone());
+            }
+            MockHttpResponse::new(404, Vec::new())
+        }
+    });
+    let home = root.join("runtime");
+    let engine = engine_for_feed(
+        &root,
+        format!("{direct_base}{}", payload.manifest_path),
+        &payload.public_key,
+    );
+    let outcome = engine.download_update_for_version(
+        UpdateTrack::Dev,
+        Some(proxy.port()),
+        TARGET_VERSION,
+        &|_| {},
+    );
+    assert_eq!(
+        outcome,
+        CheckOutcome::Ready {
+            version: TARGET_VERSION.into(),
+            channel_switch: false,
+        }
+    );
+    assert!(
+        direct_requests.lock().expect("direct log").is_empty(),
+        "the direct origin must not be contacted while the local proxy succeeds"
+    );
+    let proxy_records = proxy_requests.lock().expect("proxy log");
+    assert!(
+        proxy_records
+            .iter()
+            .any(|request| request.path == payload.manifest_path
+                && request.target.starts_with("http://")),
+        "manifest must be fetched through the proxy in absolute-form: {proxy_records:?}"
+    );
+    assert!(
+        proxy_records
+            .iter()
+            .any(|request| request.path == payload.package_path),
+        "package bytes must come from the proxy: {proxy_records:?}"
+    );
+    drop(proxy_records);
+    let log = route_log(&home);
+    assert!(
+        log.contains("[updater] route") && log.contains("path=proxy"),
+        "supervisor.log must record the desensitized proxy route: {log}"
+    );
+    assert!(part_file_sizes(&home).is_empty());
+    assert_eq!(
+        load_staged_update(&home).expect("staged").version,
+        TARGET_VERSION
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scenario_2_proxy_failure_retries_then_falls_back_to_direct() {
+    let root = temp_root("scenario-2-direct-fallback");
+    seed_root(&root);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (origin, payload) = start_payload_server(false, Arc::clone(&requests), |payload, _| {
+        MockHttpResponse::new(200, payload.package_bytes.clone())
+    });
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_log = Arc::clone(&proxy_hits);
+    let proxy = MockHttpServer::start(move |_base| {
+        move |_request: &MockHttpRequest| {
+            hits_log.fetch_add(1, Ordering::SeqCst);
+            MockHttpResponse::disconnect()
+        }
+    });
+    let home = root.join("runtime");
+    let engine = engine_for_feed(
+        &root,
+        origin.url(&payload.manifest_path),
+        &payload.public_key,
+    );
+    let outcome = engine.download_update_for_version(
+        UpdateTrack::Dev,
+        Some(proxy.port()),
+        TARGET_VERSION,
+        &|_| {},
+    );
+    assert_eq!(
+        outcome,
+        CheckOutcome::Ready {
+            version: TARGET_VERSION.into(),
+            channel_switch: false,
+        }
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        3,
+        "a failing proxy route must be retried up to three total attempts"
+    );
+    let records = requests.lock().expect("origin requests");
+    assert!(
+        records
+            .iter()
+            .all(|request| !request.target.starts_with("http://")),
+        "fallback direct requests must not use absolute proxy-form targets: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|request| request.path == payload.package_path)
+    );
+    drop(records);
+    let log = route_log(&home);
+    assert!(
+        log.contains("proxy -> retry") && log.contains("proxy -> retry -> direct_fallback"),
+        "supervisor.log must record proxy retry and direct fallback transitions: {log}"
+    );
+    assert!(part_file_sizes(&home).is_empty());
+    assert_eq!(
+        load_staged_update(&home).expect("staged").version,
+        TARGET_VERSION
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scenario_3_weak_network_resumes_part_with_range_and_reaches_ready() {
+    let root = temp_root("scenario-3-range-resume");
+    seed_root(&root);
+    let home = root.join("runtime");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let package_ranges = Arc::new(Mutex::new(Vec::new()));
+    let ranges_log = Arc::clone(&package_ranges);
+    let part_sizes_seen = Arc::new(Mutex::new(Vec::new()));
+    let parts_log = Arc::clone(&part_sizes_seen);
+    let home_for_handler = home.clone();
+    let (origin, payload) =
+        start_payload_server(true, Arc::clone(&requests), move |payload, req| {
+            ranges_log.lock().expect("ranges").push(req.range.clone());
+            parts_log
+                .lock()
+                .expect("part sizes")
+                .push(part_file_sizes(&home_for_handler));
+            let total = payload.package_bytes.len();
+            let cut = total * 2 / 5;
+            if req.range.is_empty() {
+                return MockHttpResponse::new(200, payload.package_bytes.clone())
+                    .header("Accept-Ranges", "bytes")
+                    .truncate_after(cut);
+            }
+            let offset = range_offset(&req.range).expect("range offset");
+            assert_eq!(offset, cut, "resume must start at bytes already written");
+            MockHttpResponse::new(206, payload.package_bytes[offset..].to_vec())
+                .header("Accept-Ranges", "bytes")
+                .header(
+                    "Content-Range",
+                    format!("bytes {offset}-{}/{}", total - 1, total),
+                )
+        });
+    let engine = engine_for_feed(
+        &root,
+        origin.url(&payload.manifest_path),
+        &payload.public_key,
+    );
+    let outcome =
+        engine.download_update_for_version(UpdateTrack::Dev, None, TARGET_VERSION, &|_| {});
+    assert_eq!(
+        outcome,
+        CheckOutcome::Ready {
+            version: TARGET_VERSION.into(),
+            channel_switch: false,
+        }
+    );
+    let cut = payload.package_bytes.len() * 2 / 5;
+    assert_eq!(
+        package_ranges.lock().expect("ranges").clone(),
+        vec![String::new(), format!("bytes={cut}-")]
+    );
+    let observed = part_sizes_seen.lock().expect("part sizes").clone();
+    assert_eq!(observed.len(), 2);
+    assert!(
+        observed[0].is_empty(),
+        "first attempt starts without a part file"
+    );
+    assert_eq!(
+        observed[1],
+        vec![cut as u64],
+        "the partial response must be persisted in a .part file before Range resume"
+    );
+    assert!(part_file_sizes(&home).is_empty());
+    let log = route_log(&home);
+    assert!(
+        log.contains("direct -> retry"),
+        "supervisor.log must record the direct retry transition: {log}"
+    );
+    let staged = load_staged_update(&home).expect("staged");
+    assert_eq!(staged.version, TARGET_VERSION);
+    assert_eq!(staged.package_sha256, sha256_hex(&payload.package_bytes));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scenario_4_range_ignored_200_resets_part_without_corruption() {
+    let root = temp_root("scenario-4-range-reset");
+    seed_root(&root);
+    let home = root.join("runtime");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let package_ranges = Arc::new(Mutex::new(Vec::new()));
+    let ranges_log = Arc::clone(&package_ranges);
+    let part_sizes_seen = Arc::new(Mutex::new(Vec::new()));
+    let parts_log = Arc::clone(&part_sizes_seen);
+    let home_for_handler = home.clone();
+    let (origin, payload) =
+        start_payload_server(true, Arc::clone(&requests), move |payload, req| {
+            ranges_log.lock().expect("ranges").push(req.range.clone());
+            parts_log
+                .lock()
+                .expect("part sizes")
+                .push(part_file_sizes(&home_for_handler));
+            let total = payload.package_bytes.len();
+            let cut = total * 2 / 5;
+            if req.range.is_empty() {
+                return MockHttpResponse::new(200, payload.package_bytes.clone())
+                    .truncate_after(cut);
+            }
+            MockHttpResponse::new(200, payload.package_bytes.clone())
+        });
+    let engine = engine_for_feed(
+        &root,
+        origin.url(&payload.manifest_path),
+        &payload.public_key,
+    );
+    let outcome =
+        engine.download_update_for_version(UpdateTrack::Dev, None, TARGET_VERSION, &|_| {});
+    assert_eq!(
+        outcome,
+        CheckOutcome::Ready {
+            version: TARGET_VERSION.into(),
+            channel_switch: false,
+        }
+    );
+    let cut = payload.package_bytes.len() * 2 / 5;
+    assert_eq!(
+        package_ranges.lock().expect("ranges").clone(),
+        vec![String::new(), format!("bytes={cut}-")]
+    );
+    let observed = part_sizes_seen.lock().expect("part sizes").clone();
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[1], vec![cut as u64]);
+    assert!(part_file_sizes(&home).is_empty());
+    let staged = load_staged_update(&home).expect("staged");
+    assert_eq!(staged.version, TARGET_VERSION);
+    assert_eq!(staged.package_sha256, sha256_hex(&payload.package_bytes));
     let _ = fs::remove_dir_all(&root);
 }

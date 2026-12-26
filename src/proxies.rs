@@ -497,7 +497,7 @@ impl WeirApp {
     pub(crate) fn render_proxies(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(self.dark);
         let compact = is_compact(window);
-        let pad_x = if compact { 28. } else { 48. };
+        let pad_x = crate::page_layout::page_pad_x(compact);
         let selected_nodes = self
             .groups
             .get(self.selected_group)
@@ -779,13 +779,22 @@ impl WeirApp {
 
         v_flex()
             .size_full()
-            .px(px(pad_x))
-            .pt(px(if compact { 12. } else { 20. }))
-            .pb(px(if compact { 8. } else { 12. }))
-            .child(header)
-            .when_some(group_pills, |this, pills| this.child(pills))
-            .child(toolbar)
-            .child(list_card)
+            .items_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(crate::page_layout::PAGE_MAX_WIDTH))
+                    .mx_auto()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(pad_x))
+                    .pt(px(if compact { 12. } else { 20. }))
+                    .pb(px(if compact { 8. } else { 12. }))
+                    .child(header)
+                    .when_some(group_pills, |this, pills| this.child(pills))
+                    .child(toolbar)
+                    .child(list_card),
+            )
             .into_any_element()
     }
 }

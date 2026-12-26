@@ -1149,6 +1149,20 @@ mod tests {
     }
 
     #[test]
+    fn smoke_20_initial_font_config_excludes_missing_font_probe() {
+        let theme = gpui_kit::component::Theme::default();
+        let missing_probe = concat!("gpui-kit-font-that-", "is-not-installed");
+        assert_ne!(theme.font_family.as_ref(), missing_probe);
+        assert_ne!(theme.mono_font_family.as_ref(), missing_probe);
+        let mono_font_source =
+            include_str!("../vendor/gpui-kit/crates/component/src/theme/mono_font.rs");
+        assert!(
+            !mono_font_source.contains(missing_probe),
+            "font initialization must not resolve a nonexistent probe family"
+        );
+    }
+
+    #[test]
     fn smoke_19_initial_window_fits_scaled_monitor_work_areas() {
         use crate::fit_initial_window_to_work_area;
         use gpui_kit::{bounds, point, px, size};
@@ -1214,5 +1228,158 @@ mod tests {
         assert_eq!(fitted.height.as_f32(), 1.0);
         assert_eq!(fitted_min.width.as_f32(), 1.0);
         assert_eq!(fitted_min.height.as_f32(), 1.0);
+    }
+
+    #[test]
+    fn smoke_21_bottom_capsule_floats_absolute_with_shared_card_avoidance() {
+        use crate::update_ui::{
+            bottom_capsule_overlay_placement, bottom_overlay_metrics, update_card_overlay_placement,
+        };
+
+        for compact in [false, true] {
+            let metrics = bottom_overlay_metrics(compact);
+            let capsule = bottom_capsule_overlay_placement(compact);
+            assert!(
+                capsule.absolute,
+                "bottom capsule must be an absolute overlay"
+            );
+            assert_eq!(capsule.flow_height, 0.0);
+            assert_eq!(metrics.capsule_flow_height, 0.0);
+            assert!(
+                capsule.mouse_passthrough_outside_content,
+                "blank overlay margins around the centered capsule must pass pointer input through"
+            );
+            assert_eq!(capsule.bottom, metrics.capsule_bottom);
+            assert_eq!(capsule.height, metrics.capsule_height);
+            assert!(capsule.bottom >= metrics.nav_height);
+
+            let base = update_card_overlay_placement(compact, false);
+            let raised = update_card_overlay_placement(compact, true);
+            assert_eq!(
+                raised.bottom - base.bottom,
+                metrics.card_capsule_clearance,
+                "update card and capsule must share one avoidance-height calculation"
+            );
+            assert_eq!(metrics.card_capsule_clearance, metrics.capsule_height + 8.0);
+            assert_eq!(raised.bottom - base.bottom, metrics.capsule_height + 8.0);
+        }
+    }
+
+    #[test]
+    fn smoke_22_widescreen_pages_share_max_width_and_traffic_columns_fill() {
+        use crate::page_layout::{
+            PAGE_MAX_WIDTH, page_content_left, page_content_width, page_pad_x, page_title_left,
+        };
+        use crate::traffic::traffic_column_widths;
+
+        assert!(
+            (1040.0..=1120.0).contains(&PAGE_MAX_WIDTH),
+            "shared page max width must stay within the requested range"
+        );
+        for (viewport_width, viewport_height) in
+            [(1920.0_f32, 1080.0_f32), (2560.0_f32, 1440.0_f32)]
+        {
+            assert!(viewport_height >= 1080.0);
+            let content_width = page_content_width(viewport_width);
+            assert_eq!(content_width, PAGE_MAX_WIDTH);
+            assert!((1040.0..=1120.0).contains(&content_width));
+            let content_left = page_content_left(viewport_width);
+            assert!(
+                (content_left * 2.0 + content_width - viewport_width).abs() < 0.01,
+                "max-width content must be horizontally centered at {viewport_width}x{viewport_height}"
+            );
+            let expected_title_x = content_left + page_pad_x(false);
+            assert!((page_title_left(viewport_width, false) - expected_title_x).abs() < 0.01);
+
+            let card_width = content_width - 2.0 * page_pad_x(false);
+            let layout = traffic_column_widths(false, card_width);
+            assert!(
+                (layout.total_width() - card_width).abs() < 0.01,
+                "traffic columns must fill the card width: {layout:?}"
+            );
+            assert_eq!(layout.right_gap, 0.0);
+            assert!(layout.host + layout.rule > 400.0);
+            assert!(layout.process > 0.0);
+            assert!(layout.close <= 44.0);
+
+            let compact_card_width = 800.0 - 2.0 * page_pad_x(true);
+            let compact = traffic_column_widths(true, compact_card_width);
+            assert!((compact.total_width() - compact_card_width).abs() < 0.01);
+            assert_eq!(compact.right_gap, 0.0);
+            assert_eq!(compact.process, 0.0);
+            assert_eq!(compact.network, 0.0);
+        }
+    }
+
+    #[test]
+    fn smoke_23_manual_check_clears_dismissed_failure_and_restores_drawer_actions() {
+        use crate::update_ui::{UpdateCardState, UpdateDrawerStage, UpdateUiState};
+
+        let dir = temp_dir("manual-check-after-failed-dismiss");
+        let version = "0.3.3-dev-41";
+        let notes = vec![weir_updater::ReleaseNoteSection {
+            title: "Updates".into(),
+            items: vec!["Weak-network transfer".into()],
+        }];
+        let mut update = UpdateUiState::load(&dir, "0.3.3-dev-40", false, false, false);
+        assert!(update.on_available(&dir, version.into(), notes.clone()));
+        assert!(update.begin_download(version));
+        assert!(update.on_download_failed(&dir, version, "Network timeout".into()));
+        assert!(
+            update.dismiss_failed(),
+            "user closes the failed floating card"
+        );
+        assert!(!update.card_is_visible());
+        let fallback = update.drawer_entry().expect(
+            "drawer must keep direct retry actions after closing the floating failure card",
+        );
+        assert_eq!(fallback.stage, UpdateDrawerStage::Failed);
+        assert!(fallback.can_retry());
+
+        weir_updater::set_skipped_version(&dir, version).expect("seed dismissed marker");
+        update.clear_dismissed_for_manual_check(&dir);
+        assert!(
+            weir_updater::load_skipped_version(&dir).is_none(),
+            "explicit manual check clears the dismissed marker for the target"
+        );
+        assert!(update.on_manual_available(&dir, version.into(), notes));
+        assert!(
+            update.card_is_visible(),
+            "manual Available restores the floating card"
+        );
+        assert!(matches!(
+            &update.card,
+            UpdateCardState::Available { version: active, .. } if active == version
+        ));
+        let available = update
+            .drawer_entry()
+            .expect("drawer must expose available update actions immediately");
+        assert_eq!(available.version, version);
+        assert_eq!(available.stage, UpdateDrawerStage::Available);
+        assert!(
+            available.can_view(),
+            "drawer View update action must be available"
+        );
+        assert!(
+            available.can_download(),
+            "drawer Download update action must be available"
+        );
+        assert!(
+            available.can_view() && available.can_download(),
+            "both inline View update and Download update buttons are visible"
+        );
+        assert!(
+            update.begin_download(version),
+            "clicking Download update starts a fresh download"
+        );
+        assert!(matches!(
+            &update.card,
+            UpdateCardState::Downloading { version: active, .. } if active == version
+        ));
+        assert_eq!(
+            update.drawer_entry().map(|entry| entry.stage),
+            Some(UpdateDrawerStage::Downloading)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

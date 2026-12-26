@@ -201,7 +201,7 @@ impl WeirApp {
         h_flex()
             .w_full()
             .flex_shrink_0()
-            .h(px(if compact { 54. } else { 62. }))
+            .h(px(crate::update_ui::bottom_nav_height(compact)))
             .border_t_1()
             .border_color(p.border)
             .bg(p.bg)
@@ -399,18 +399,25 @@ impl Render for WeirApp {
             .on_action(cx.listener(Self::on_go_settings))
             .child(self.render_titlebar(cx))
             .child(content_region)
+            .child(self.render_nav(compact, cx))
             .when_some(capsule, |this, capsule| {
+                let placement = crate::update_ui::bottom_capsule_overlay_placement(compact);
+                debug_assert!(placement.absolute);
+                debug_assert_eq!(placement.flow_height, 0.0);
+                debug_assert!(placement.mouse_passthrough_outside_content);
                 this.child(
                     h_flex()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(placement.bottom))
+                        .h(px(placement.height))
                         .w_full()
-                        .flex_shrink_0()
                         .justify_center()
                         .px(px(if compact { 16. } else { 32. }))
-                        .pb(px(4.))
                         .child(capsule),
                 )
             })
-            .child(self.render_nav(compact, cx))
             .when_some(update_card, |this, card| this.child(card))
             .into_any_element()
     }

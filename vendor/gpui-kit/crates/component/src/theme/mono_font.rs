@@ -12,7 +12,7 @@
 //! `add_fonts`, and Windows lists families under their localized names, so an
 //! English name for a CJK font would look missing when it is not.
 
-use gpui::{App, SharedString, font};
+use gpui::{App, SharedString};
 use gpui_base::TypographyTokens;
 use std::sync::OnceLock;
 
@@ -67,51 +67,25 @@ fn installed_default_mono_font_family(cx: &App) -> SharedString {
         .clone()
 }
 
-/// Whether `family` is installed, answered by resolving it — one lookup —
-/// rather than by enumerating every font on the machine, which costs a
-/// third of a second or more on a desktop with many system fonts and is
-/// paid on the start-up path.
-///
-/// The answer compares resolutions rather than resolved names: `family`
-/// is installed exactly when it and a family that cannot exist resolve to
-/// different fonts, because a family that is not installed resolves to
-/// the same fallback font the missing one does. Comparing names instead
-/// would ask the stub text system of the headless tests for the family of
-/// whatever font registered first, which is whichever family some earlier
-/// code happened to resolve. The comparison is wrong for exactly one
-/// family — the first of GPUI's fallback stack that resolves (Helvetica on
-/// macOS, for instance), which is the missing family's resolution too —
-/// and the probes only ask about the platform's monospace defaults, none
-/// of which is a fallback-stack family.
-///
-/// Resolving panics where no font at all is installed (the web, before the
-/// application adds its own), so the caller guards for that first.
+/// Whether `family` is installed, answered from GPUI's installed family list.
+/// Enumeration runs once per process and avoids resolving a deliberately
+/// missing probe family, which GPUI would log as a font-load warning.
 pub(super) fn family_is_installed(cx: &App, family: &str) -> bool {
-    let text_system = cx.text_system();
-    let installed = text_system.resolve_font(&font(family));
-    let missing = text_system.resolve_font(&font(MISSING_FONT_FAMILY));
-    installed != missing
+    installed_font_names(cx)
+        .iter()
+        .any(|installed| installed.eq_ignore_ascii_case(family))
 }
-
-/// A family nothing installs, so what it resolves to is the text system's
-/// fallback for a missing family.
-const MISSING_FONT_FAMILY: &str = "gpui-kit-font-that-is-not-installed";
 
 /// Whether the text system has no fonts at all: the web, before the
 /// application adds its own, where resolving would panic and there is
 /// nothing to pick anyway. Enumerating the families is cheap there (they
-/// are the application's own embedded fonts); on the desktop it would be
-/// the full system scan the probes exist to avoid, so it is never asked.
+/// are the application's own embedded fonts); on the desktop it is cached
+/// for the single startup probe.
 pub(super) fn no_fonts_installed(cx: &App) -> bool {
     cfg!(target_family = "wasm") && installed_font_names(cx).is_empty()
 }
 
 /// The families installed on the machine, listed once per process.
-///
-/// Enumerating fonts costs around a hundred milliseconds on macOS, so the
-/// desktop probes resolve single families instead
-/// ([`family_is_installed`]); this list is only read where the web
-/// start-up needs to know whether any font exists at all.
 pub(super) fn installed_font_names(cx: &App) -> &'static [String] {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     NAMES.get_or_init(|| cx.text_system().all_font_names())
@@ -150,9 +124,7 @@ mod tests {
     #[gpui::test]
     fn nothing_is_installed_on_a_stub_text_system(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            assert!(!family_is_installed(cx, "Menlo"));
-            assert!(!family_is_installed(cx, "Monaco"));
-            assert!(!family_is_installed(cx, MISSING_FONT_FAMILY));
+            assert!(!family_is_installed(cx, "not-a-real-family"));
         });
     }
 
@@ -200,11 +172,12 @@ mod tests {
             {
                 assert_eq!(
                     family_is_installed(cx, candidate),
-                    enumerated.iter().any(|name| name.as_str() == candidate),
-                    "{candidate:?} must answer by resolution as it did by enumeration"
+                    enumerated
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(candidate)),
+                    "{candidate:?} must answer from the enumerated family list"
                 );
             }
-            assert!(!family_is_installed(cx, MISSING_FONT_FAMILY));
             assert!(!family_is_installed(cx, "not-a-real-family"));
         });
     }

@@ -22,6 +22,7 @@ mod mock;
 mod node_detail_ui;
 mod os_integration;
 mod overview;
+mod page_layout;
 mod prefs;
 mod proxies;
 mod radial;

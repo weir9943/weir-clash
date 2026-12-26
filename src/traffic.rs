@@ -2,19 +2,442 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, SelectionKey, Sizable as _, h_flex,
-    table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
+    ActiveTheme as _, Icon, IconName, SelectionKey, h_flex,
+    scroll::ScrollableElement as _,
+    table::{Column, ColumnSort, TableDelegate, TableState},
     v_flex,
 };
 use gpui_kit::*;
 
 use crate::app::{WeirApp, is_compact};
 use crate::mock::{ConnectionRow, Snapshot, format_bytes, format_duration};
-use crate::theme::{MONO_FAMILY, palette, tnum};
+use crate::theme::{MONO_FAMILY, Palette, palette, tnum};
 use crate::widgets::{sans_title, search_input};
 use weir_contract::{ConnectionSnapshot, weir_text};
 
 const SCROLL_LOCK_MS: u64 = 450;
+const TRAFFIC_ROW_PAD_X: f32 = 14.;
+const TRAFFIC_COL_GAP: f32 = 10.;
+const TRAFFIC_COMPACT_COL_GAP: f32 = 8.;
+const TRAFFIC_FLEX_HOST: f32 = 3.0;
+const TRAFFIC_FLEX_PROCESS: f32 = 1.5;
+const TRAFFIC_FLEX_RULE: f32 = 2.5;
+const TRAFFIC_NETWORK_WIDTH: f32 = 64.;
+const TRAFFIC_UPLOAD_WIDTH: f32 = 88.;
+const TRAFFIC_DOWNLOAD_WIDTH: f32 = 96.;
+const TRAFFIC_DURATION_WIDTH: f32 = 72.;
+const TRAFFIC_CLOSE_WIDTH: f32 = 44.;
+const TRAFFIC_COMPACT_UPLOAD_WIDTH: f32 = 76.;
+const TRAFFIC_COMPACT_DOWNLOAD_WIDTH: f32 = 84.;
+const TRAFFIC_COMPACT_DURATION_WIDTH: f32 = 64.;
+const TRAFFIC_COMPACT_CLOSE_WIDTH: f32 = 40.;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrafficColumnWidths {
+    pub container_width: f32,
+    pub inner_width: f32,
+    pub host: f32,
+    pub process: f32,
+    pub rule: f32,
+    pub network: f32,
+    pub upload: f32,
+    pub download: f32,
+    pub duration: f32,
+    pub close: f32,
+    pub gap: f32,
+    pub columns: usize,
+    pub right_gap: f32,
+}
+
+#[cfg(test)]
+impl TrafficColumnWidths {
+    pub(crate) fn column_sum(&self) -> f32 {
+        self.host
+            + self.process
+            + self.rule
+            + self.network
+            + self.upload
+            + self.download
+            + self.duration
+            + self.close
+    }
+
+    pub(crate) fn total_width(&self) -> f32 {
+        self.column_sum()
+            + self.gap * self.columns.saturating_sub(1) as f32
+            + TRAFFIC_ROW_PAD_X * 2.0
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn traffic_column_widths(compact: bool, container_width: f32) -> TrafficColumnWidths {
+    let gap = if compact {
+        TRAFFIC_COMPACT_COL_GAP
+    } else {
+        TRAFFIC_COL_GAP
+    };
+    let columns: usize = if compact { 6 } else { 8 };
+    let network = if compact { 0.0 } else { TRAFFIC_NETWORK_WIDTH };
+    let upload = if compact {
+        TRAFFIC_COMPACT_UPLOAD_WIDTH
+    } else {
+        TRAFFIC_UPLOAD_WIDTH
+    };
+    let download = if compact {
+        TRAFFIC_COMPACT_DOWNLOAD_WIDTH
+    } else {
+        TRAFFIC_DOWNLOAD_WIDTH
+    };
+    let duration = if compact {
+        TRAFFIC_COMPACT_DURATION_WIDTH
+    } else {
+        TRAFFIC_DURATION_WIDTH
+    };
+    let close = if compact {
+        TRAFFIC_COMPACT_CLOSE_WIDTH
+    } else {
+        TRAFFIC_CLOSE_WIDTH
+    };
+    let process_weight = if compact { 0.0 } else { TRAFFIC_FLEX_PROCESS };
+    let total_weight = TRAFFIC_FLEX_HOST + process_weight + TRAFFIC_FLEX_RULE;
+    let inner_width = (container_width - TRAFFIC_ROW_PAD_X * 2.0).max(0.0);
+    let gaps_width = gap * columns.saturating_sub(1) as f32;
+    let fixed_width = network + upload + download + duration + close;
+    let flex_space = (inner_width - fixed_width - gaps_width).max(0.0);
+    let host = flex_space * TRAFFIC_FLEX_HOST / total_weight;
+    let process = flex_space * process_weight / total_weight;
+    let rule = flex_space * TRAFFIC_FLEX_RULE / total_weight;
+    let mut layout = TrafficColumnWidths {
+        container_width,
+        inner_width,
+        host,
+        process,
+        rule,
+        network,
+        upload,
+        download,
+        duration,
+        close,
+        gap,
+        columns,
+        right_gap: 0.0,
+    };
+    layout.right_gap = (container_width - layout.total_width()).max(0.0);
+    layout
+}
+
+fn traffic_flex_cell(weight: f32, child: impl IntoElement) -> impl IntoElement {
+    h_flex().flex_1().flex_grow(weight).min_w_0().child(child)
+}
+
+fn traffic_fixed_cell(width: f32, child: impl IntoElement) -> impl IntoElement {
+    h_flex()
+        .w(px(width))
+        .flex_shrink_0()
+        .min_w_0()
+        .justify_end()
+        .child(child)
+}
+
+fn render_traffic_header(p: Palette, compact: bool) -> AnyElement {
+    let gap = if compact {
+        TRAFFIC_COMPACT_COL_GAP
+    } else {
+        TRAFFIC_COL_GAP
+    };
+    let mut cells = Vec::new();
+    cells.push(
+        traffic_flex_cell(
+            TRAFFIC_FLEX_HOST,
+            div().min_w_0().truncate().child(weir_text!("主机", "Host")),
+        )
+        .into_any_element(),
+    );
+    if !compact {
+        cells.push(
+            traffic_flex_cell(
+                TRAFFIC_FLEX_PROCESS,
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(weir_text!("进程", "Process")),
+            )
+            .into_any_element(),
+        );
+    }
+    cells.push(
+        traffic_flex_cell(
+            TRAFFIC_FLEX_RULE,
+            div().min_w_0().truncate().child(weir_text!("规则", "Rule")),
+        )
+        .into_any_element(),
+    );
+    if !compact {
+        cells.push(
+            traffic_fixed_cell(
+                TRAFFIC_NETWORK_WIDTH,
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(weir_text!("协议", "Protocol")),
+            )
+            .into_any_element(),
+        );
+    }
+    cells.push(
+        traffic_fixed_cell(
+            if compact {
+                TRAFFIC_COMPACT_UPLOAD_WIDTH
+            } else {
+                TRAFFIC_UPLOAD_WIDTH
+            },
+            div().child(weir_text!("上传", "Upload")),
+        )
+        .into_any_element(),
+    );
+    cells.push(
+        traffic_fixed_cell(
+            if compact {
+                TRAFFIC_COMPACT_DOWNLOAD_WIDTH
+            } else {
+                TRAFFIC_DOWNLOAD_WIDTH
+            },
+            div().child(weir_text!("下载", "Download")),
+        )
+        .into_any_element(),
+    );
+    cells.push(
+        traffic_fixed_cell(
+            if compact {
+                TRAFFIC_COMPACT_DURATION_WIDTH
+            } else {
+                TRAFFIC_DURATION_WIDTH
+            },
+            div().child(weir_text!("时长", "Duration")),
+        )
+        .into_any_element(),
+    );
+    cells.push(
+        traffic_fixed_cell(
+            if compact {
+                TRAFFIC_COMPACT_CLOSE_WIDTH
+            } else {
+                TRAFFIC_CLOSE_WIDTH
+            },
+            div(),
+        )
+        .into_any_element(),
+    );
+    h_flex()
+        .w_full()
+        .h(px(34.))
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(gap))
+        .px(px(TRAFFIC_ROW_PAD_X))
+        .border_b_1()
+        .border_color(p.border)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.muted)
+        .children(cells)
+        .into_any_element()
+}
+
+fn render_traffic_row(
+    conn: &ConnectionRow,
+    compact: bool,
+    p: Palette,
+    weak: &WeakEntity<WeirApp>,
+) -> AnyElement {
+    let gap = if compact {
+        TRAFFIC_COMPACT_COL_GAP
+    } else {
+        TRAFFIC_COL_GAP
+    };
+    let mut cells = Vec::new();
+    cells.push(
+        traffic_flex_cell(
+            TRAFFIC_FLEX_HOST,
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(p.fg)
+                .child(conn.host.clone()),
+        )
+        .into_any_element(),
+    );
+    if !compact {
+        cells.push(
+            traffic_flex_cell(
+                TRAFFIC_FLEX_PROCESS,
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(p.muted)
+                    .child(conn.process.clone()),
+            )
+            .into_any_element(),
+        );
+    }
+    cells.push(
+        traffic_flex_cell(
+            TRAFFIC_FLEX_RULE,
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(p.muted)
+                .child(conn.rule.clone()),
+        )
+        .into_any_element(),
+    );
+    if !compact {
+        cells.push(
+            traffic_fixed_cell(
+                TRAFFIC_NETWORK_WIDTH,
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MONO_FAMILY)
+                    .text_size(px(10.5))
+                    .text_color(p.muted)
+                    .child(conn.network.clone()),
+            )
+            .into_any_element(),
+        );
+    }
+    cells.push(
+        traffic_fixed_cell(
+            if compact {
+                TRAFFIC_COMPACT_UPLOAD_WIDTH
+            } else {
+                TRAFFIC_UPLOAD_WIDTH
+            },
+            div()
+                .font_family(MONO_FAMILY)
+                .font_features(tnum())
+                .text_size(px(11.5))
+                .text_color(p.fg)
+                .child(format_bytes(conn.upload)),
+        )
+        .into_any_element(),
+    );
+    cells.push(
+        traffic_fixed_cell(
+            if compact {
+                TRAFFIC_COMPACT_DOWNLOAD_WIDTH
+            } else {
+                TRAFFIC_DOWNLOAD_WIDTH
+            },
+            div()
+                .font_family(MONO_FAMILY)
+                .font_features(tnum())
+                .text_size(px(11.5))
+                .text_color(p.fg)
+                .child(format_bytes(conn.download)),
+        )
+        .into_any_element(),
+    );
+    cells.push(
+        traffic_fixed_cell(
+            if compact {
+                TRAFFIC_COMPACT_DURATION_WIDTH
+            } else {
+                TRAFFIC_DURATION_WIDTH
+            },
+            div()
+                .font_family(MONO_FAMILY)
+                .font_features(tnum())
+                .text_size(px(11.))
+                .text_color(p.muted)
+                .child(format_duration(conn.duration_secs)),
+        )
+        .into_any_element(),
+    );
+    let weak = weak.clone();
+    let conn_id = conn.conn_id.clone();
+    let close = div()
+        .id(SharedString::from(format!("close-conn:{conn_id}")))
+        .role(Role::Button)
+        .aria_label(weir_text!("关闭连接", "Close connection"))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(px(6.))
+        .text_color(p.muted)
+        .hover(move |style| style.bg(p.hover).text_color(p.red))
+        .on_click(move |_, _window, cx| {
+            let conn_id = conn_id.clone();
+            let _ = weak.update(cx, |app, cx| {
+                app.close_connection(conn_id, cx);
+            });
+        })
+        .child(Icon::new(IconName::Close).text_size(px(12.)));
+    cells.push(
+        traffic_fixed_cell(
+            if compact {
+                TRAFFIC_COMPACT_CLOSE_WIDTH
+            } else {
+                TRAFFIC_CLOSE_WIDTH
+            },
+            close,
+        )
+        .into_any_element(),
+    );
+    h_flex()
+        .id(SharedString::from(format!("traffic-row:{}", conn.conn_id)))
+        .w_full()
+        .h(px(34.))
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(gap))
+        .px(px(TRAFFIC_ROW_PAD_X))
+        .border_b_1()
+        .border_color(p.border)
+        .hover(move |style| style.bg(p.hover))
+        .children(cells)
+        .into_any_element()
+}
+
+fn render_traffic_empty(p: Palette, filtered: bool) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .text_size(px(13.))
+        .text_color(p.muted)
+        .child(if filtered {
+            weir_text!("没有匹配的连接", "No matching connections")
+        } else {
+            weir_text!("暂无活动连接", "No active connections")
+        })
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(p.faint)
+                .child(if filtered {
+                    weir_text!(
+                        "换个主机、进程或规则关键词试试。",
+                        "Try a different host, process, or rule keyword."
+                    )
+                } else {
+                    weir_text!(
+                        "有流量经过时，连接会实时显示在这里。",
+                        "Connections show up here live as traffic flows."
+                    )
+                }),
+        )
+        .into_any_element()
+}
 
 pub struct ConnectionsDelegate {
     /// Display order rows. Frozen (hover/scroll) keeps surviving row order while
@@ -362,6 +785,13 @@ impl ConnectionsDelegate {
         self.visible.get(row_ix).and_then(|ix| self.all.get(*ix))
     }
 
+    pub(crate) fn visible_rows(&self) -> Vec<ConnectionRow> {
+        self.visible
+            .iter()
+            .filter_map(|ix| self.all.get(*ix).cloned())
+            .collect()
+    }
+
     #[cfg(test)]
     fn new_for_test(connections: Vec<ConnectionSnapshot>) -> Self {
         let mut this = Self {
@@ -612,9 +1042,11 @@ impl WeirApp {
     pub(crate) fn render_traffic(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(self.dark);
         let compact = is_compact(window);
-        let pad_x = if compact { 28. } else { 48. };
+        let pad_x = crate::page_layout::page_pad_x(compact);
         let visible_count = self.traffic_table.read(cx).delegate().visible_count();
         let total_count = self.traffic_table.read(cx).delegate().total_count();
+        let rows = self.traffic_table.read(cx).delegate().visible_rows();
+        let filtered = !self.traffic_filter.read(cx).value().trim().is_empty();
 
         let header = h_flex().w_full().items_end().justify_between().child(
             v_flex()
@@ -656,6 +1088,23 @@ impl WeirApp {
 
         let table_for_scroll = self.traffic_table.clone();
         let weak_hover = cx.weak_entity();
+        let weak_rows = cx.weak_entity();
+        let table_body = if rows.is_empty() {
+            render_traffic_empty(p, filtered)
+        } else {
+            let row_elements: Vec<AnyElement> = rows
+                .iter()
+                .map(|conn| render_traffic_row(conn, compact, p, &weak_rows))
+                .collect();
+            div()
+                .id("traffic-rows-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(v_flex().w_full().children(row_elements))
+                .into_any_element()
+        };
         let table_card = v_flex()
             .id("traffic-table-card")
             .relative()
@@ -679,17 +1128,8 @@ impl WeirApp {
                     cx.notify();
                 });
             })
-            .child(
-                div().flex_1().min_h_0().w_full().pb(px(8.)).child(
-                    DataTable::new(&self.traffic_table)
-                        .accessibility_label(weir_text!("活动连接", "Active connections"))
-                        .bordered(false)
-                        .stripe(false)
-                        .header_row_height(px(34.))
-                        .small()
-                        .scrollbar_visible(true, true),
-                ),
-            )
+            .child(render_traffic_header(p, compact))
+            .child(table_body)
             .child(
                 div()
                     .absolute()
@@ -706,13 +1146,22 @@ impl WeirApp {
 
         v_flex()
             .size_full()
-            .px(px(pad_x))
-            .pt(px(if compact { 12. } else { 20. }))
-            .pb(px(if compact { 8. } else { 12. }))
-            .child(header)
-            .child(self.traffic_chart.clone())
-            .child(filter_row)
-            .child(table_card)
+            .items_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(crate::page_layout::PAGE_MAX_WIDTH))
+                    .mx_auto()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(pad_x))
+                    .pt(px(if compact { 12. } else { 20. }))
+                    .pb(px(if compact { 8. } else { 12. }))
+                    .child(header)
+                    .child(self.traffic_chart.clone())
+                    .child(filter_row)
+                    .child(table_card),
+            )
             .into_any_element()
     }
 }

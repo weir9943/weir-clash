@@ -1,8 +1,6 @@
-use std::fs;
-use std::io::Read;
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +21,11 @@ use crate::verify::{sha256_hex, verify_manifest_bytes};
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_SIG_BYTES: usize = 64 * 1024;
 const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
+const TRANSFER_MAX_ATTEMPTS: usize = 3;
+const TRANSFER_RETRY_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckErrorKind {
@@ -320,7 +322,7 @@ impl UpdateEngine {
         &self,
         track: UpdateTrack,
         mode: UpdateMode,
-        proxy_port: Option<u16>,
+        session: &mut TransferSession<'_>,
         manual: bool,
         expected_version: Option<&str>,
         progress: &(dyn Fn(StageProgress) + Send + Sync),
@@ -393,7 +395,7 @@ impl UpdateEngine {
             UpdateMode::Auto => {
                 match self.stage_release_package(
                     release,
-                    proxy_port,
+                    session,
                     &manifest.release_notes,
                     progress,
                 ) {
@@ -487,8 +489,14 @@ impl UpdateEngine {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
-        let mut response = match http_get(feed_url, etag.as_deref(), proxy_port, MAX_MANIFEST_BYTES)
-        {
+        let mut session = TransferSession::new(&self.home, proxy_port);
+        let mut response = match http_get(
+            &mut session,
+            "manifest",
+            feed_url,
+            etag.as_deref(),
+            MAX_MANIFEST_BYTES,
+        ) {
             Ok(response) => response,
             Err(err) => {
                 let mut error = err.into_check_error();
@@ -528,7 +536,7 @@ impl UpdateEngine {
                     return self.finish_verified_manifest(
                         track,
                         mode,
-                        proxy_port,
+                        &mut session,
                         manual,
                         expected_version,
                         progress,
@@ -545,7 +553,8 @@ impl UpdateEngine {
                 target: "weir::updater",
                 "cached manifest unavailable for HTTP 304; refetching full manifest"
             );
-            response = match http_get(feed_url, None, proxy_port, MAX_MANIFEST_BYTES) {
+            response = match http_get(&mut session, "manifest", feed_url, None, MAX_MANIFEST_BYTES)
+            {
                 Ok(response) => response,
                 Err(err) => {
                     let mut error = err.into_check_error();
@@ -567,15 +576,20 @@ impl UpdateEngine {
             ));
         }
         let signature_url = sibling_signature_url(feed_url);
-        let signature_response =
-            match http_get(&signature_url, None, proxy_port, MAX_MANIFEST_SIG_BYTES) {
-                Ok(response) => response,
-                Err(err) => {
-                    let mut error = err.into_check_error();
-                    error.detail = format!("manifest signature fetch failed: {}", error.detail);
-                    return CheckOutcome::Error(error);
-                }
-            };
+        let signature_response = match http_get(
+            &mut session,
+            "manifest_signature",
+            &signature_url,
+            None,
+            MAX_MANIFEST_SIG_BYTES,
+        ) {
+            Ok(response) => response,
+            Err(err) => {
+                let mut error = err.into_check_error();
+                error.detail = format!("manifest signature fetch failed: {}", error.detail);
+                return CheckOutcome::Error(error);
+            }
+        };
         if signature_response.status != 200 {
             return CheckOutcome::Error(CheckError::new(
                 CheckErrorKind::SourceRejected,
@@ -620,7 +634,7 @@ impl UpdateEngine {
         self.finish_verified_manifest(
             track,
             mode,
-            proxy_port,
+            &mut session,
             manual,
             expected_version,
             progress,
@@ -696,7 +710,7 @@ impl UpdateEngine {
     fn stage_release_package(
         &self,
         release: &TrackRelease,
-        proxy_port: Option<u16>,
+        session: &mut TransferSession<'_>,
         release_notes: &[ReleaseNoteSection],
         progress: &(dyn Fn(StageProgress) + Send + Sync),
     ) -> Result<StagedPackage, String> {
@@ -732,29 +746,44 @@ impl UpdateEngine {
                 progress(StageProgress::Downloading { downloaded, total });
             }
         };
-        let response = http_get_with_progress(
-            &package.url,
-            None,
-            proxy_port,
-            MAX_PACKAGE_BYTES,
-            Some(&on_chunk),
-        )
-        .map_err(|err| format!("package download failed: {}", err.detail()))?;
-        if response.status != 200 {
-            return Err(format!(
-                "package download returned HTTP {}",
-                response.status
-            ));
+        let part_path = self.package_part_path(release, &expected_sha)?;
+        fs::create_dir_all(self.dir())
+            .map_err(|err| format!("cannot create updater directory: {err}"))?;
+        if let Ok(entries) = fs::read_dir(self.dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".part") && entry.path() != part_path {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
+        let download = download_package_to_part(
+            session,
+            "package",
+            &package.url,
+            package.size,
+            &part_path,
+            &on_chunk,
+        );
+        let bytes = match download {
+            Ok(bytes) => {
+                let _ = fs::remove_file(&part_path);
+                bytes
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("package download failed: {}", err.detail()));
+            }
+        };
         progress(StageProgress::Verifying);
-        if package.size > 0 && response.body.len() as u64 != package.size {
+        if package.size > 0 && bytes.len() as u64 != package.size {
             return Err(format!(
                 "package size mismatch: expected {} bytes, got {}",
                 package.size,
-                response.body.len()
+                bytes.len()
             ));
         }
-        let actual = sha256_hex(&response.body);
+        let actual = sha256_hex(&bytes);
         if !actual.eq_ignore_ascii_case(&expected_sha) {
             return Err("package sha256 mismatch".to_string());
         }
@@ -762,7 +791,7 @@ impl UpdateEngine {
             &self.home,
             &release.version,
             &release.lang,
-            &response.body,
+            &bytes,
             &expected_sha,
             release_notes,
         )?;
@@ -771,6 +800,30 @@ impl UpdateEngine {
             return Err(err);
         }
         Ok(staged)
+    }
+
+    fn package_part_path(
+        &self,
+        release: &TrackRelease,
+        expected_sha: &str,
+    ) -> Result<PathBuf, String> {
+        let safe_version = crate::package::safe_version_component(&release.version)?;
+        let lang: String = release
+            .lang
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .collect();
+        let lang = if lang.is_empty() {
+            "unknown".to_string()
+        } else {
+            lang
+        };
+        let digest_prefix = &expected_sha[..expected_sha.len().min(12)];
+        Ok(self.dir().join(format!(
+            "package-{safe_version}-{lang}-{digest_prefix}.part"
+        )))
     }
 
     fn record_status(&self, track: UpdateTrack, status: &str, detail: &str) {
@@ -970,6 +1023,8 @@ fn is_timeout_detail(detail: &str) -> bool {
         || lower.contains("timeout")
         || lower.contains("time out")
         || lower.contains("deadline exceeded")
+        || lower.contains("10060")
+        || lower.contains("wsaetimedout")
 }
 
 fn validate_release_package(release: &TrackRelease) -> Result<(), String> {
@@ -1100,25 +1155,171 @@ impl HttpError {
     }
 }
 
-fn http_get(
-    url: &str,
-    etag: Option<&str>,
+#[derive(Debug)]
+struct TransferSession<'a> {
+    home: &'a Path,
     proxy_port: Option<u16>,
-    max_body: usize,
-) -> Result<HttpResponse, HttpError> {
-    http_get_with_progress(url, etag, proxy_port, max_body, None)
+    proxy_exhausted: bool,
 }
 
-fn http_get_with_progress(
+impl<'a> TransferSession<'a> {
+    fn new(home: &'a Path, proxy_port: Option<u16>) -> Self {
+        Self {
+            home,
+            proxy_port,
+            proxy_exhausted: false,
+        }
+    }
+
+    fn effective_proxy_port(&self) -> Option<u16> {
+        if self.proxy_exhausted {
+            None
+        } else {
+            self.proxy_port
+        }
+    }
+
+    fn mark_proxy_exhausted(&mut self, phase: &str) {
+        if self.proxy_port.is_some() && !self.proxy_exhausted {
+            self.proxy_exhausted = true;
+            self.log_route(phase, "proxy -> retry -> direct_fallback");
+        }
+    }
+
+    fn log_route(&self, phase: &str, transition: &str) {
+        append_route_log(self.home, phase, transition);
+    }
+}
+
+fn append_route_log(home: &Path, phase: &str, transition: &str) {
+    if !home.is_absolute() {
+        return;
+    }
+    let paths = weir_contract::RuntimePaths::new(home.to_path_buf());
+    let Some(parent) = paths.supervisor_log.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let line = format!(
+        "[{}] [updater] route phase={} {}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        phase,
+        transition
+    );
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.supervisor_log)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn with_route_retries<T, F>(
+    session: &mut TransferSession<'_>,
+    phase: &str,
+    mut operation: F,
+) -> Result<T, HttpError>
+where
+    F: FnMut(Option<u16>, bool) -> Result<T, HttpError>,
+{
+    let mut proxy_error = None;
+    if let Some(port) = session.effective_proxy_port() {
+        for attempt in 1..=TRANSFER_MAX_ATTEMPTS {
+            match operation(Some(port), true) {
+                Ok(value) => {
+                    session.log_route(phase, "path=proxy status=ok");
+                    return Ok(value);
+                }
+                Err(err @ HttpError::Source(_)) => return Err(err),
+                Err(err) => {
+                    if attempt < TRANSFER_MAX_ATTEMPTS {
+                        session.log_route(
+                            phase,
+                            &format!(
+                                "proxy -> retry attempt={}/{}",
+                                attempt + 1,
+                                TRANSFER_MAX_ATTEMPTS
+                            ),
+                        );
+                        std::thread::sleep(TRANSFER_RETRY_BACKOFF[attempt - 1]);
+                    } else {
+                        proxy_error = Some(err);
+                    }
+                }
+            }
+        }
+        session.mark_proxy_exhausted(phase);
+    }
+    let direct_label = if session.proxy_port.is_some() {
+        "direct_fallback"
+    } else {
+        "direct"
+    };
+    for attempt in 1..=TRANSFER_MAX_ATTEMPTS {
+        match operation(None, false) {
+            Ok(value) => {
+                session.log_route(phase, &format!("path={direct_label} status=ok"));
+                return Ok(value);
+            }
+            Err(err @ HttpError::Source(_)) => return Err(err),
+            Err(err) => {
+                if attempt < TRANSFER_MAX_ATTEMPTS {
+                    session.log_route(
+                        phase,
+                        &format!(
+                            "{direct_label} -> retry attempt={}/{}",
+                            attempt + 1,
+                            TRANSFER_MAX_ATTEMPTS
+                        ),
+                    );
+                    std::thread::sleep(TRANSFER_RETRY_BACKOFF[attempt - 1]);
+                } else if let Some(proxy_error) = proxy_error {
+                    return Err(HttpError::merge(proxy_error, err));
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err(HttpError::transport("transfer retries exhausted", false))
+}
+
+struct RawHttpResponse {
+    status: u16,
+    etag: Option<String>,
+    location: Option<String>,
+    content_range: Option<String>,
+    response: ureq::Response,
+}
+
+impl RawHttpResponse {
+    fn new(status: u16, response: ureq::Response) -> Self {
+        Self {
+            status,
+            etag: response.header("etag").map(str::to_string),
+            location: response.header("location").map(str::to_string),
+            content_range: response.header("content-range").map(str::to_string),
+            response,
+        }
+    }
+}
+
+fn http_get(
+    session: &mut TransferSession<'_>,
+    phase: &str,
     url: &str,
     etag: Option<&str>,
-    proxy_port: Option<u16>,
     max_body: usize,
-    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> Result<HttpResponse, HttpError> {
     let mut current = url.to_string();
     for _ in 0..5 {
-        let response = request_with_proxy(&current, etag, proxy_port, max_body, on_progress)?;
+        let response = with_route_retries(session, phase, |proxy_port, via_proxy| {
+            let raw = open_response(proxy_port, via_proxy, &current, etag, None)?;
+            read_http_response(raw, max_body, via_proxy)
+        })?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response.location.as_deref() else {
                 return Err(HttpError::Source(
@@ -1133,6 +1334,83 @@ fn http_get_with_progress(
     Err(HttpError::Source("too many redirects".to_string()))
 }
 
+fn read_http_response(
+    raw: RawHttpResponse,
+    max_body: usize,
+    via_proxy: bool,
+) -> Result<HttpResponse, HttpError> {
+    let RawHttpResponse {
+        status,
+        etag,
+        location,
+        response,
+        ..
+    } = raw;
+    if status == 304 {
+        return Ok(HttpResponse {
+            status,
+            body: Vec::new(),
+            etag,
+            location,
+        });
+    }
+    let mut body = Vec::new();
+    let mut reader = response
+        .into_reader()
+        .take((max_body as u64).saturating_add(1));
+    reader
+        .read_to_end(&mut body)
+        .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
+    if body.len() > max_body {
+        return Err(HttpError::Source(format!(
+            "response exceeded {max_body} byte limit"
+        )));
+    }
+    Ok(HttpResponse {
+        status,
+        body,
+        etag,
+        location,
+    })
+}
+
+fn open_response(
+    route_port: Option<u16>,
+    via_proxy: bool,
+    url: &str,
+    etag: Option<&str>,
+    range: Option<u64>,
+) -> Result<RawHttpResponse, HttpError> {
+    let https_only = !allow_local_http(url);
+    let connector = tls_connector()?;
+    let proxy = if via_proxy {
+        let port =
+            route_port.ok_or_else(|| HttpError::transport("missing local proxy port", true))?;
+        let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}"))
+            .map_err(|err| HttpError::transport(err.to_string(), true))?;
+        Some(proxy)
+    } else {
+        None
+    };
+    let agent = build_agent(https_only, proxy, connector);
+    let mut req = agent.get(url);
+    if let Some(etag) = etag {
+        req = req.set("If-None-Match", etag);
+    }
+    if let Some(offset) = range {
+        req = req.set("Range", &format!("bytes={offset}-"));
+    }
+    match req.call() {
+        Ok(response) => {
+            let status = response.status();
+            Ok(RawHttpResponse::new(status, response))
+        }
+        Err(ureq::Error::Status(304, response)) => Ok(RawHttpResponse::new(304, response)),
+        Err(ureq::Error::Status(code, _)) => Err(HttpError::Source(format!("HTTP {code}"))),
+        Err(err) => Err(HttpError::transport(err.to_string(), via_proxy)),
+    }
+}
+
 fn tls_connector() -> Result<Arc<ureq::native_tls::TlsConnector>, HttpError> {
     ureq::native_tls::TlsConnector::new()
         .map(Arc::new)
@@ -1145,7 +1423,9 @@ fn build_agent(
     connector: Arc<ureq::native_tls::TlsConnector>,
 ) -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
+        .timeout_connect(HTTP_CONNECT_TIMEOUT)
+        .timeout_read(HTTP_READ_IDLE_TIMEOUT)
+        .timeout_write(HTTP_WRITE_TIMEOUT)
         .https_only(https_only)
         .redirects(0)
         .tls_connector(connector);
@@ -1155,96 +1435,157 @@ fn build_agent(
     builder.build()
 }
 
-fn request_with_proxy(
-    url: &str,
-    etag: Option<&str>,
-    proxy_port: Option<u16>,
-    max_body: usize,
-    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
-) -> Result<HttpResponse, HttpError> {
-    let https_only = !allow_local_http(url);
-    let connector = tls_connector()?;
-    if let Some(port) = proxy_port
-        && let Ok(proxy) = ureq::Proxy::new(format!("http://127.0.0.1:{port}"))
-    {
-        let agent = build_agent(https_only, Some(proxy), connector.clone());
-        match request(&agent, url, etag, max_body, true, on_progress) {
-            Ok(response) => return Ok(response),
-            Err(proxy_err) => {
-                let agent = build_agent(https_only, None, connector);
-                return match request(&agent, url, etag, max_body, false, on_progress) {
-                    Ok(response) => Ok(response),
-                    Err(direct_err) => Err(HttpError::merge(proxy_err, direct_err)),
-                };
-            }
-        }
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
     }
-    let agent = build_agent(https_only, None, connector);
-    request(&agent, url, etag, max_body, false, on_progress)
+    let total = if total.trim() == "*" {
+        0
+    } else {
+        total.trim().parse::<u64>().ok()?
+    };
+    Some((start, total))
 }
 
-fn request(
-    agent: &ureq::Agent,
+fn download_package_to_part(
+    session: &mut TransferSession<'_>,
+    phase: &str,
     url: &str,
-    etag: Option<&str>,
-    max_body: usize,
+    expected_size: u64,
+    part_path: &Path,
+    on_chunk: &(dyn Fn(u64) + Send + Sync),
+) -> Result<Vec<u8>, HttpError> {
+    with_route_retries(session, phase, |proxy_port, via_proxy| {
+        download_package_attempt(
+            url,
+            proxy_port,
+            via_proxy,
+            expected_size,
+            part_path,
+            on_chunk,
+        )
+    })
+}
+
+fn download_package_attempt(
+    url: &str,
+    route_port: Option<u16>,
     via_proxy: bool,
-    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
-) -> Result<HttpResponse, HttpError> {
-    let mut req = agent.get(url);
-    if let Some(etag) = etag {
-        req = req.set("If-None-Match", etag);
-    }
-    match req.call() {
-        Ok(resp) => {
-            let status = resp.status();
-            let etag = resp.header("etag").map(str::to_string);
-            let location = resp.header("location").map(str::to_string);
-            let mut body = Vec::new();
-            let mut reader = resp.into_reader().take((max_body as u64).saturating_add(1));
-            if let Some(progress) = on_progress {
-                let mut buffer = [0u8; 64 * 1024];
-                loop {
-                    let read = reader
-                        .read(&mut buffer)
-                        .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
-                    if read == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&buffer[..read]);
-                    if body.len() > max_body {
-                        return Err(HttpError::Source(format!(
-                            "response exceeded {max_body} byte limit"
-                        )));
-                    }
-                    progress(body.len() as u64);
-                }
-            } else {
-                reader
-                    .read_to_end(&mut body)
-                    .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
-                if body.len() > max_body {
-                    return Err(HttpError::Source(format!(
-                        "response exceeded {max_body} byte limit"
-                    )));
-                }
-            }
-            Ok(HttpResponse {
-                status,
-                body,
-                etag,
-                location,
-            })
+    expected_size: u64,
+    part_path: &Path,
+    on_chunk: &(dyn Fn(u64) + Send + Sync),
+) -> Result<Vec<u8>, HttpError> {
+    let mut current = url.to_string();
+    for _ in 0..5 {
+        let offset = fs::metadata(part_path).map(|meta| meta.len()).unwrap_or(0);
+        let raw = open_response(
+            route_port,
+            via_proxy,
+            &current,
+            None,
+            (offset > 0).then_some(offset),
+        )?;
+        let RawHttpResponse {
+            status,
+            location,
+            content_range,
+            response,
+            ..
+        } = raw;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = location.as_deref() else {
+                return Err(HttpError::Source(
+                    "redirect response is missing Location".to_string(),
+                ));
+            };
+            current = resolve_trusted_redirect(&current, location).map_err(HttpError::Source)?;
+            continue;
         }
-        Err(ureq::Error::Status(304, resp)) => Ok(HttpResponse {
-            status: 304,
-            body: Vec::new(),
-            etag: resp.header("etag").map(str::to_string),
-            location: None,
-        }),
-        Err(ureq::Error::Status(code, _)) => Err(HttpError::Source(format!("HTTP {code}"))),
-        Err(err) => Err(HttpError::transport(err.to_string(), via_proxy)),
+        if status != 200 && status != 206 {
+            return Err(HttpError::Source(format!(
+                "package download returned HTTP {status}"
+            )));
+        }
+        let append = status == 206;
+        if append {
+            if offset == 0 {
+                return Err(HttpError::Source(
+                    "unexpected HTTP 206 without a partial download".to_string(),
+                ));
+            }
+            let Some(content_range) = content_range.as_deref() else {
+                return Err(HttpError::Source(
+                    "HTTP 206 response is missing Content-Range".to_string(),
+                ));
+            };
+            let Some((start, total)) = parse_content_range(content_range) else {
+                return Err(HttpError::Source(
+                    "invalid Content-Range header".to_string(),
+                ));
+            };
+            if start != offset {
+                return Err(HttpError::Source(
+                    "Content-Range start does not match partial download".to_string(),
+                ));
+            }
+            if expected_size > 0 && total != 0 && total != expected_size {
+                return Err(HttpError::Source(
+                    "Content-Range total does not match package size".to_string(),
+                ));
+            }
+        }
+        let mut file = if append {
+            OpenOptions::new().append(true).open(part_path)
+        } else {
+            File::create(part_path)
+        }
+        .map_err(|err| HttpError::Source(format!("cannot open package part file: {err}")))?;
+        if !append && offset > 0 {
+            on_chunk(0);
+        }
+        let mut reader = response.into_reader();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut written = if append { offset } else { 0 };
+        let max_allowed = if expected_size > 0 {
+            expected_size
+        } else {
+            MAX_PACKAGE_BYTES as u64
+        };
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
+            if read == 0 {
+                break;
+            }
+            written = written.saturating_add(read as u64);
+            if written > max_allowed {
+                return Err(HttpError::Source(
+                    "package download exceeded expected size".to_string(),
+                ));
+            }
+            file.write_all(&buffer[..read]).map_err(|err| {
+                HttpError::Source(format!("cannot write package part file: {err}"))
+            })?;
+            on_chunk(written);
+        }
+        file.flush()
+            .map_err(|err| HttpError::Source(format!("cannot flush package part file: {err}")))?;
+        if expected_size > 0 && written < expected_size {
+            return Err(HttpError::transport(
+                format!("package download ended early at {written} of {expected_size} bytes"),
+                via_proxy,
+            ));
+        }
+        return fs::read(part_path)
+            .map_err(|err| HttpError::Source(format!("cannot read package part file: {err}")));
     }
+    Err(HttpError::Source("too many redirects".to_string()))
 }
 
 #[cfg(test)]

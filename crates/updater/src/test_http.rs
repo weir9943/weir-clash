@@ -18,16 +18,23 @@ const LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
 pub struct MockHttpRequest {
+    /// Request target as sent on the wire (absolute-form when talking to a proxy).
+    #[allow(dead_code)]
+    pub target: String,
     pub path: String,
     /// Read by engine unit tests to assert validator replay.
     #[allow(dead_code)]
     pub if_none_match: String,
+    #[allow(dead_code)]
+    pub range: String,
 }
 
 pub struct MockHttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    truncate_after: Option<usize>,
+    disconnect: bool,
 }
 
 impl MockHttpResponse {
@@ -36,6 +43,8 @@ impl MockHttpResponse {
             status,
             headers: Vec::new(),
             body,
+            truncate_after: None,
+            disconnect: false,
         }
     }
 
@@ -43,10 +52,30 @@ impl MockHttpResponse {
         self.headers.push((name.to_string(), value.into()));
         self
     }
+
+    /// Writes the full Content-Length header but closes after `bytes` bytes.
+    #[allow(dead_code)]
+    pub fn truncate_after(mut self, bytes: usize) -> Self {
+        self.truncate_after = Some(bytes);
+        self
+    }
+
+    /// Accepts the request and closes the socket without any HTTP response.
+    #[allow(dead_code)]
+    pub fn disconnect() -> Self {
+        Self {
+            status: 0,
+            headers: Vec::new(),
+            body: Vec::new(),
+            truncate_after: None,
+            disconnect: true,
+        }
+    }
 }
 
 pub struct MockHttpServer {
     base: String,
+    port: u16,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -79,6 +108,7 @@ impl MockHttpServer {
         });
         Self {
             base,
+            port,
             stop,
             handle: Some(handle),
         }
@@ -86,6 +116,11 @@ impl MockHttpServer {
 
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
+    }
+
+    #[allow(dead_code)]
+    pub fn port(&self) -> u16 {
+        self.port
     }
 }
 
@@ -131,9 +166,10 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<MockHttpRequest>> {
         return Ok(None);
     }
     let target = request_line.split_whitespace().nth(1).unwrap_or("");
-    let path = target.split('?').next().unwrap_or("").to_string();
+    let path = path_from_target(target);
     let mut content_length = 0usize;
     let mut if_none_match = String::new();
+    let mut range = String::new();
     loop {
         let mut line = String::new();
         let read = reader.read_line(&mut line)?;
@@ -156,6 +192,8 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<MockHttpRequest>> {
             }
         } else if name.eq_ignore_ascii_case("if-none-match") {
             if_none_match = value.trim().to_string();
+        } else if name.eq_ignore_ascii_case("range") {
+            range = value.trim().to_string();
         }
     }
     let mut remaining = content_length;
@@ -172,12 +210,32 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<MockHttpRequest>> {
         remaining -= read;
     }
     Ok(Some(MockHttpRequest {
+        target: target.to_string(),
         path,
         if_none_match,
+        range,
     }))
 }
 
+fn path_from_target(target: &str) -> String {
+    let path_part = if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        match rest.find('/') {
+            Some(index) => &rest[index..],
+            None => "/",
+        }
+    } else {
+        target
+    };
+    path_part.split('?').next().unwrap_or("").to_string()
+}
+
 fn write_response(stream: &mut TcpStream, response: &MockHttpResponse) -> io::Result<()> {
+    if response.disconnect {
+        return Ok(());
+    }
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
         response.status,
@@ -196,8 +254,12 @@ fn write_response(stream: &mut TcpStream, response: &MockHttpResponse) -> io::Re
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         response.body.len()
     ));
+    let body = match response.truncate_after {
+        Some(limit) => &response.body[..limit.min(response.body.len())],
+        None => response.body.as_slice(),
+    };
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&response.body)?;
+    stream.write_all(body)?;
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     let deadline = Instant::now() + PEER_CLOSE_WAIT;
@@ -223,6 +285,7 @@ fn write_response(stream: &mut TcpStream, response: &MockHttpResponse) -> io::Re
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
         303 => "See Other",

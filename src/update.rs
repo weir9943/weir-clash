@@ -824,6 +824,8 @@ impl WeirApp {
     }
 
     fn apply_update_outcome(&mut self, outcome: CheckOutcome, cx: &mut Context<Self>) {
+        let home = crate::config::runtime_home();
+        self.update_ui.clear_dismissed_for_manual_check(&home);
         let view = update_outcome_view(&outcome);
         if view.channel_switch {
             tracing::info!(
@@ -835,11 +837,11 @@ impl WeirApp {
         self.update_status = view.status;
         match outcome {
             CheckOutcome::Available { version, .. } => {
-                self.on_update_available_event(version, cx);
+                self.on_manual_update_available_event(version, cx);
             }
             CheckOutcome::Ready { version, .. } => {
                 self.update_ready = Some(version.clone());
-                self.on_update_ready_event(version, cx);
+                self.on_manual_update_ready_event(version, cx);
             }
             _ => self.update_ui.clear_offers(),
         }
@@ -864,6 +866,7 @@ impl WeirApp {
         cx.notify();
 
         let home = crate::config::runtime_home();
+        self.update_ui.clear_dismissed_for_manual_check(&home);
         let exe = std::env::current_exe().unwrap_or_default();
         let version = weir_contract::build_info::DISPLAY_VERSION;
         let prefs = read_prefs(&home);

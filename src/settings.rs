@@ -758,7 +758,7 @@ impl WeirApp {
     ) -> AnyElement {
         let p = palette(self.dark);
         let compact = is_compact(window);
-        let pad_x = if compact { 24. } else { 36. };
+        let pad_x = crate::page_layout::page_pad_x(compact);
         let daily = self.render_settings_daily_card(p, compact, cx);
         let connection = self.render_settings_connection_card(p, compact, cx);
         let footer = self.render_settings_footer(p, cx);
@@ -770,7 +770,8 @@ impl WeirApp {
                 v_flex().w_full().items_center().flex_none().child(
                     v_flex()
                         .w_full()
-                        .max_w(px(860.))
+                        .max_w(px(crate::page_layout::PAGE_MAX_WIDTH))
+                        .mx_auto()
                         .flex_shrink_0()
                         .px(px(pad_x))
                         .pt(px(if compact { 10. } else { 12. }))
