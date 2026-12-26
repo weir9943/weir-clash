@@ -654,11 +654,13 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use crate::app::{
-            DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, port_apply_notice,
+            DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, TUN_PORT_APPLY_TIMEOUT,
+            port_apply_notice,
         };
         use weir_contract::SupervisorSnapshot;
 
-        assert!(DEFAULT_PORT_APPLY_TIMEOUT <= Duration::from_secs(3));
+        assert_eq!(DEFAULT_PORT_APPLY_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(TUN_PORT_APPLY_TIMEOUT, Duration::from_secs(15));
         let mut tracker = PortApplyTracker::new();
         let seq = tracker.begin(Some(27890), Instant::now());
         assert_eq!(
@@ -774,9 +776,144 @@ mod tests {
         assert!(!timeout_notice.is_empty());
         assert_eq!(
             timed.on_rpc_result(timed_seq, true, String::new(), None, Some(27890)),
-            None,
-            "late response after timeout must not revive a waiting state"
+            Some(PortApplyOutcome::Applied {
+                requested: Some(27890),
+                actual: 27890
+            }),
+            "late success after timeout must clear the timeout capsule"
         );
+    }
+
+    #[test]
+    fn port_apply_tun_allows_six_second_success_and_reconciles_late_snapshot() {
+        use std::time::{Duration, Instant};
+
+        use crate::app::{PortApplyOutcome, PortApplyTracker, port_apply_notice};
+        use weir_contract::SupervisorSnapshot;
+
+        let start = Instant::now();
+        let mut tun = PortApplyTracker::new();
+        let seq = tun.begin_for_mode(Some(27890), start, true);
+        assert!(
+            tun.take_expired(start + Duration::from_secs(6)).is_none(),
+            "TUN port switching must keep a 15s budget and not time out at 2.5s"
+        );
+        assert_eq!(
+            tun.on_rpc_result(seq, true, String::new(), None, Some(27890)),
+            Some(PortApplyOutcome::Applied {
+                requested: Some(27890),
+                actual: 27890
+            })
+        );
+
+        let normal_start = Instant::now();
+        let mut normal = PortApplyTracker::new();
+        let normal_seq = normal.begin_for_mode(Some(27890), normal_start, false);
+        assert!(
+            normal
+                .take_expired(normal_start + Duration::from_millis(4999))
+                .is_none()
+        );
+        let normal_expired = normal
+            .take_expired(normal_start + Duration::from_secs(5))
+            .expect("normal mode uses the 5s budget");
+        assert_eq!(normal_expired.seq, normal_seq);
+
+        let timeout_start = Instant::now();
+        let mut slow = PortApplyTracker::new();
+        let _slow_seq = slow.begin_for_mode(Some(27890), timeout_start, true);
+        let expired = slow
+            .take_expired(timeout_start + Duration::from_secs(16))
+            .expect("TUN timeout after 15s");
+        assert_eq!(expired.target, Some(27890));
+        let timeout_notice = port_apply_notice(&PortApplyOutcome::TimedOut {
+            requested: Some(27890),
+        })
+        .expect_err("timeout starts as an error capsule");
+        assert!(!timeout_notice.is_empty());
+        let snapshot = SupervisorSnapshot {
+            preferred_mixed_port: Some(27890),
+            mixed_port: 27890,
+            ..SupervisorSnapshot::default()
+        };
+        let reconciled = slow
+            .on_snapshot(&snapshot)
+            .expect("aligned snapshot must clear timeout");
+        assert_eq!(
+            reconciled,
+            PortApplyOutcome::Applied {
+                requested: Some(27890),
+                actual: 27890
+            }
+        );
+        assert!(port_apply_notice(&reconciled).is_ok());
+        assert_eq!(slow.on_snapshot(&snapshot), None, "reconcile only once");
+    }
+
+    #[test]
+    fn port_apply_default_reset_reconciles_snapshot_and_conflict_stays_immediate() {
+        use std::time::{Duration, Instant};
+
+        use crate::app::{PortApplyOutcome, PortApplyTracker};
+        use weir_contract::SupervisorSnapshot;
+
+        let now = Instant::now();
+        let mut reset = PortApplyTracker::new();
+        let seq = reset.begin_for_mode(None, now, true);
+        let snapshot = SupervisorSnapshot {
+            preferred_mixed_port: None,
+            mixed_port: 17890,
+            ..SupervisorSnapshot::default()
+        };
+        assert_eq!(
+            reset.on_snapshot(&snapshot),
+            Some(PortApplyOutcome::Applied {
+                requested: None,
+                actual: 17890
+            }),
+            "reset-to-default must converge once preferred_mixed_port is cleared"
+        );
+        assert_eq!(
+            reset.on_rpc_result(seq, true, String::new(), None, Some(17890)),
+            None,
+            "snapshot reconciliation consumes the pending request"
+        );
+
+        let timeout_now = Instant::now();
+        let mut late_default = PortApplyTracker::new();
+        let _ = late_default.begin_for_mode(None, timeout_now, true);
+        assert!(
+            late_default
+                .take_expired(timeout_now + Duration::from_secs(16))
+                .is_some()
+        );
+        assert_eq!(
+            late_default.on_snapshot(&snapshot),
+            Some(PortApplyOutcome::Applied {
+                requested: None,
+                actual: 17890
+            }),
+            "late default-reset snapshot must also clear the timeout capsule"
+        );
+
+        let mut conflict = PortApplyTracker::new();
+        let conflict_seq = conflict.begin_for_mode(Some(27891), Instant::now(), true);
+        let immediate = conflict
+            .on_rpc_result(conflict_seq, true, String::new(), Some(27891), Some(17891))
+            .expect("conflict resolves immediately even with TUN enabled");
+        assert_eq!(
+            immediate,
+            PortApplyOutcome::Conflict {
+                requested: 27891,
+                actual: 17891
+            }
+        );
+        let mut immediate_error = PortApplyTracker::new();
+        let error_seq = immediate_error.begin_for_mode(Some(27891), Instant::now(), false);
+        let failed = immediate_error
+            .on_rpc_result(error_seq, false, "rejected".to_string(), None, None)
+            .expect("RPC rejection resolves immediately");
+        assert!(matches!(failed, PortApplyOutcome::Failed { .. }));
     }
 
     #[test]

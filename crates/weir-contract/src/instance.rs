@@ -3,12 +3,118 @@
 //! launch must never take over the session-wide network/proxy/TUN control plane.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_INSTANCE_NAMESPACE: &str = "weir-v2";
 pub const LEGACY_SHELL_MUTEX: &str = "weir-shell-single-instance-v1";
+pub const MAIN_WINDOW_MIN_WIDTH: f32 = 800.0;
+pub const MAIN_WINDOW_MIN_HEIGHT: f32 = 640.0;
+pub const MAIN_WINDOW_DEFAULT_WIDTH: f32 = 1120.0;
+pub const MAIN_WINDOW_DEFAULT_HEIGHT: f32 = 740.0;
 const OWNER_MAP_SIZE: usize = 1024;
 const OWNER_HEADER: usize = 16;
 const OWNER_MAGIC: &[u8; 8] = b"WEIROW02";
+
+static SHELL_SUMMON_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellSummonDecision {
+    Ignore,
+    ShowNow,
+    DeferPendingShow,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MainWindowGate {
+    presented: bool,
+    pending_show_on_ready: bool,
+    last_summon_seq: u64,
+}
+
+impl MainWindowGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn note_summon(&mut self, seq: u64, window_ready: bool) -> ShellSummonDecision {
+        let (next_seq, decision) = evaluate_shell_summon(self.last_summon_seq, seq, window_ready);
+        self.last_summon_seq = next_seq;
+        if decision == ShellSummonDecision::DeferPendingShow {
+            self.pending_show_on_ready = true;
+        }
+        decision
+    }
+
+    pub fn mark_presented(&mut self) {
+        self.presented = true;
+        self.pending_show_on_ready = false;
+    }
+
+    pub fn pending_show_on_ready(&self) -> bool {
+        self.pending_show_on_ready
+    }
+
+    pub fn is_presented(&self) -> bool {
+        self.presented
+    }
+
+    pub fn take_show_on_ready(&mut self, frame_ready: bool, width: f32, height: f32) -> bool {
+        if self.pending_show_on_ready && frame_ready && main_window_size_valid(width, height) {
+            self.pending_show_on_ready = false;
+            return true;
+        }
+        false
+    }
+}
+
+pub fn reset_shell_summon_sequence() {
+    SHELL_SUMMON_SEQUENCE.store(0, Ordering::SeqCst);
+}
+
+pub fn request_shell_summon() -> u64 {
+    SHELL_SUMMON_SEQUENCE
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+pub fn shell_summon_sequence() -> u64 {
+    SHELL_SUMMON_SEQUENCE.load(Ordering::SeqCst)
+}
+
+pub fn evaluate_shell_summon(
+    last_seen: u64,
+    current: u64,
+    window_ready: bool,
+) -> (u64, ShellSummonDecision) {
+    if current <= last_seen {
+        (last_seen, ShellSummonDecision::Ignore)
+    } else if window_ready {
+        (current, ShellSummonDecision::ShowNow)
+    } else {
+        (current, ShellSummonDecision::DeferPendingShow)
+    }
+}
+
+pub fn main_window_size_valid(width: f32, height: f32) -> bool {
+    width.is_finite()
+        && height.is_finite()
+        && width >= MAIN_WINDOW_MIN_WIDTH
+        && height >= MAIN_WINDOW_MIN_HEIGHT
+}
+
+pub fn recover_main_window_size(
+    current_width: f32,
+    current_height: f32,
+    last_valid: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    if main_window_size_valid(current_width, current_height) {
+        return None;
+    }
+    let fallback = last_valid
+        .filter(|(width, height)| main_window_size_valid(*width, *height))
+        .unwrap_or((MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT));
+    Some(fallback)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlPlaneOwner {
@@ -749,6 +855,61 @@ mod tests {
         assert_ne!(shell_instance_name(root), shell_instance_name(other));
         assert!(shell_pipe_path(root).starts_with(r"\\.\pipe\weir-shell-v2-"));
         assert!(!shell_pipe_path(root).contains("weir-shell-v1"));
+    }
+
+    #[test]
+    fn summon_before_window_ready_sets_pending_show_on_ready() {
+        assert_eq!(
+            evaluate_shell_summon(0, 1, false),
+            (1, ShellSummonDecision::DeferPendingShow)
+        );
+        assert_eq!(
+            evaluate_shell_summon(1, 1, false),
+            (1, ShellSummonDecision::Ignore)
+        );
+        assert_eq!(
+            evaluate_shell_summon(1, 2, true),
+            (2, ShellSummonDecision::ShowNow)
+        );
+        let mut gate = MainWindowGate::new();
+        assert_eq!(
+            gate.note_summon(1, false),
+            ShellSummonDecision::DeferPendingShow
+        );
+        assert!(gate.pending_show_on_ready());
+        assert!(!gate.take_show_on_ready(false, 1120.0, 740.0));
+        assert!(!gate.take_show_on_ready(true, 799.0, 640.0));
+        assert!(gate.pending_show_on_ready());
+        assert!(gate.take_show_on_ready(true, 1120.0, 740.0));
+        assert!(!gate.pending_show_on_ready());
+        gate.mark_presented();
+        assert!(gate.is_presented());
+        assert_eq!(gate.note_summon(2, true), ShellSummonDecision::ShowNow);
+        assert_eq!(gate.note_summon(2, true), ShellSummonDecision::Ignore);
+    }
+
+    #[test]
+    fn collapsed_window_size_recovers_to_last_valid_or_minimum() {
+        assert!(main_window_size_valid(800.0, 640.0));
+        assert!(main_window_size_valid(1120.0, 740.0));
+        assert!(!main_window_size_valid(799.0, 640.0));
+        assert!(!main_window_size_valid(800.0, 639.0));
+        assert!(!main_window_size_valid(0.0, 0.0));
+        assert!(!main_window_size_valid(f32::NAN, 740.0));
+        assert!(!main_window_size_valid(1120.0, f32::INFINITY));
+        assert_eq!(recover_main_window_size(1120.0, 740.0, None), None);
+        assert_eq!(
+            recover_main_window_size(320.0, 240.0, Some((1000.0, 700.0))),
+            Some((1000.0, 700.0))
+        );
+        assert_eq!(
+            recover_main_window_size(0.0, 0.0, None),
+            Some((MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT))
+        );
+        assert_eq!(
+            recover_main_window_size(320.0, 240.0, Some((200.0, 100.0))),
+            Some((MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT))
+        );
     }
 
     #[test]

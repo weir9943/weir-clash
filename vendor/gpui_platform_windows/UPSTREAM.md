@@ -31,6 +31,14 @@ release) with four small Weir patches:
   the embedded icon resource (ordinal 1) at `SM_CXSMICON` as `hIconSm`, so the
   title bar / alt-tab glyph uses the 16–24 px frame from `assets/weir.ico`
   instead of scaling the 32 px class icon.
+- `src/window.rs`, `src/events.rs`: hidden initial windows now seed their
+  logical bounds from `WindowParams::bounds` instead of the `CW_USEDEFAULT`
+  creation rect. Restores from hidden/minimized/show validate the client size
+  against the configured minimum (`800×640` for the main window), recover the
+  last valid or minimum size when collapsed, and force a redraw.
+- `src/platform.rs`: the hidden system-broadcast window uses
+  `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, has no title, and ignores
+  `WM_SHOWWINDOW` so single-instance logic can never wake or match it.
 
 Everything else is byte-for-byte upstream. Applied via `[patch.crates-io]` in the
 workspace `Cargo.toml`.

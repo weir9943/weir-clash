@@ -57,8 +57,8 @@ use settings::PortApplyTracker as PortApplyTrackerState;
 pub(crate) use settings::parse_preferred_port_input;
 #[cfg(test)]
 pub(crate) use settings::{
-    DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, port_apply_notice,
-    sync_prefs_from_settings,
+    DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, TUN_PORT_APPLY_TIMEOUT,
+    port_apply_notice, sync_prefs_from_settings,
 };
 pub use settings::{LaunchOptions, SettingsState};
 
@@ -330,7 +330,8 @@ pub struct WeirApp {
     pub(crate) autostart_pending: bool,
     pub(crate) autostart_probe_requested: bool,
     pub(crate) autostart_status: Option<weir_contract::autostart::AutostartStatus>,
-    window_presented: bool,
+    main_window_gate: weir_contract::instance::MainWindowGate,
+    last_valid_window_size: Option<(f32, f32)>,
     seen_visible: bool,
     first_frame_rendered: bool,
     first_frame_at: Option<Instant>,
@@ -743,6 +744,12 @@ impl WeirApp {
 
         subscriptions.push(
             cx.observe_window_bounds(window, |this: &mut WeirApp, window, cx| {
+                let viewport = window.viewport_size();
+                let width = viewport.width.as_f32();
+                let height = viewport.height.as_f32();
+                if weir_contract::instance::main_window_size_valid(width, height) {
+                    this.last_valid_window_size = Some((width, height));
+                }
                 this.sync_traffic_compact_layout(window, cx);
             }),
         );
@@ -812,7 +819,8 @@ impl WeirApp {
             autostart_pending: false,
             autostart_probe_requested: false,
             autostart_status: None,
-            window_presented: false,
+            main_window_gate: weir_contract::instance::MainWindowGate::new(),
+            last_valid_window_size: None,
             seen_visible: false,
             first_frame_rendered: false,
             first_frame_at: None,
@@ -1122,17 +1130,81 @@ impl WeirApp {
         });
     }
 
+    pub(crate) fn window_ready_for_summon(&self, window: &Window) -> bool {
+        let viewport = window.viewport_size();
+        self.main_window_gate.is_presented()
+            && self.first_frame_rendered
+            && weir_contract::instance::main_window_size_valid(
+                viewport.width.as_f32(),
+                viewport.height.as_f32(),
+            )
+    }
+
+    pub(crate) fn poll_shell_summon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let seq = weir_contract::instance::shell_summon_sequence();
+        let ready = self.window_ready_for_summon(window);
+        match self.main_window_gate.note_summon(seq, ready) {
+            weir_contract::instance::ShellSummonDecision::Ignore => {}
+            weir_contract::instance::ShellSummonDecision::DeferPendingShow => {
+                tracing::info!(
+                    target: "weir::shell",
+                    summon_seq = seq,
+                    "summon received before window ready; pending_show_on_ready set"
+                );
+            }
+            weir_contract::instance::ShellSummonDecision::ShowNow => {
+                self.present_existing_window(window, cx);
+            }
+        }
+    }
+
+    fn present_existing_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
+        let width = viewport.width.as_f32();
+        let height = viewport.height.as_f32();
+        if let Some((recovered_width, recovered_height)) =
+            weir_contract::instance::recover_main_window_size(
+                width,
+                height,
+                self.last_valid_window_size,
+            )
+        {
+            self.last_valid_window_size = Some((recovered_width, recovered_height));
+            window.resize(size(px(recovered_width), px(recovered_height)));
+            window.refresh();
+            tracing::warn!(
+                target: "weir::shell",
+                width,
+                height,
+                recovered_width,
+                recovered_height,
+                "collapsed window size recovered on summon"
+            );
+        }
+        self.main_window_gate.mark_presented();
+        self.seen_visible = true;
+        window.activate_window();
+        window.refresh();
+        self.sync_radial(cx);
+        cx.notify();
+        tracing::info!(
+            target: "weir::shell",
+            elapsed_ms = crate::start_elapsed_ms(),
+            "shell window summoned"
+        );
+    }
+
     /// Presents the hidden window once warm-up data or the short 150 ms cap is
     /// reached, so the first visible frame is already populated.
     pub(crate) fn begin_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.window_presented {
+        if self.main_window_gate.is_presented() {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 let done = this
                     .update_in(cx, |app, window, cx| {
-                        if app.window_presented {
+                        if app.main_window_gate.is_presented() {
                             return true;
                         }
                         let warm_ms = crate::start_elapsed_ms();
@@ -1141,8 +1213,41 @@ impl WeirApp {
                         let grace_elapsed = app.first_frame_at.is_some_and(|frame_at| {
                             frame_at.elapsed() >= Duration::from_millis(150)
                         });
-                        if (frame_ready && (snapshot_ready || grace_elapsed)) || warm_ms >= 600 {
-                            app.window_presented = true;
+                        let viewport = window.viewport_size();
+                        let width = viewport.width.as_f32();
+                        let height = viewport.height.as_f32();
+                        if !weir_contract::instance::main_window_size_valid(width, height) {
+                            let (recovered_width, recovered_height) =
+                                weir_contract::instance::recover_main_window_size(
+                                    width,
+                                    height,
+                                    app.last_valid_window_size,
+                                )
+                                .unwrap_or((
+                                    weir_contract::instance::MAIN_WINDOW_DEFAULT_WIDTH,
+                                    weir_contract::instance::MAIN_WINDOW_DEFAULT_HEIGHT,
+                                ));
+                            app.last_valid_window_size = Some((recovered_width, recovered_height));
+                            window.resize(size(px(recovered_width), px(recovered_height)));
+                            window.refresh();
+                            tracing::warn!(
+                                target: "weir::shell",
+                                width,
+                                height,
+                                recovered_width,
+                                recovered_height,
+                                "invalid window size blocked before presentation"
+                            );
+                            return false;
+                        }
+                        let ready =
+                            (frame_ready && (snapshot_ready || grace_elapsed)) || warm_ms >= 600;
+                        if ready {
+                            let pending_show = app.main_window_gate.pending_show_on_ready();
+                            let _ =
+                                app.main_window_gate
+                                    .take_show_on_ready(frame_ready, width, height);
+                            app.main_window_gate.mark_presented();
                             app.seen_visible = true;
                             window.activate_window();
                             window.refresh();
@@ -1153,6 +1258,9 @@ impl WeirApp {
                                 elapsed_ms = crate::start_elapsed_ms(),
                                 snapshot_ready,
                                 first_frame = frame_ready,
+                                pending_show,
+                                width,
+                                height,
                                 "shell window presented"
                             );
                             return true;
@@ -1171,10 +1279,10 @@ impl WeirApp {
     }
 
     pub(crate) fn present_minimized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.window_presented {
+        if self.main_window_gate.is_presented() {
             return;
         }
-        self.window_presented = true;
+        self.main_window_gate.mark_presented();
         self.seen_visible = true;
         window.minimize_window();
         self.set_window_visible(false, cx);

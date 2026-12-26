@@ -52,6 +52,8 @@ pub struct WindowsWindowState {
     pub origin: Cell<Point<Pixels>>,
     pub logical_size: Cell<Size<Pixels>>,
     pub min_size: Option<Size<Pixels>>,
+    pub last_valid_size: Cell<Size<Pixels>>,
+    pub restoring_bounds: Cell<bool>,
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
@@ -131,7 +133,7 @@ impl WindowsWindowState {
     fn new(
         hwnd: HWND,
         graphics: &GraphicsSession,
-        window_params: &CREATESTRUCTW,
+        initial_bounds: Bounds<Pixels>,
         current_cursor: Option<HCURSOR>,
         cursor_visible: Arc<AtomicBool>,
         display: WindowsDisplay,
@@ -143,17 +145,13 @@ impl WindowsWindowState {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
         };
-        let origin = logical_point(window_params.x as f32, window_params.y as f32, scale_factor);
-        let logical_size = {
-            let physical_size = size(
-                DevicePixels(window_params.cx),
-                DevicePixels(window_params.cy),
-            );
-            physical_size.to_pixels(scale_factor)
-        };
-        let fullscreen_restore_bounds = Bounds {
-            origin,
-            size: logical_size,
+        let origin = initial_bounds.origin;
+        let logical_size = initial_bounds.size;
+        let fullscreen_restore_bounds = initial_bounds;
+        let last_valid_size = match min_size {
+            Some(minimum) if window_size_is_valid(logical_size, Some(minimum)) => logical_size,
+            Some(minimum) => minimum,
+            None => logical_size,
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
@@ -185,6 +183,8 @@ impl WindowsWindowState {
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
+            last_valid_size: Cell::new(last_valid_size),
+            restoring_bounds: Cell::new(false),
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             redraw_dirty: Arc::new(AtomicBool::new(true)),
@@ -278,6 +278,41 @@ impl WindowsWindowInner {
         }
     }
 
+    pub(crate) fn ensure_valid_window_bounds(self: &Rc<Self>, handle: HWND) {
+        if self.state.restoring_bounds.get() {
+            return;
+        }
+        let Some(minimum) = self.state.min_size else {
+            return;
+        };
+        let current = self.state.logical_size.get();
+        let Some(target) =
+            recover_collapsed_window_size(current, self.state.last_valid_size.get(), Some(minimum))
+        else {
+            return;
+        };
+        self.state.restoring_bounds.set(true);
+        let bounds = gpui::bounds(self.state.origin.get(), target);
+        let device = bounds.to_device_pixels(self.state.scale_factor.get());
+        let rect = calculate_window_rect(device, &self.state.border_offset);
+        unsafe {
+            SetWindowPos(
+                handle,
+                None,
+                0,
+                0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .log_err();
+        }
+        self.state.logical_size.set(target);
+        self.state.last_valid_size.set(target);
+        self.state.restoring_bounds.set(false);
+        self.mark_redraw();
+    }
+
     /// Whether the window is being presented: shown and not minimized. Windows
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
@@ -289,11 +324,11 @@ impl WindowsWindowInner {
         }
     }
 
-    fn new(context: &mut WindowCreateContext, hwnd: HWND, cs: &CREATESTRUCTW) -> Result<Rc<Self>> {
+    fn new(context: &mut WindowCreateContext, hwnd: HWND) -> Result<Rc<Self>> {
         let state = WindowsWindowState::new(
             hwnd,
             &context.graphics,
-            cs,
+            context.initial_bounds,
             context.current_cursor,
             context.cursor_visible.clone(),
             context.display,
@@ -438,6 +473,7 @@ struct WindowCreateContext {
     handle: AnyWindowHandle,
     hide_title_bar: bool,
     display: WindowsDisplay,
+    initial_bounds: Bounds<Pixels>,
     is_movable: bool,
     is_resizable: bool,
     is_minimizable: bool,
@@ -551,6 +587,7 @@ impl WindowsWindow {
             handle,
             hide_title_bar,
             display,
+            initial_bounds: params.bounds,
             is_movable: params.is_movable,
             is_resizable: params.is_resizable,
             is_minimizable: params.is_minimizable,
@@ -853,6 +890,7 @@ impl PlatformWindow for WindowsWindow {
             .executor
             .spawn(async move {
                 this.set_window_placement().log_err();
+                this.ensure_valid_window_bounds(hwnd);
 
                 unsafe {
                     // If the window is minimized, restore it.
@@ -863,6 +901,8 @@ impl PlatformWindow for WindowsWindow {
                     SetActiveWindow(hwnd).ok();
                     SetFocus(Some(hwnd)).ok();
                 }
+                this.ensure_valid_window_bounds(hwnd);
+                this.mark_redraw();
 
                 // premium ragebait by windows, this is needed because the window
                 // must have received an input event to be able to set itself to foreground
@@ -1522,7 +1562,7 @@ unsafe extern "system" fn window_procedure(
         let window_params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let window_creation_context = window_params.lpCreateParams as *mut WindowCreateContext;
         let window_creation_context = unsafe { &mut *window_creation_context };
-        return match WindowsWindowInner::new(window_creation_context, hwnd, window_params) {
+        return match WindowsWindowInner::new(window_creation_context, hwnd) {
             Ok(window_state) => {
                 let weak = Box::new(Rc::downgrade(&window_state));
                 unsafe { set_window_long(hwnd, GWLP_USERDATA, Box::into_raw(weak) as isize) };
@@ -1794,11 +1834,77 @@ fn is_cloaked(hwnd: HWND) -> bool {
     .is_ok_and(|()| cloaked != 0)
 }
 
+pub(crate) fn window_size_is_valid(candidate: Size<Pixels>, minimum: Option<Size<Pixels>>) -> bool {
+    let width = candidate.width.as_f32();
+    let height = candidate.height.as_f32();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return false;
+    }
+    match minimum {
+        Some(minimum) => width >= minimum.width.as_f32() && height >= minimum.height.as_f32(),
+        None => true,
+    }
+}
+
+fn recover_collapsed_window_size(
+    current: Size<Pixels>,
+    last_valid: Size<Pixels>,
+    minimum: Option<Size<Pixels>>,
+) -> Option<Size<Pixels>> {
+    let minimum = minimum?;
+    if window_size_is_valid(current, Some(minimum)) {
+        return None;
+    }
+    if window_size_is_valid(last_valid, Some(minimum)) {
+        Some(last_valid)
+    } else {
+        Some(minimum)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ClickState;
     use gpui::{DevicePixels, MouseButton, point};
     use std::time::Duration;
+
+    #[test]
+    fn test_collapsed_window_size_recovery() {
+        use super::{recover_collapsed_window_size, window_size_is_valid};
+        use gpui::{px, size};
+        let minimum = size(px(800.), px(640.));
+        let last_valid = size(px(1120.), px(740.));
+        assert!(window_size_is_valid(last_valid, Some(minimum)));
+        assert!(!window_size_is_valid(
+            size(px(799.), px(640.)),
+            Some(minimum)
+        ));
+        assert!(!window_size_is_valid(
+            size(px(800.), px(639.)),
+            Some(minimum)
+        ));
+        assert!(!window_size_is_valid(size(px(0.), px(0.)), Some(minimum)));
+        assert_eq!(
+            recover_collapsed_window_size(last_valid, last_valid, Some(minimum)),
+            None
+        );
+        assert_eq!(
+            recover_collapsed_window_size(size(px(320.), px(240.)), last_valid, Some(minimum)),
+            Some(last_valid)
+        );
+        assert_eq!(
+            recover_collapsed_window_size(
+                size(px(320.), px(240.)),
+                size(px(200.), px(100.)),
+                Some(minimum)
+            ),
+            Some(minimum)
+        );
+        assert_eq!(
+            recover_collapsed_window_size(size(px(320.), px(240.)), last_valid, None),
+            None
+        );
+    }
 
     #[test]
     fn test_double_click_interval() {

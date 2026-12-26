@@ -4,7 +4,7 @@
 //! re-open the UI instantly. The tray icon reuses icon resource ordinal 1
 //! embedded by `build.rs`, so it matches the app/EXE icon exactly.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use serde_json::json;
@@ -18,6 +18,154 @@ const OPEN_ID: &str = "weir-tray-open";
 const SYSPROXY_ID: &str = "weir-tray-sysproxy";
 const TUN_ID: &str = "weir-tray-tun";
 const QUIT_ID: &str = "weir-tray-quit";
+#[cfg(target_os = "windows")]
+const SESSION_END_WINDOW_TITLE: &str = "WeirSessionEndHook";
+const OPEN_DEBOUNCE_WINDOW: Duration = Duration::from_millis(600);
+
+struct OpenDebounce {
+    window: Duration,
+    last_triggered: Option<Instant>,
+}
+
+impl OpenDebounce {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_triggered: None,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if self
+            .last_triggered
+            .is_some_and(|last| now.saturating_duration_since(last) < self.window)
+        {
+            return false;
+        }
+        self.last_triggered = Some(now);
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrayMenuSnapshot {
+    sysproxy_checked: bool,
+    sysproxy_enabled: bool,
+    sysproxy_text: String,
+    tun_checked: bool,
+    tun_enabled: bool,
+    tun_text: String,
+}
+
+fn tray_menu_snapshot(status: &TrayStatus) -> TrayMenuSnapshot {
+    let system_proxy_on = status.system_proxy_owned;
+    let tun_on = status.tun_enabled;
+    let core_ready = status.core_running && status.healthy;
+    if tun_on {
+        return TrayMenuSnapshot {
+            sysproxy_checked: false,
+            sysproxy_enabled: false,
+            sysproxy_text: weir_text!(
+                "系统代理（需先关闭 TUN）",
+                "System proxy (turn off TUN first)"
+            )
+            .to_string(),
+            tun_checked: true,
+            tun_enabled: true,
+            tun_text: weir_text!("虚拟网卡 (TUN)", "Virtual adapter (TUN)").to_string(),
+        };
+    }
+    if system_proxy_on {
+        return TrayMenuSnapshot {
+            sysproxy_checked: true,
+            sysproxy_enabled: true,
+            sysproxy_text: weir_text!("系统代理", "System proxy").to_string(),
+            tun_checked: false,
+            tun_enabled: false,
+            tun_text: weir_text!(
+                "虚拟网卡 (TUN)（需先关闭系统代理）",
+                "Virtual adapter (TUN) (turn off system proxy first)"
+            )
+            .to_string(),
+        };
+    }
+    if !core_ready && status.paused_takeover.as_deref() == Some("tun") {
+        return TrayMenuSnapshot {
+            sysproxy_checked: false,
+            sysproxy_enabled: true,
+            sysproxy_text: weir_text!("系统代理（点击切换）", "System proxy (click to switch)")
+                .to_string(),
+            tun_checked: false,
+            tun_enabled: true,
+            tun_text: weir_text!(
+                "虚拟网卡 (TUN)（已暂停 · 点击恢复）",
+                "Virtual adapter (TUN) (paused · click to resume)"
+            )
+            .to_string(),
+        };
+    }
+    if !core_ready && status.paused_takeover.as_deref() == Some("system_proxy") {
+        return TrayMenuSnapshot {
+            sysproxy_checked: false,
+            sysproxy_enabled: true,
+            sysproxy_text: weir_text!(
+                "系统代理（已暂停 · 点击恢复）",
+                "System proxy (paused · click to resume)"
+            )
+            .to_string(),
+            tun_checked: false,
+            tun_enabled: true,
+            tun_text: weir_text!(
+                "虚拟网卡 (TUN)（点击切换）",
+                "Virtual adapter (TUN) (click to switch)"
+            )
+            .to_string(),
+        };
+    }
+    TrayMenuSnapshot {
+        sysproxy_checked: false,
+        sysproxy_enabled: true,
+        sysproxy_text: weir_text!("系统代理", "System proxy").to_string(),
+        tun_checked: false,
+        tun_enabled: true,
+        tun_text: weir_text!("虚拟网卡 (TUN)", "Virtual adapter (TUN)").to_string(),
+    }
+}
+
+fn sync_tray_presentation<FT, FM>(
+    status: &TrayStatus,
+    last_tooltip: &mut Option<String>,
+    last_menu: &mut Option<TrayMenuSnapshot>,
+    mut set_tooltip: FT,
+    mut apply_menu: FM,
+) where
+    FT: FnMut(&str),
+    FM: FnMut(&TrayMenuSnapshot),
+{
+    let menu = tray_menu_snapshot(status);
+    if last_menu.as_ref() != Some(&menu) {
+        apply_menu(&menu);
+        *last_menu = Some(menu);
+    }
+    let tooltip = tray_tooltip_text(status);
+    if last_tooltip.as_deref() != Some(tooltip.as_str()) {
+        set_tooltip(&tooltip);
+        *last_tooltip = Some(tooltip);
+    }
+}
+
+fn apply_tray_menu(
+    sysproxy_item: &CheckMenuItem,
+    tun_item: &CheckMenuItem,
+    menu: &TrayMenuSnapshot,
+) {
+    sysproxy_item.set_checked(menu.sysproxy_checked);
+    sysproxy_item.set_enabled(menu.sysproxy_enabled);
+    sysproxy_item.set_text(menu.sysproxy_text.clone());
+    tun_item.set_checked(menu.tun_checked);
+    tun_item.set_enabled(menu.tun_enabled);
+    tun_item.set_text(menu.tun_text.clone());
+}
 
 pub fn spawn(control_port: u16, token: String) {
     if std::env::var("WEIR_NO_TRAY").ok().as_deref() == Some("1") {
@@ -124,6 +272,9 @@ fn run_tray(port: u16, token: String) {
     let mut quit_requested = false;
     let mut last_poll = std::time::Instant::now() - Duration::from_secs(5);
     let mut last_error = String::new();
+    let mut open_debounce = OpenDebounce::new(OPEN_DEBOUNCE_WINDOW);
+    let mut last_tooltip: Option<String> = None;
+    let mut last_menu: Option<TrayMenuSnapshot> = None;
 
     loop {
         // Pump Win32 messages on the tray thread for ~500 ms, then refresh state.
@@ -138,12 +289,12 @@ fn run_tray(port: u16, token: String) {
                 | TrayIconEvent::DoubleClick {
                     button: MouseButton::Left,
                     ..
-                } => open_weir(),
+                } if open_debounce.allow(Instant::now()) => open_weir(),
                 _ => {}
             }
         }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == open_id {
+            if event.id == open_id && open_debounce.allow(Instant::now()) {
                 open_weir();
             } else if event.id == sysproxy_id {
                 if let Some(status) = fetch_status(port, &token) {
@@ -186,8 +337,15 @@ fn run_tray(port: u16, token: String) {
         if last_poll.elapsed() >= Duration::from_millis(1000) {
             last_poll = std::time::Instant::now();
             if let Some(status) = fetch_status(port, &token) {
-                sync_menu_state(&sysproxy_item, &tun_item, &status);
-                let _ = tray.set_tooltip(Some(tray_tooltip_text(&status)));
+                sync_tray_presentation(
+                    &status,
+                    &mut last_tooltip,
+                    &mut last_menu,
+                    |text| {
+                        let _ = tray.set_tooltip(Some(text));
+                    },
+                    |menu| apply_tray_menu(&sysproxy_item, &tun_item, menu),
+                );
                 last_error.clear();
             } else if last_error.is_empty() {
                 last_error = "supervisor unreachable".to_string();
@@ -237,58 +395,6 @@ fn tray_tooltip_text(status: &TrayStatus) -> String {
 /// the overview master switch. While paused with a remembered takeover, the
 /// remembered item invites one-click restore; clicking any takeover item is an
 /// explicit choice that clears that memory in L1 and switches normally.
-fn sync_menu_state(sysproxy_item: &CheckMenuItem, tun_item: &CheckMenuItem, status: &TrayStatus) {
-    let system_proxy_on = status.system_proxy_owned;
-    let tun_on = status.tun_enabled;
-    let core_ready = status.core_running && status.healthy;
-    sysproxy_item.set_checked(system_proxy_on && !tun_on);
-    tun_item.set_checked(tun_on);
-    if tun_on {
-        sysproxy_item.set_enabled(false);
-        sysproxy_item.set_text(weir_text!(
-            "系统代理（需先关闭 TUN）",
-            "System proxy (turn off TUN first)"
-        ));
-        tun_item.set_enabled(true);
-        tun_item.set_text(weir_text!("虚拟网卡 (TUN)", "Virtual adapter (TUN)"));
-    } else if system_proxy_on {
-        tun_item.set_enabled(false);
-        tun_item.set_text(weir_text!(
-            "虚拟网卡 (TUN)（需先关闭系统代理）",
-            "Virtual adapter (TUN) (turn off system proxy first)"
-        ));
-        sysproxy_item.set_enabled(true);
-        sysproxy_item.set_text(weir_text!("系统代理", "System proxy"));
-    } else if !core_ready && status.paused_takeover.as_deref() == Some("tun") {
-        sysproxy_item.set_enabled(true);
-        sysproxy_item.set_text(weir_text!(
-            "系统代理（点击切换）",
-            "System proxy (click to switch)"
-        ));
-        tun_item.set_enabled(true);
-        tun_item.set_text(weir_text!(
-            "虚拟网卡 (TUN)（已暂停 · 点击恢复）",
-            "Virtual adapter (TUN) (paused · click to resume)"
-        ));
-    } else if !core_ready && status.paused_takeover.as_deref() == Some("system_proxy") {
-        tun_item.set_enabled(true);
-        tun_item.set_text(weir_text!(
-            "虚拟网卡 (TUN)（点击切换）",
-            "Virtual adapter (TUN) (click to switch)"
-        ));
-        sysproxy_item.set_enabled(true);
-        sysproxy_item.set_text(weir_text!(
-            "系统代理（已暂停 · 点击恢复）",
-            "System proxy (paused · click to resume)"
-        ));
-    } else {
-        sysproxy_item.set_enabled(true);
-        tun_item.set_enabled(true);
-        sysproxy_item.set_text(weir_text!("系统代理", "System proxy"));
-        tun_item.set_text(weir_text!("虚拟网卡 (TUN)", "Virtual adapter (TUN)"));
-    }
-}
-
 fn log_outcome(op: &str, outcome: &Option<RpcResponse>, last_error: &mut String) {
     let message = match outcome {
         Some(response) if response.ok => {
@@ -442,7 +548,13 @@ fn install_session_end_window() -> Option<SessionEndWindow> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let window_name: Vec<u16> = "Weir".encode_utf16().chain(std::iter::once(0)).collect();
+    let window_name: Vec<u16> = SESSION_END_WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // Never reuse the main UI title "Weir": this window must stay hidden and
+    // tool/no-activate so single-instance summon cannot wake or match it.
+    let ex_style = 0x0000_0080 | 0x0800_0000; // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class = WndClassW {
@@ -461,7 +573,7 @@ fn install_session_end_window() -> Option<SessionEndWindow> {
             return None;
         }
         let hwnd = CreateWindowExW(
-            0,
+            ex_style,
             class_name.as_ptr(),
             window_name.as_ptr(),
             0,
@@ -502,17 +614,39 @@ fn notify_shell_quit(marker: &std::path::Path) -> bool {
 
 #[cfg(target_os = "windows")]
 fn post_shell_quit_pipe(timeout: Duration) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
-        .name("weir-ui-quit".into())
-        .spawn(move || {
-            let _ = tx.send(ui_pipe_quit_once());
-        });
-    rx.recv_timeout(timeout).unwrap_or(false)
+    const REQUEST: &[u8] =
+        b"POST /quit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    post_pipe_request(REQUEST, 400, timeout, "weir-ui-quit").is_some()
 }
 
 #[cfg(target_os = "windows")]
-fn ui_pipe_quit_once() -> bool {
+fn post_shell_summon_pipe(timeout: Duration) -> bool {
+    const REQUEST: &[u8] =
+        b"POST /summon HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    post_pipe_request(REQUEST, 400, timeout, "weir-ui-summon").is_some_and(|bytes| {
+        let text = String::from_utf8_lossy(&bytes);
+        text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn post_pipe_request(
+    request: &'static [u8],
+    wait_ms: u32,
+    timeout: Duration,
+    thread_name: &'static str,
+) -> Option<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let _ = tx.send(shell_pipe_roundtrip(request, wait_ms));
+        });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn shell_pipe_roundtrip(request: &[u8], wait_ms: u32) -> Option<Vec<u8>> {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -544,10 +678,8 @@ fn ui_pipe_quit_once() -> bool {
     }
     let pipe = weir_contract::instance::shell_pipe_path(&resolve_home());
     let name: Vec<u16> = pipe.encode_utf16().chain(std::iter::once(0)).collect();
-    let req =
-        b"POST /quit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     unsafe {
-        let _ = WaitNamedPipeW(name.as_ptr(), 400);
+        let _ = WaitNamedPipeW(name.as_ptr(), wait_ms);
         let handle = CreateFileW(
             name.as_ptr(),
             0x8000_0000 | 0x4000_0000,
@@ -558,18 +690,19 @@ fn ui_pipe_quit_once() -> bool {
             std::ptr::null_mut(),
         );
         if handle.is_null() || handle == (!0usize as *mut c_void) {
-            return false;
+            return None;
         }
         let mut written = 0u32;
-        let mut accepted = WriteFile(
+        let accepted = WriteFile(
             handle,
-            req.as_ptr(),
-            req.len() as u32,
+            request.as_ptr(),
+            request.len() as u32,
             &mut written,
             std::ptr::null_mut(),
         ) != 0;
+        let mut response = None;
         if accepted {
-            let mut buf = [0u8; 256];
+            let mut buf = [0u8; 512];
             let mut read = 0u32;
             let _ = ReadFile(
                 handle,
@@ -578,67 +711,25 @@ fn ui_pipe_quit_once() -> bool {
                 &mut read,
                 std::ptr::null_mut(),
             );
-            accepted = read > 0;
+            if read > 0 {
+                response = Some(buf[..read as usize].to_vec());
+            }
         }
         CloseHandle(handle);
-        accepted
+        response
     }
 }
 
-/// Re-opens the GPUI shell: summons an existing Weir window (minimized or in
-/// the background) or spawns a fresh `Weir.exe`, which reconnects to
-/// the still-running L1 control endpoint in well under a second.
+/// Re-opens the GPUI shell through the single-instance summon pipe so an
+/// unready window can defer display, or spawns a fresh `Weir.exe` when the
+/// pipe endpoint is not running.
 fn open_weir() {
     #[cfg(target_os = "windows")]
     {
-        use std::ffi::c_void;
-        use std::os::windows::process::CommandExt;
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
-            fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
-            fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
-            fn IsIconic(hwnd: *mut c_void) -> i32;
-            fn SetWindowPos(
-                hwnd: *mut c_void,
-                after: *mut c_void,
-                x: i32,
-                y: i32,
-                cx: i32,
-                cy: i32,
-                flags: u32,
-            ) -> i32;
-        }
-        let title: Vec<u16> = "Weir".encode_utf16().chain(std::iter::once(0)).collect();
-        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-        if !hwnd.is_null() {
-            unsafe {
-                if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, 9); // SW_RESTORE
-                }
-                ShowWindow(hwnd, 5); // SW_SHOW
-                SetWindowPos(
-                    hwnd,
-                    (-1isize) as *mut c_void,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0x0001 | 0x0002 | 0x0040,
-                );
-                SetWindowPos(
-                    hwnd,
-                    (-2isize) as *mut c_void,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0x0001 | 0x0002 | 0x0040,
-                );
-                SetForegroundWindow(hwnd);
-            }
+        if post_shell_summon_pipe(Duration::from_millis(600)) {
             return;
         }
+        use std::os::windows::process::CommandExt;
         let Some(ui) = weir_contract::resolve_ui_binary() else {
             log_line("[tray] Weir.exe not found beside the Weir launcher\n");
             return;
@@ -800,5 +891,86 @@ mod tests {
                 "Weir · Active (virtual adapter TUN)"
             )
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn session_end_window_hides_from_main_window_title() {
+        assert_ne!(SESSION_END_WINDOW_TITLE, "Weir");
+        assert!(SESSION_END_WINDOW_TITLE.starts_with("WeirSessionEndHook"));
+    }
+
+    #[test]
+    fn tray_open_debounce_merges_double_click_within_600ms() {
+        let start = Instant::now();
+        let mut debounce = OpenDebounce::new(OPEN_DEBOUNCE_WINDOW);
+        assert!(debounce.allow(start), "first click opens Weir");
+        assert!(
+            !debounce.allow(start + Duration::from_millis(120)),
+            "second click/double-click inside debounce is merged"
+        );
+        assert!(
+            !debounce.allow(start + Duration::from_millis(599)),
+            "boundary inside 600ms stays suppressed"
+        );
+        assert!(
+            debounce.allow(start + Duration::from_millis(600)),
+            "a new click after 600ms opens Weir again"
+        );
+        assert!(!debounce.allow(start + Duration::from_millis(700)));
+        assert!(debounce.allow(start + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn tray_presentation_skips_redundant_tooltip_and_menu_writes() {
+        let ready = snapshot(true, false, false, None);
+        let mut last_tooltip: Option<String> = None;
+        let mut last_menu: Option<TrayMenuSnapshot> = None;
+        let mut tooltip_writes = 0;
+        let mut menu_writes = 0;
+        sync_tray_presentation(
+            &ready,
+            &mut last_tooltip,
+            &mut last_menu,
+            |_| tooltip_writes += 1,
+            |_| menu_writes += 1,
+        );
+        sync_tray_presentation(
+            &ready,
+            &mut last_tooltip,
+            &mut last_menu,
+            |_| tooltip_writes += 1,
+            |_| menu_writes += 1,
+        );
+        assert_eq!(tooltip_writes, 1, "unchanged tooltip must not rewrite");
+        assert_eq!(menu_writes, 1, "unchanged menu must not rewrite");
+        let menu = last_menu.as_ref().expect("menu snapshot");
+        assert!(menu.sysproxy_enabled);
+        assert!(menu.tun_enabled);
+        assert!(!menu.tun_checked);
+
+        let tun_on = snapshot(true, false, true, None);
+        sync_tray_presentation(
+            &tun_on,
+            &mut last_tooltip,
+            &mut last_menu,
+            |_| tooltip_writes += 1,
+            |_| menu_writes += 1,
+        );
+        assert_eq!(tooltip_writes, 2);
+        assert_eq!(menu_writes, 2);
+        let menu = last_menu.as_ref().expect("updated menu snapshot");
+        assert!(menu.tun_checked);
+        assert!(!menu.sysproxy_enabled);
+        assert!(menu.sysproxy_text.contains("TUN"));
+        sync_tray_presentation(
+            &tun_on,
+            &mut last_tooltip,
+            &mut last_menu,
+            |_| tooltip_writes += 2,
+            |_| menu_writes += 2,
+        );
+        assert_eq!(tooltip_writes, 2, "1Hz repeat leaves tooltip untouched");
+        assert_eq!(menu_writes, 2, "1Hz repeat leaves menu untouched");
     }
 }

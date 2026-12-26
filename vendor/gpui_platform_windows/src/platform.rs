@@ -254,7 +254,7 @@ impl WindowsPlatform {
         // and `WM_ENDSESSION`, which the app needs even with no windows open.
         let result = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 PLATFORM_WINDOW_CLASS_NAME,
                 None,
                 WINDOW_STYLE(0),
@@ -1909,6 +1909,12 @@ unsafe extern "system" fn window_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // This window exists only as a hidden system-broadcast receiver
+    // (WM_QUERYENDSESSION / WM_ENDSESSION); it must never become visible even
+    // if an external caller tries to show it.
+    if msg == WM_SHOWWINDOW {
+        return LRESULT(0);
+    }
     if msg == WM_NCCREATE {
         let params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let creation_context = params.lpCreateParams as *mut PlatformWindowCreateContext;

@@ -699,23 +699,27 @@ impl WeirApp {
         );
         h_flex()
             .w_full()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .pt(px(1.))
+            .min_h(px(32.))
             .child(
-                Button::new("settings-advanced-entry")
-                    .ghost()
-                    .small()
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .icon(IconName::Settings2)
-                    .label(weir_text!("高级与维护", "Advanced & maintenance"))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_advanced.update(cx, |app, cx| {
-                            app.open_advanced_sheet(window, cx);
-                        });
-                    }),
+                div().flex_shrink_0().child(
+                    Button::new("settings-advanced-entry")
+                        .ghost()
+                        .small()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .icon(IconName::Settings2)
+                        .label(weir_text!("高级与维护", "Advanced & maintenance"))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_advanced.update(cx, |app, cx| {
+                                app.open_advanced_sheet(window, cx);
+                            });
+                        }),
+                ),
             )
             .child(
                 h_flex()
@@ -723,6 +727,7 @@ impl WeirApp {
                     .role(Role::Button)
                     .aria_label(weir_text!("关于 Weir", "About Weir"))
                     .cursor_pointer()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(4.))
                     .rounded(px(7.))
@@ -762,13 +767,14 @@ impl WeirApp {
             .size_full()
             .overflow_y_scrollbar()
             .child(
-                h_flex().w_full().justify_center().child(
+                v_flex().w_full().items_center().flex_none().child(
                     v_flex()
                         .w_full()
                         .max_w(px(860.))
+                        .flex_shrink_0()
                         .px(px(pad_x))
                         .pt(px(if compact { 10. } else { 12. }))
-                        .pb(px(8.))
+                        .pb(px(16.))
                         .gap(px(8.))
                         .child(sans_title(
                             weir_text!("设置", "Settings"),

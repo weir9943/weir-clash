@@ -10,6 +10,31 @@ use weir_contract::{
 };
 
 static SHELL_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHELL_SUMMON_TX: std::sync::OnceLock<smol::channel::Sender<()>> = std::sync::OnceLock::new();
+static SHELL_SUMMON_RX: std::sync::OnceLock<std::sync::Mutex<Option<smol::channel::Receiver<()>>>> =
+    std::sync::OnceLock::new();
+
+pub fn init_shell_summon_channel() {
+    let (tx, rx) = smol::channel::unbounded::<()>();
+    let _ = SHELL_SUMMON_TX.set(tx);
+    let _ = SHELL_SUMMON_RX.set(std::sync::Mutex::new(Some(rx)));
+}
+
+pub fn take_shell_summon_receiver() -> Option<smol::channel::Receiver<()>> {
+    SHELL_SUMMON_RX
+        .get()
+        .and_then(|receiver| receiver.lock().ok().and_then(|mut guard| guard.take()))
+}
+
+/// Wakes the GPUI shell through a process-local channel; the window itself is
+/// only shown/restored after app-level readiness and size validation.
+pub fn signal_shell_summon() -> u64 {
+    let seq = instance::request_shell_summon();
+    if let Some(tx) = SHELL_SUMMON_TX.get() {
+        let _ = tx.try_send(());
+    }
+    seq
+}
 
 /// Explicit argument vector for the shell-less relaunch helper. Arguments are
 /// passed separately through `CreateProcess`, so shell metacharacters and
@@ -197,8 +222,12 @@ fn close_weir_windows() {
         fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
         fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
+    let class: Vec<u16> = "Zed::Window"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let title: Vec<u16> = "Weir".encode_utf16().chain(std::iter::once(0)).collect();
-    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
     if !hwnd.is_null() {
         unsafe {
             PostMessageW(hwnd, 0x0010, 0, 0); // WM_CLOSE
@@ -372,60 +401,6 @@ pub fn relaunch_shell() {
         let _ = relaunch_direct_command(&exe).spawn();
     }
     tracing::info!(target: "weir::shell", "relaunch scheduled; L1 data plane left untouched");
-}
-
-/// Brings the existing Weir window to the foreground (used by the single-instance summon pipe).
-pub fn summon_weir_window() {
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::c_void;
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
-            fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
-            fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
-            fn IsIconic(hwnd: *mut c_void) -> i32;
-            fn SetWindowPos(
-                hwnd: *mut c_void,
-                after: *mut c_void,
-                x: i32,
-                y: i32,
-                cx: i32,
-                cy: i32,
-                flags: u32,
-            ) -> i32;
-        }
-        let title: Vec<u16> = "Weir".encode_utf16().chain(std::iter::once(0)).collect();
-        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-        if hwnd.is_null() {
-            return;
-        }
-        unsafe {
-            if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, 9); // SW_RESTORE
-            }
-            ShowWindow(hwnd, 5); // SW_SHOW
-            SetWindowPos(
-                hwnd,
-                (-1isize) as *mut c_void,
-                0,
-                0,
-                0,
-                0,
-                0x0001 | 0x0002 | 0x0040,
-            );
-            SetWindowPos(
-                hwnd,
-                (-2isize) as *mut c_void,
-                0,
-                0,
-                0,
-                0,
-                0x0001 | 0x0002 | 0x0040,
-            );
-            SetForegroundWindow(hwnd);
-        }
-    }
 }
 
 pub fn open_url(url: &str) {
@@ -720,8 +695,8 @@ fn start_ipc_server(pipe_path: String) {
                         HttpResponse::json(&serde_json::json!({ "ok": true }))
                     })
                     .post("/summon", |_| async move {
-                        summon_weir_window();
-                        HttpResponse::json(&serde_json::json!({ "summoned": true }))
+                        let seq = signal_shell_summon();
+                        HttpResponse::json(&serde_json::json!({ "summoned": true, "pending_seq": seq }))
                     })
                     .post("/quit", |_| async move {
                         schedule_shell_exit();

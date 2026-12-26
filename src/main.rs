@@ -188,6 +188,8 @@ fn main() {
         std::process::exit(code);
     }
     PROCESS_START.get_or_init(std::time::Instant::now);
+    weir_contract::instance::reset_shell_summon_sequence();
+    runtime::init_shell_summon_channel();
     let home = weir_contract::resolve_home();
     let exe = std::env::current_exe().unwrap_or_default();
     let version = weir_contract::build_info::DISPLAY_VERSION;
@@ -292,6 +294,26 @@ fn main() {
 
             let mut app_launch = Some(launch.clone());
             let entity = cx.new(|cx| WeirApp::new(window, cx, app_launch.take().expect("launch")));
+            let summon_rx = runtime::take_shell_summon_receiver();
+            let summon_entity = entity.downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    let Some(rx) = summon_rx else {
+                        return;
+                    };
+                    loop {
+                        if summon_entity
+                            .update_in(cx, |app, window, cx| app.poll_shell_summon(window, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if rx.recv().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
             let deferred = entity.clone();
             window.defer(cx, move |window, cx| {
                 deferred.update(cx, |app, cx| {

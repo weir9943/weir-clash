@@ -21,12 +21,14 @@
 **English**
 
 - **TUN mixed-port switching:** fixed mixed-port changes while TUN is active and eliminated the stuck `Applying local proxy port...` state, so port changes converge to a clear success or failure result.
+- **TUN-aware port timeout with late reconciliation:** normal port changes use a 5-second budget and TUN switches use 15 seconds; a late success response or an aligned supervisor snapshot automatically clears a stale timeout capsule, while occupied-port conflicts still fail immediately.
 - **Default `17890` migration:** legacy random mixed ports are migrated back to the default `17890`, preserving deterministic fallback and manual pinning behavior.
 - **Accurate update checks under TUN:** update checks with TUN enabled no longer report a false `Proxy not ready` error.
 
 **简体中文**
 
 - **TUN 态混合端口切换：** 修复 TUN 开启时切换混合端口与「正在应用本地代理端口...」状态机卡死问题，端口变更会稳定收敛到明确的成功或失败状态。
+- **TUN 路径分档超时与晚到成功对账：** 普通模式端口切换预算为 5 秒、TUN 开启态为 15 秒；晚到的成功结果或已对齐的 supervisor 快照会自动清除过期超时胶囊，端口占用冲突仍立即报错。
 - **默认 `17890` 迁移：** 旧随机混合端口会迁回默认 `17890`，同时保留确定性顺延与手动固定行为。
 - **TUN 态更新检查：** 修复 TUN 开启时检查更新误报「代理未就绪」的问题。
 
@@ -52,6 +54,8 @@
 - **Inline subscription feedback:** subscription and validation errors now render inline inside the drawer with full wrapping, and closing the drawer clears any delayed global message.
 - **Port input state:** a shorter bilingual placeholder (`e.g. 17890`) stays fully visible at compact widths, and resetting to the default port immediately clears stale input text.
 - **Command palette and list polish:** `Ctrl+K` shows a dynamic `Esc clear` / `Esc close` hint based on the query, indexes the full unique node set with accurate counts, and the whitelist input clears after a successful add.
+- **Tray double-click and window recovery:** tray open requests are debounced within 600 ms, unchanged tray tooltips and menus are not rewritten at 1 Hz, and single-instance summon waits for a ready main window while restoring collapsed sizes below `800×640`.
+- **Settings footer clipping:** the settings scroll content and footer are protected from vertical compression and keep safe bottom padding, so `Advanced & maintenance` and the version status line remain fully visible with any bottom capsule.
 
 **简体中文**
 
@@ -59,3 +63,5 @@
 - **订阅抽屉内联反馈：** 订阅与校验错误直接在抽屉内完整换行展示，关闭抽屉后不会残留延迟的全局提示。
 - **端口输入状态：** 更短的双语占位符（`如 17890`）在紧凑宽度下完整可见，点击重置默认会立即清空旧端口文本。
 - **命令面板与列表细节：** `Ctrl+K` 根据查询内容动态显示 `Esc 清空` / `Esc 关闭`；全量唯一节点索引与统计准确；白名单输入在添加成功后自动清空。
+- **托盘双击与窗口恢复：** 托盘打开请求在 600ms 窗口内合并去重，未变化的托盘提示与菜单不再按 1Hz 重复写入；单实例唤出等待主窗口就绪，并自动纠正小于 `800×640` 的塌缩尺寸后强制重绘。
+- **设置页底栏防裁切：** 设置滚动内容与底栏避免被垂直压缩并保留底部安全留白，任何底部胶囊状态下「高级与维护」与版本状态行均完整可见。

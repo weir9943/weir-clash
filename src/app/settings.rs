@@ -13,7 +13,8 @@ use super::{Page, WeirApp};
 use crate::prefs::{StoredPrefs, UpdateChannel};
 use crate::theme::apply_theme;
 
-pub(crate) const DEFAULT_PORT_APPLY_TIMEOUT: Duration = Duration::from_millis(2500);
+pub(crate) const DEFAULT_PORT_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TUN_PORT_APPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PortApplyOutcome {
@@ -28,13 +29,16 @@ pub(crate) struct PendingPortApply {
     pub seq: u64,
     pub target: Option<u16>,
     pub started: Instant,
+    pub timeout: Duration,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PortApplyTracker {
     next_seq: u64,
     pending: Option<PendingPortApply>,
-    timeout: Duration,
+    expired: Option<PendingPortApply>,
+    normal_timeout: Duration,
+    tun_timeout: Duration,
 }
 
 impl Default for PortApplyTracker {
@@ -43,25 +47,58 @@ impl Default for PortApplyTracker {
     }
 }
 
+fn port_target_aligned(snapshot: &weir_contract::SupervisorSnapshot, target: Option<u16>) -> bool {
+    match target {
+        Some(target) => {
+            snapshot.preferred_mixed_port == Some(target) && snapshot.mixed_port == target
+        }
+        None => snapshot.preferred_mixed_port.is_none(),
+    }
+}
+
 impl PortApplyTracker {
     pub(crate) fn new() -> Self {
-        Self::with_timeout(DEFAULT_PORT_APPLY_TIMEOUT)
+        Self::with_timeouts(DEFAULT_PORT_APPLY_TIMEOUT, TUN_PORT_APPLY_TIMEOUT)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_timeout(timeout: Duration) -> Self {
+        Self::with_timeouts(timeout, timeout)
+    }
+
+    pub(crate) fn with_timeouts(normal_timeout: Duration, tun_timeout: Duration) -> Self {
         Self {
             next_seq: 0,
             pending: None,
-            timeout,
+            expired: None,
+            normal_timeout,
+            tun_timeout,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn begin(&mut self, target: Option<u16>, now: Instant) -> u64 {
+        self.begin_for_mode(target, now, false)
+    }
+
+    pub(crate) fn begin_for_mode(
+        &mut self,
+        target: Option<u16>,
+        now: Instant,
+        tun_enabled: bool,
+    ) -> u64 {
         self.next_seq = self.next_seq.wrapping_add(1);
+        self.expired = None;
+        let timeout = if tun_enabled {
+            self.tun_timeout
+        } else {
+            self.normal_timeout
+        };
         self.pending = Some(PendingPortApply {
             seq: self.next_seq,
             target,
             started: now,
+            timeout,
         });
         self.next_seq
     }
@@ -74,16 +111,41 @@ impl PortApplyTracker {
         conflict: Option<u16>,
         actual_port: Option<u16>,
     ) -> Option<PortApplyOutcome> {
-        let pending = self.pending.as_ref()?;
-        if pending.seq != seq {
+        if let Some(pending) = self.pending.as_ref()
+            && pending.seq == seq
+        {
+            let pending = self.pending.take()?;
+            self.expired = None;
+            if !ok {
+                return Some(PortApplyOutcome::Failed { message });
+            }
+            if let Some(requested) = conflict
+                && pending.target.is_none_or(|target| target == requested)
+            {
+                return Some(PortApplyOutcome::Conflict {
+                    requested,
+                    actual: actual_port.unwrap_or(weir_contract::config_schema::DEFAULT_MIXED_PORT),
+                });
+            }
+            return Some(PortApplyOutcome::Applied {
+                requested: pending.target,
+                actual: actual_port.unwrap_or(
+                    pending
+                        .target
+                        .unwrap_or(weir_contract::config_schema::DEFAULT_MIXED_PORT),
+                ),
+            });
+        }
+        let expired = self.expired.as_ref()?;
+        if expired.seq != seq {
             return None;
         }
-        let pending = self.pending.take()?;
         if !ok {
-            return Some(PortApplyOutcome::Failed { message });
+            return None;
         }
+        let expired = self.expired.take()?;
         if let Some(requested) = conflict
-            && pending.target.is_none_or(|target| target == requested)
+            && expired.target.is_none_or(|target| target == requested)
         {
             return Some(PortApplyOutcome::Conflict {
                 requested,
@@ -91,9 +153,9 @@ impl PortApplyTracker {
             });
         }
         Some(PortApplyOutcome::Applied {
-            requested: pending.target,
+            requested: expired.target,
             actual: actual_port.unwrap_or(
-                pending
+                expired
                     .target
                     .unwrap_or(weir_contract::config_schema::DEFAULT_MIXED_PORT),
             ),
@@ -104,20 +166,44 @@ impl PortApplyTracker {
         &mut self,
         snapshot: &weir_contract::SupervisorSnapshot,
     ) -> Option<PortApplyOutcome> {
-        let pending = self.pending.as_ref()?;
-        let target = pending.target?;
-        if snapshot.mixed_port_conflict == Some(target) {
-            self.pending.take();
+        if let Some(pending) = self.pending.as_ref() {
+            let target = pending.target;
+            if let Some(target) = target
+                && snapshot.mixed_port_conflict == Some(target)
+            {
+                self.pending.take();
+                self.expired = None;
+                return Some(PortApplyOutcome::Conflict {
+                    requested: target,
+                    actual: snapshot.mixed_port,
+                });
+            }
+            if port_target_aligned(snapshot, target) {
+                let pending = self.pending.take()?;
+                self.expired = None;
+                return Some(PortApplyOutcome::Applied {
+                    requested: pending.target,
+                    actual: snapshot.mixed_port,
+                });
+            }
+            return None;
+        }
+        let expired = self.expired.as_ref()?;
+        let target = expired.target;
+        if let Some(target) = target
+            && snapshot.mixed_port_conflict == Some(target)
+        {
+            self.expired.take();
             return Some(PortApplyOutcome::Conflict {
                 requested: target,
                 actual: snapshot.mixed_port,
             });
         }
-        if snapshot.preferred_mixed_port == Some(target) && snapshot.mixed_port == target {
-            self.pending.take();
+        if port_target_aligned(snapshot, target) {
+            let expired = self.expired.take()?;
             return Some(PortApplyOutcome::Applied {
-                requested: Some(target),
-                actual: target,
+                requested: expired.target,
+                actual: snapshot.mixed_port,
             });
         }
         None
@@ -125,8 +211,10 @@ impl PortApplyTracker {
 
     pub(crate) fn take_expired(&mut self, now: Instant) -> Option<PendingPortApply> {
         let pending = self.pending.as_ref()?;
-        if now.saturating_duration_since(pending.started) >= self.timeout {
-            return self.pending.take();
+        if now.saturating_duration_since(pending.started) >= pending.timeout {
+            let expired = self.pending.take()?;
+            self.expired = Some(expired.clone());
+            return Some(expired);
         }
         None
     }
@@ -365,7 +453,10 @@ impl WeirApp {
             cx.notify();
             return;
         }
-        let request_seq = self.port_apply.begin(port, Instant::now());
+        let tun_active = self.tun_enabled();
+        let request_seq = self
+            .port_apply
+            .begin_for_mode(port, Instant::now(), tun_active);
         self.port_conflict_notice_fp = None;
         self.tun_notice =
             Some(weir_text!("正在应用本地代理端口…", "Applying local proxy port…").to_string());
