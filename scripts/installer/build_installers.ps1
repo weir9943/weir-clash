@@ -34,7 +34,7 @@ if ($Version -notmatch '^[0-9A-Za-z][0-9A-Za-z.+-]*$') {
     throw "Version contains unsupported characters."
 }
 
-# DisplayVersion keeps the SemVer string (for example 0.2.1-preview.1) while
+# DisplayVersion keeps the SemVer string (for example 0.3.3-dev.1) while
 # Windows PE/NSIS VIProductVersion requires four plain numeric fields; derive
 # the quad from the numeric X.Y.Z core and validate the 16-bit field range.
 $versionMatch = [regex]::Match($Version, '^(\d+)\.(\d+)\.(\d+)')

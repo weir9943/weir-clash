@@ -7,14 +7,14 @@
 - **Unified Dev rolling track:** the updater consumes one signed Dev feed (`schema=2` / `min_contract=2`) and atomically hands off the whole package, replacing `Weir.exe` and the entire `bin/` directory together.
 - **Non-intrusive update experience:** a bottom-right update card defers to higher-priority bottom capsules so it never covers overview controls, while release highlights render in a centered, grouped What's New dialog.
 - **15-second Boot Guard and one-click rollback:** startup validates the new package within a 15-second Boot Guard window and automatically rolls back the whole package on failure; users can also trigger a verified rollback manually at any time.
-- **Strict front-end/back-end version handshake:** UI, supervisor, and core reject mismatched versions with a clear prompt; users on `v0.3.2` and earlier can overwrite-install once to join the new updater contract seamlessly.
+- **Strict front-end/back-end version handshake:** UI, supervisor, and core reject mismatched versions with a clear prompt so every component stays on the same signed Dev release.
 
 **简体中文**
 
 - **单一 Dev 滚动轨道：** 更新器只消费一份签名 Dev feed（`schema=2` / `min_contract=2`），以整包原子交接方式同时替换 `Weir.exe` 与完整 `bin/` 目录。
 - **非打扰更新体验：** 右下角更新卡片按底部提示胶囊优先级自动避让，绝不遮挡概览页控件；版本亮点以居中分组「新功能」弹窗呈现。
 - **15 秒 Boot Guard 与一键回退：** 启动时在 15 秒 Boot Guard 窗口内校验新包，失败即自动整包回滚；用户也可随时手动触发可校验的一键回退。
-- **前后端版本强握手：** UI、supervisor 与内核版本不一致时会明确提示并拒绝错配；`v0.3.2` 及更早版本用户覆盖安装一次即可无缝接入新的更新契约。
+- **前后端版本强握手：** UI、supervisor 与内核版本不一致时会明确提示并拒绝错配，确保所有组件始终处于同一签名 Dev 发布轨道。
 
 ## Port & TUN Stability / 端口与 TUN 稳态修复
 

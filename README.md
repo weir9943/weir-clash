@@ -13,7 +13,7 @@ No Electron. No WebView. Free and open source, with zero telemetry.
 
 </div>
 
-## Preview
+## Interface
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://weir9943.github.io/weir-clash/03_overview_ink_en.png">
@@ -37,7 +37,7 @@ Images show the native shell with mock data only; no real subscriptions or node 
 
 ### Predictable Local Proxy and Ownership
 
-- **Stable mixed port**: the default local mixed port is `17890`. If it is occupied, Weir scans `17891` through `17990` deterministically before falling back to an ephemeral port.
+- **Deterministic mixed port**: the default local mixed port is `17890`. If it is occupied, Weir scans `17891` through `17990` deterministically before falling back to an ephemeral port.
 - **Optional fixed port**: set `preferred_mixed_port` (1024–65535) in Settings or with `weir settings set preferred_mixed_port <port>` to integrate with SSH, Git, and terminal tooling; use `auto` to return to the default behavior. A busy fixed port produces a clear conflict prompt instead of silently switching ports.
 - **System proxy ownership guard**: Weir records a receipt for the proxy state it writes and restores only its own changes on exit. External proxy settings and PAC files are detected and left untouched.
 - **Receipt refresh on port changes**: when the mixed port changes, the owned endpoint receipt is refreshed atomically so later restore operations target the correct endpoint and do not drift.
@@ -48,7 +48,7 @@ Images show the native shell with mock data only; no real subscriptions or node 
 - **Clash profiles and subscriptions**: import Clash YAML, UTF-8/UTF-16 BOM text, relative `./ruleset/*.yaml` rule-provider assets, `proxy-providers`-only profiles, remote V2Ray Base64 subscription payloads, and local files. Sing-box profiles and unsupported encodings are rejected with clear bilingual errors.
 - **Instant first import**: the first import immediately shows the subscription notice once, projects nodes, regions, and a default selection from the preflighted profile, and starts a standby mihomo core in the background with system proxy and TUN strictly off. Core readiness is shown separately from traffic takeover; a manually paused core stays paused, static nodes remain visible if the core is missing or unhealthy, and the notice is not replayed on core `/proxies` sync or window reopen.
 - **Unified atomic persistence**: critical state files use a unique temporary file, `write_all` plus `sync_all`, and atomic replacement with five Windows sharing-violation retries (20, 40, 80, 160, and 320 ms). Subscription commits preserve the previous usable state when persistence fails.
-- **Settings compatibility**: schema additions use `serde(default)` so upgrades from v0.3.0 and v0.3.1 keep existing settings. UI preference saves patch only UI-owned keys and never overwrite advanced CLI or console settings.
+- **Settings compatibility**: schema additions use `serde(default)` so existing settings survive upgrades. UI preference saves patch only UI-owned keys and never overwrite advanced CLI or console settings.
 - **Bounded rotation and backoff**: supervisor, tray, panic, and core logs rotate with bounded file sizes and retention; automatic subscription refresh failures back off from 5 minutes to 15 minutes, 1 hour, and 6 hours.
 
 ### Transparent Delivery and Security
@@ -69,8 +69,8 @@ Installers run per user without UAC, install to `%LocalAppData%\Programs\Weir`, 
 
 Portable archives are intended for inspection or side-by-side use; installers are the recommended upgrade path for existing users.
 
-> [!IMPORTANT]
-> **Upgrading from v0.3.2 or earlier:** install v0.3.3 manually once (or replace the portable files). Those builds predate the unified Dev rolling contract (`schema=2` / `min_contract=2`) and strict version handshake; releases from v0.3.3 onward update and roll back in-app through the single signed Dev feed.
+> [!NOTE]
+> Weir follows a single signed Dev rolling track. Every release, including the current `Latest` build, is a Dev build; the rolling `dev` feed manifest always points to the newest signed Dev release. In-app updates and rollback use that feed (`schema=2` / `min_contract=2`).
 
 > [!NOTE]
 > Official builds are not signed with a commercial Windows EV certificate, so Microsoft Defender SmartScreen may show a warning for a newly published version. Verify the files below before running them.
@@ -95,7 +95,7 @@ curl.exe -fL "$b/Weir-zh-Setup.exe" -o Weir-zh-Setup.exe; curl.exe -fL "$b/Weir-
 minisign -Vm .\Weir-zh-Setup.exe -x .\Weir-zh-Setup.exe.minisig -P RWT/9Pu9UTbUPxLbkzTA+S8M+I5qKbriAHEmsIaBTa4giD1thgdWhsR9; (Get-FileHash .\Weir-zh-Setup.exe -Algorithm SHA256).Hash -in (Get-Content SHA256SUMS.txt | ForEach-Object { ($_ -split '\s+')[0] })
 ```
 
-`SHA256SUMS.txt` and its `.minisig` are attached to every stable GitHub Release. Use the same commands for the English installer by replacing `Weir-zh-Setup.exe` with `Weir-en-Setup.exe`.
+`SHA256SUMS.txt` and its `.minisig` are attached to every GitHub Release. Use the same commands for the English installer by replacing `Weir-zh-Setup.exe` with `Weir-en-Setup.exe`.
 
 ### Build from Source
 

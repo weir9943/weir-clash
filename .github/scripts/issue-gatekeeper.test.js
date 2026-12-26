@@ -11,7 +11,7 @@ const rules = JSON.parse(
   fs.readFileSync(path.join(__dirname, '..', 'weir-issue-rules.json'), 'utf8'),
 );
 
-const VALID_VERSION = 'Weir 0.2.0-dev-320 (394092fc45, 2026-12-18) - mihomo Meta v1.19.35 - Windows';
+const VALID_VERSION = 'Weir 0.3.3-dev-37 (a8782cb218, 2026-12-25) - mihomo Meta v1.19.35 - Windows';
 
 // Constructed from code points so this test file stays pure English.
 const CJK_SUMMARY = String.fromCodePoint(
@@ -30,7 +30,7 @@ function formBody(overrides = {}) {
     category: rules.categories[0],
     summary: 'After enabling the virtual adapter, the overview card turned blank.',
     steps: '1. Open Weir 2. Toggle the virtual adapter 3. Wait three seconds and observe the card',
-    environment: 'Version - Weir 0.2.0-dev-320 - OS - Windows / x64 - DPI 150% - Redaction - on',
+    environment: 'Version - Weir 0.3.3-dev-37 - OS - Windows / x64 - DPI 150% - Redaction - on',
     ...overrides,
   };
   return [
@@ -59,7 +59,7 @@ function formBody(overrides = {}) {
 test('parseSections extracts GitHub issue-form sections', () => {
   const sections = parseSections(formBody());
   assert.equal(sections[rules.fields.category.label], rules.categories[0]);
-  assert.match(sections[rules.fields.version.label], /^Weir 0\.2\.0-dev-320/);
+  assert.match(sections[rules.fields.version.label], /^Weir 0\.3\.3-dev-37/);
 });
 
 test('valid client-prefilled issue passes the gate with no blocking labels', () => {
@@ -82,9 +82,9 @@ test('Chinese prose with an objective version string and sufficient length passe
   assert.equal(result.ok, true, JSON.stringify(result.missing));
 });
 
-test('stable version string with 10-hex hash and UTC date also passes', () => {
-  const stable = 'Weir 0.2.0 (394092fc45-dirty, 2026-12-18) - mihomo Meta v1.19.35 - Windows';
-  const result = evaluateIssue({ body: formBody({ version: stable }) }, rules);
+test('base version string with 10-hex hash and UTC date also passes', () => {
+  const baseVersion = 'Weir 0.3.3 (a8782cb218-dirty, 2026-12-25) - mihomo Meta v1.19.35 - Windows';
+  const result = evaluateIssue({ body: formBody({ version: baseVersion }) }, rules);
   assert.equal(result.ok, true, JSON.stringify(result.missing));
 });
 

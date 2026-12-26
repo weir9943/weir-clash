@@ -97,8 +97,6 @@ Push-Location $root
 try {
     switch ($Task) {
         "workspace" {
-            Remove-Item Env:WEIR_BUILD_FEED_STABLE -ErrorAction SilentlyContinue
-            Remove-Item Env:WEIR_BUILD_FEED_NIGHTLY -ErrorAction SilentlyContinue
             $env:WEIR_BUILD_CHANNEL = $releaseChannel
             $feedLang = if ($Lang -eq "en") { "en" } else { "zh" }
             $expectedFeed = "https://github.com/$($pins.repo)/releases/download/$rollingTag/update-manifest-$feedLang.json"

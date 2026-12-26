@@ -329,10 +329,8 @@ RELEASE_LATEST_KEYS = [
     "sha256",
 ]
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-VERSION_STABLE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-VERSION_PRERELEASE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-(preview|dev|rc)\.[0-9]+$")
-VERSION_SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(preview|dev|rc)\.([0-9]+))?$")
-VERSION_DEV_BUILD_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)-(dev)-([0-9]+)$")
+VERSION_BASE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+VERSION_DEV_VERSION_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)-dev[-.]([0-9]+)$")
 
 PAIR_RE = re.compile(
     r'weir_text!\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)',
@@ -585,23 +583,14 @@ def version_base(value):
 
 
 def parse_release_version(value):
-    """Return a SemVer-comparable key for X.Y.Z, X.Y.Z-(preview|dev|rc).N,
-    or the dev-build display form X.Y.Z-dev-N."""
+    """Return a comparable key for the Dev display form X.Y.Z-dev-N."""
     if not isinstance(value, str):
         raise ValueError("manifest version must be a string")
-    match = VERSION_SEMVER_RE.match(value)
+    match = VERSION_DEV_VERSION_RE.match(value)
     if not match:
-        match = VERSION_DEV_BUILD_RE.match(value)
-    if not match:
-        raise ValueError(f"unsupported manifest version syntax: {value!r}")
-    major, minor, patch, kind, number = match.groups()
-    base = (int(major), int(minor), int(patch))
-    if kind is None:
-        # Stable releases sort after every prerelease of the same base version.
-        return (base, 1, "", 0)
-    # SemVer prerelease precedence for the supported identifiers: dev < preview < rc,
-    # then the numeric suffix.
-    return (base, 0, kind, int(number))
+        raise ValueError(f"unsupported Dev manifest version syntax: {value!r}")
+    major, minor, patch, number = match.groups()
+    return ((int(major), int(minor), int(patch)), int(number))
 
 
 def read_manifest_dev_version(path: Path) -> str:
@@ -704,13 +693,10 @@ def check_release_pins(root: Path):
     if not isinstance(pin_version, str) or pin_version != cargo_version:
         failures.append("release-pins.json version does not match Cargo.toml [package].version")
     version_kind = ""
-    if isinstance(pin_version, str):
-        if VERSION_STABLE_RE.match(pin_version):
-            version_kind = "stable"
-        elif VERSION_PRERELEASE_RE.match(pin_version):
-            version_kind = "preview"
+    if isinstance(pin_version, str) and VERSION_BASE_RE.match(pin_version):
+        version_kind = "dev"
     if not version_kind:
-        failures.append("release-pins.json version must be X.Y.Z or X.Y.Z-(preview|dev|rc).N")
+        failures.append("release-pins.json version must be an X.Y.Z base version on the Dev-only track")
     metrics["version"] = pin_version if isinstance(pin_version, str) else ""
     metrics["version_kind"] = version_kind
     if isinstance(pin_version, str) and pin_version:
@@ -894,8 +880,6 @@ def check_release_pins(root: Path):
         failures.append("release.yml must build and Minisign-sign Dev manifests through build_release.ps1")
     if 'export WEIR_FEED_TAG="${WEIR_PIN_TAG:' not in release_text:
         failures.append("release.yml does not derive the rolling feed tag from release-pins.json")
-    if "WEIR_BUILD_FEED_STABLE" in release_text or "WEIR_BUILD_FEED_NIGHTLY" in release_text:
-        failures.append("release.yml still injects retired stable/nightly feed variables")
 
     for key in RELEASE_LATEST_KEYS:
         if f'"{key}"' not in release_text and f"'{key}'" not in release_text:
@@ -908,14 +892,6 @@ def check_release_pins(root: Path):
         failures.append("release.yml gh-pages publisher identity is missing")
     if "steps.meta.outputs.channel == 'dev'" not in release_text:
         failures.append("release.yml Dev release steps are not gated to the Dev channel")
-    if "steps.meta.outputs.channel == 'stable'" in release_text or "steps.meta.outputs.channel == 'preview'" in release_text:
-        failures.append("release.yml still gates feed or website updates to retired channels")
-    if "--prerelease" not in release_text:
-        failures.append("release.yml must publish Dev releases as prereleases")
-    if "--latest" in release_text:
-        failures.append("release.yml must not promote a rolling Dev release to Latest")
-    if "gh release view nightly" in release_text or '--title "Weir Preview Feed"' in release_text:
-        failures.append("release.yml still publishes the retired nightly preview feed")
 
     # Single rolling Dev channel resolution: tag pushes require vX.Y.Z-dev.N and
     # manual dispatch stays branch-scoped, always producing channel=dev.
@@ -936,9 +912,6 @@ def check_release_pins(root: Path):
         failures.append("release.yml must emit the Dev channel once per push and dispatch branch")
     if not (0 <= push_branch < first_dev_echo < dispatch_branch < branch_guard < second_dev_echo):
         failures.append("release.yml must gate Dev tags, require a branch for dispatch, and pin both to channel=dev")
-    for retired in ('echo "channel=stable"', 'echo "channel=preview"', 'echo "channel=nightly"'):
-        if retired in release_text:
-            failures.append("release.yml still defines a retired release channel")
     if "unsupported Dev release tag" not in release_text or "v[0-9]+\\.[0-9]+\\.[0-9]+-dev\\.[0-9]+" not in release_text:
         failures.append("release.yml must reject non-Dev tag formats")
 
@@ -1004,8 +977,19 @@ def check_release_pins(root: Path):
             failures.append("release.yml Dev feed refresh still uploads signatures and manifests in one combined call")
         if '--title "Weir Dev Feed"' not in feed_tail or '--target "$GITHUB_SHA"' not in feed_tail:
             failures.append("release.yml Dev feed bootstrap does not create a pinned Weir Dev Feed prerelease")
+        if "--prerelease" not in feed_tail:
+            failures.append("release.yml must keep the rolling Dev feed as a prerelease")
+        if "--latest" in feed_tail:
+            failures.append("release.yml must not mark the rolling Dev feed as latest")
         if 'if [[ "$WEIR_TAG" != "$WEIR_FEED_TAG" ]]' not in feed_tail:
             failures.append("release.yml Dev feed refresh must avoid re-uploading when publishing directly to the rolling tag")
+
+    if publish_idx >= 0 and feed_idx >= 0:
+        publish_block = release_text[publish_idx:feed_idx]
+        if "--prerelease" in publish_block:
+            failures.append("release.yml must publish versioned Dev releases as non-prereleases")
+        if "--latest" not in publish_block:
+            failures.append("release.yml must explicitly mark versioned Dev releases as latest")
 
     return {
         "mode": "pins",
@@ -1365,7 +1349,7 @@ def main():
     p_env = sub.add_parser("env")
     p_env.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
 
-    p_guard = sub.add_parser("dev-guard", aliases=["nightly-guard"])
+    p_guard = sub.add_parser("dev-guard")
     p_guard.add_argument("--new-dir", default="dist")
     p_guard.add_argument("--current-dir", required=True)
     p_guard.add_argument("--expected-version", default="")
@@ -1381,7 +1365,7 @@ def main():
     args = parser.parse_args()
     if args.mode == "env":
         sys.exit(emit_release_pins_env(Path(args.root).resolve()))
-    if args.mode in {"dev-guard", "nightly-guard"}:
+    if args.mode == "dev-guard":
         result = check_dev_guard(
             Path(args.new_dir).resolve(),
             Path(args.current_dir).resolve(),

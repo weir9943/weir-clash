@@ -14,7 +14,7 @@ body:
     attributes:
       label: Standard version
       description: Copy it from Settings -> version footer -> About Weir, or let the feedback assistant fill it in.
-      placeholder: Weir 0.2.0-dev-0 (0000000000, 2026-12-19) - mihomo Meta v1.19.35 - Windows
+      placeholder: Weir 0.3.3-dev-37 (a8782cb218, 2026-12-25) - mihomo Meta v1.19.35 - Windows
     validations:
       required: true
   - type: dropdown

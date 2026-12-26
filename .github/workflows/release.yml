@@ -525,7 +525,10 @@ jobs:
 
           if [[ "$release_exists" == "true" ]]; then
             echo "Updating metadata for existing release ${WEIR_TAG}."
-            edit_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --title "$title" --notes-file "$notes_file" --prerelease)
+            edit_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --title "$title" --notes-file "$notes_file")
+            if [[ "$is_draft" == "false" ]]; then
+              edit_args+=(--latest)
+            fi
             gh "${edit_args[@]}"
 
             existing_names_file="$RUNNER_TEMP/weir-existing-assets.txt"
@@ -541,7 +544,7 @@ jobs:
             done < "$existing_names_file"
           else
             echo "Creating draft release ${WEIR_TAG}."
-            create_args=(release create "$WEIR_TAG" --repo "$GH_REPO" --draft --title "$title" --notes-file "$notes_file" --prerelease)
+            create_args=(release create "$WEIR_TAG" --repo "$GH_REPO" --draft --title "$title" --notes-file "$notes_file")
             gh "${create_args[@]}"
             is_draft=true
           fi
@@ -591,7 +594,7 @@ jobs:
 
           if [[ "$is_draft" == "true" ]]; then
             echo "Publishing verified release ${WEIR_TAG}."
-            publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false --prerelease)
+            publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false --latest)
             gh "${publish_args[@]}"
           fi
           echo "Release ${WEIR_TAG} is complete with ${asset_count} verified assets."

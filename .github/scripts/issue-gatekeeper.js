@@ -92,7 +92,7 @@ function evaluateIssue(issue, rules) {
     }
     if (!versionOk) {
       missing.push(
-        `"${fields.version.label}" is malformed (expected a string like Weir 0.2.0-dev-320 (394092fc45, 2026-12-18)).`,
+        `"${fields.version.label}" is malformed (expected a string like Weir 0.3.3-dev-37 (a8782cb218, 2026-12-25)).`,
       );
     }
   }

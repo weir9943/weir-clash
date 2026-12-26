@@ -13,7 +13,7 @@
 
 </div>
 
-## 界面预览
+## 界面
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://weir9943.github.io/weir-clash/03_overview_ink_en.png">
@@ -37,7 +37,7 @@
 
 ### 可预期的本地代理与所有权守卫
 
-- **稳定的混合端口**：默认本地混合端口为 `17890`。若该端口被占用，Weir 会按确定顺序尝试 `17891` 至 `17990`，全部不可用时才回退到系统临时端口。
+- **确定性的混合端口**：默认本地混合端口为 `17890`。若该端口被占用，Weir 会按确定顺序尝试 `17891` 至 `17990`，全部不可用时才回退到系统临时端口。
 - **可选固定端口**：可在设置页或通过 `weir settings set preferred_mixed_port <port>` 设置 `preferred_mixed_port`（1024–65535），便于适配 SSH、Git 和终端工具；使用 `auto` 可恢复默认行为。手动固定的端口被占用时会给出清晰的冲突提示，不会静默切换端口。
 - **系统代理所有权守卫**：Weir 会为自身写入的系统代理状态保存回执，退出时只归还自己写入的改动。外部代理设置与 PAC 文件会被识别并保持原样。
 - **端口变更刷新回执**：混合端口发生变化时，已拥有的端点回执会原子刷新，确保后续恢复操作始终指向正确端点，不产生配置漂移。
@@ -48,7 +48,7 @@
 - **Clash 配置与订阅**：支持导入 Clash YAML、UTF-8/UTF-16 BOM 文本、相对路径 `./ruleset/*.yaml` 规则提供者资源、仅含 `proxy-providers` 的配置、远程 V2Ray Base64 订阅内容以及本地文件。Sing-box 配置与不支持的编码会以清晰的双语错误提示拒绝。
 - **首次导入即时呈现**：首次导入会立即显示一次订阅更新提示，根据预检配置直接呈现节点、地区和默认选择，并在后台拉起待机 mihomo 核心，同时严格保持系统代理与 TUN 关闭。核心就绪状态与流量接管状态分开显示；手动暂停的核心会保持暂停，核心缺失或异常时静态节点列表仍然可见；核心 `/proxies` 同步或重新打开窗口时不会重复播放提示。
 - **统一原子持久化**：关键状态文件统一使用唯一临时文件、`write_all` 与 `sync_all`，并通过原子替换写入，在 Windows 共享冲突时进行 5 次重试（退避 20、40、80、160、320 毫秒）。订阅提交若持久化失败，会保留上一份可用状态。
-- **设置项升级兼容**：新增结构字段均使用 `serde(default)`，从 v0.3.0 与 v0.3.1 升级时既有设置不会丢失。界面保存偏好时只更新界面自有的键，不会覆盖 CLI 或控制台维护的高级设置。
+- **设置项升级兼容**：新增结构字段均使用 `serde(default)`，既有设置可平滑保留。界面保存偏好时只更新界面自有的键，不会覆盖 CLI 或控制台维护的高级设置。
 - **有界日志轮转与退避**：supervisor、托盘、panic 与核心日志均按有界文件大小和保留数量轮转；自动刷新订阅失败后，重试间隔按 5 分钟、15 分钟、1 小时、6 小时逐级退避。
 
 ### 透明交付与安全边界
@@ -69,8 +69,8 @@
 
 便携包适合检查或并行试用；对于已有用户，推荐通过安装程序完成升级。
 
-> [!IMPORTANT]
-> **从 v0.3.2 或更早版本升级：** 请先手动安装一次 v0.3.3（或替换便携包文件）。这些版本早于统一的 Dev 滚动更新契约（`schema=2` / `min_contract=2`）与版本强握手；从 v0.3.3 起可通过单一签名 Dev feed 在应用内完成更新与回退。
+> [!NOTE]
+> Weir 仅通过单一签名 Dev 滚动轨道分发。所有版本（包括当前标记为 `Latest` 的构建）均为 Dev 开发版；滚动 `dev` feed 始终指向最新签名 Dev 版本。应用内更新与回退均通过该 feed（`schema=2` / `min_contract=2`）完成。
 
 > [!NOTE]
 > 官方构建未使用商业 Windows EV 证书签名，因此 Microsoft Defender SmartScreen 可能对新发布的版本给出警告。运行前请先按下方步骤核验文件。
@@ -95,7 +95,7 @@ curl.exe -fL "$b/Weir-zh-Setup.exe" -o Weir-zh-Setup.exe; curl.exe -fL "$b/Weir-
 minisign -Vm .\Weir-zh-Setup.exe -x .\Weir-zh-Setup.exe.minisig -P RWT/9Pu9UTbUPxLbkzTA+S8M+I5qKbriAHEmsIaBTa4giD1thgdWhsR9; (Get-FileHash .\Weir-zh-Setup.exe -Algorithm SHA256).Hash -in (Get-Content SHA256SUMS.txt | ForEach-Object { ($_ -split '\s+')[0] })
 ```
 
-每个稳定版 GitHub Release 都会附带 `SHA256SUMS.txt` 及其 `.minisig`。校验英文安装程序时，将上述命令中的 `Weir-zh-Setup.exe` 替换为 `Weir-en-Setup.exe` 即可。
+每个 GitHub Release 都会附带 `SHA256SUMS.txt` 及其 `.minisig`。校验英文安装程序时，将上述命令中的 `Weir-zh-Setup.exe` 替换为 `Weir-en-Setup.exe` 即可。
 
 ### 从源码构建
 
