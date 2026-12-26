@@ -181,24 +181,12 @@ impl WindowsWindowInner {
             self.state.scale_factor.get(),
         );
         self.state.origin.set(origin);
-        let size = self.state.logical_size.get();
-        let center_x = origin.x.as_f32() + size.width.as_f32() / 2.;
-        let center_y = origin.y.as_f32() + size.height.as_f32() / 2.;
-        let monitor_bounds = self.state.display.get().bounds();
-        if center_x < monitor_bounds.left().as_f32()
-            || center_x > monitor_bounds.right().as_f32()
-            || center_y < monitor_bounds.top().as_f32()
-            || center_y > monitor_bounds.bottom().as_f32()
-        {
-            // center of the window may have moved to another monitor
-            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
-            // minimize the window can trigger this event too, in this case,
-            // monitor is invalid, we do nothing.
-            if !monitor.is_invalid() && self.state.display.get().handle != monitor {
-                // we will get the same monitor if we only have one
-                self.set_display(WindowsDisplay::new(
-                    WindowsDisplay::display_id_for_monitor(monitor),
-                )?);
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
+        if !monitor.is_invalid() && self.state.display.get().handle != monitor {
+            if let Some(display) =
+                WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor))
+            {
+                self.set_display(display);
             }
         }
         if let Some(mut callback) = self.state.callbacks.moved.take() {
@@ -904,7 +892,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_dpi_changed_msg(
-        &self,
+        self: &Rc<Self>,
         handle: HWND,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -920,10 +908,17 @@ impl WindowsWindowInner {
         self.state
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
+        if !monitor.is_invalid() && self.state.display.get().handle != monitor {
+            if let Some(display) =
+                WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor))
+            {
+                self.set_display(display);
+            }
+        }
 
         if is_maximized {
             // Get the monitor and its work area at the new DPI
-            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
             let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
             monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
@@ -973,7 +968,9 @@ impl WindowsWindowInner {
                 .context("unable to set window position after dpi has changed")
                 .log_err();
             }
+            self.ensure_valid_window_bounds(handle);
         }
+        self.mark_redraw();
 
         Some(0)
     }

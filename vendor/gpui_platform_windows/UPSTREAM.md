@@ -1,7 +1,7 @@
 # Upstream notice
 
 Vendored copy of `gpui_platform_windows` 0.3.0 (Apache-2.0, from the GPUI 0.3.0
-release) with four small Weir patches:
+release) with Weir patches:
 
 - `src/platform.rs`, `src/events.rs`: the vsync thread parks on a condition
   variable while every window is hidden, minimized or cloaked and is woken by
@@ -39,6 +39,13 @@ release) with four small Weir patches:
 - `src/platform.rs`: the hidden system-broadcast window uses
   `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, has no title, and ignores
   `WM_SHOWWINDOW` so single-instance logic can never wake or match it.
+- `src/window.rs`, `src/events.rs`: initial window bounds are fitted to the
+  target monitor's logical work area (`MONITORINFO.rcWork` divided by the
+  monitor scale), and the requested minimum size is capped to that work area so
+  scaled small screens never launch under the taskbar or clip the title/footer.
+  `WM_DPICHANGED` refreshes the display identity, marks the window dirty before
+  and after resizing, and runs collapse recovery; `WM_MOVE` compares the actual
+  monitor handle instead of stale center bounds.
 
 Everything else is byte-for-byte upstream. Applied via `[patch.crates-io]` in the
 workspace `Cargo.toml`.

@@ -22,31 +22,67 @@ const CARD_WIDTH: f32 = 388.;
 const CARD_WIDTH_COMPACT: f32 = 344.;
 const CARD_BOTTOM: f32 = 78.;
 const CARD_BOTTOM_COMPACT: f32 = 68.;
-const CARD_RIGHT: f32 = 24.;
+const CARD_RIGHT: f32 = 20.;
 const CARD_RIGHT_COMPACT: f32 = 16.;
 const UPDATE_CARD_RESERVE: f32 = 112.;
 const UPDATE_CARD_RESERVE_DOWNLOADING: f32 = 126.;
 const UPDATE_CARD_OVERVIEW_MIN_HEIGHT: f32 = 740.;
+const UPDATE_CARD_CAPSULE_CLEARANCE: f32 = 44.;
+const UPDATE_CARD_FLOW_HEIGHT: f32 = 0.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UpdateCardOverlayPlacement {
+    pub absolute: bool,
+    pub right: f32,
+    pub bottom: f32,
+    pub flow_height: f32,
+}
+
+pub(crate) fn update_card_overlay_placement(
+    compact: bool,
+    capsule_present: bool,
+) -> UpdateCardOverlayPlacement {
+    let base_bottom = if compact {
+        CARD_BOTTOM_COMPACT
+    } else {
+        CARD_BOTTOM
+    };
+    UpdateCardOverlayPlacement {
+        absolute: true,
+        right: if compact {
+            CARD_RIGHT_COMPACT
+        } else {
+            CARD_RIGHT
+        },
+        bottom: if capsule_present {
+            base_bottom + UPDATE_CARD_CAPSULE_CLEARANCE
+        } else {
+            base_bottom
+        },
+        flow_height: UPDATE_CARD_FLOW_HEIGHT,
+    }
+}
 
 pub(crate) fn update_card_reserve_height(card: &UpdateCardState) -> f32 {
     match card {
         UpdateCardState::Hidden => 0.,
-        UpdateCardState::Downloading { .. } => UPDATE_CARD_RESERVE_DOWNLOADING,
+        UpdateCardState::Downloading { .. } | UpdateCardState::Failed { .. } => {
+            UPDATE_CARD_RESERVE_DOWNLOADING
+        }
         _ => UPDATE_CARD_RESERVE,
     }
 }
 
-/// Passive and active update cards yield to bottom capsules and never overlap
-/// the overview controls. Short windows defer the floating card until there
-/// is enough room for the reserved band.
+/// The update card is an absolute root-viewport overlay. Bottom capsules only
+/// raise the overlay offset; they never trigger reserved flow height.
 pub(crate) fn update_card_should_float(
     card: &UpdateCardState,
     hidden: bool,
-    capsule_present: bool,
+    _capsule_present: bool,
     overview_page: bool,
     viewport_height: f32,
 ) -> bool {
-    if hidden || matches!(card, UpdateCardState::Hidden) || capsule_present {
+    if hidden || matches!(card, UpdateCardState::Hidden) {
         return false;
     }
     if overview_page {
@@ -65,6 +101,7 @@ fn update_card_animation_key(card: &UpdateCardState) -> usize {
         UpdateCardState::Available { .. } => 2,
         UpdateCardState::Downloading { .. } => 3,
         UpdateCardState::Ready { .. } => 4,
+        UpdateCardState::Failed { .. } => 5,
     }
 }
 
@@ -90,6 +127,10 @@ pub(crate) enum UpdateCardState {
         version: String,
         notes: Vec<ReleaseNoteSection>,
     },
+    Failed {
+        version: String,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +145,57 @@ pub(crate) struct UpdateModalState {
     pub kind: UpdateModalKind,
     pub version: String,
     pub notes: Vec<ReleaseNoteSection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateDrawerStage {
+    Available,
+    Downloading,
+    Ready,
+    Failed,
+}
+
+impl UpdateDrawerStage {
+    pub(crate) fn can_view(self) -> bool {
+        matches!(self, Self::Available | Self::Ready)
+    }
+
+    pub(crate) fn can_download(self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    pub(crate) fn can_restart(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    pub(crate) fn can_retry(self) -> bool {
+        matches!(self, Self::Failed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateDrawerEntry {
+    pub version: String,
+    pub stage: UpdateDrawerStage,
+    pub failure_reason: Option<String>,
+}
+
+impl UpdateDrawerEntry {
+    pub(crate) fn can_view(&self) -> bool {
+        self.stage.can_view()
+    }
+
+    pub(crate) fn can_download(&self) -> bool {
+        self.stage.can_download()
+    }
+
+    pub(crate) fn can_restart(&self) -> bool {
+        self.stage.can_restart()
+    }
+
+    pub(crate) fn can_retry(&self) -> bool {
+        self.stage.can_retry()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -251,7 +343,12 @@ impl UpdateUiState {
 
     pub(crate) fn begin_download(&mut self, target: &str) -> bool {
         let version = match &self.card {
-            UpdateCardState::Available { version, .. } if version == target => version.clone(),
+            UpdateCardState::Available { version, .. }
+            | UpdateCardState::Failed { version, .. }
+                if version == target =>
+            {
+                version.clone()
+            }
             _ => return false,
         };
         self.card = UpdateCardState::Downloading {
@@ -301,14 +398,44 @@ impl UpdateUiState {
         false
     }
 
-    pub(crate) fn on_download_failed(&mut self, home: &Path, version: &str) -> bool {
+    pub(crate) fn on_download_failed(
+        &mut self,
+        _home: &Path,
+        version: &str,
+        reason: String,
+    ) -> bool {
         if !matches!(&self.card, UpdateCardState::Downloading { version: active, .. } if active == version)
         {
             return false;
         }
-        self.card = UpdateCardState::Available {
+        self.card = UpdateCardState::Failed {
             version: version.to_string(),
-            notes: pending_notes(home, version),
+            reason,
+        };
+        self.hidden = false;
+        self.last_error = Some(version.to_string());
+        true
+    }
+
+    pub(crate) fn dismiss_failed(&mut self) -> bool {
+        if matches!(self.card, UpdateCardState::Failed { .. }) {
+            self.card = UpdateCardState::Hidden;
+            self.hidden = false;
+            self.last_error = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn on_handoff_failed(&mut self, version: &str, reason: String) -> bool {
+        if !matches!(&self.card, UpdateCardState::Ready { version: active, .. } if active == version)
+        {
+            return false;
+        }
+        self.card = UpdateCardState::Failed {
+            version: version.to_string(),
+            reason,
         };
         self.hidden = false;
         self.last_error = Some(version.to_string());
@@ -427,6 +554,47 @@ impl UpdateUiState {
         }
     }
 
+    pub(crate) fn retry_version(&self) -> Option<&str> {
+        match &self.card {
+            UpdateCardState::Available { version, .. }
+            | UpdateCardState::Failed { version, .. } => Some(version.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn drawer_entry(&self) -> Option<UpdateDrawerEntry> {
+        let (version, stage, failure_reason) = match &self.card {
+            UpdateCardState::Available { version, .. } => {
+                (version, UpdateDrawerStage::Available, None)
+            }
+            UpdateCardState::Downloading { version, .. } => {
+                (version, UpdateDrawerStage::Downloading, None)
+            }
+            UpdateCardState::Ready { version, .. } => (version, UpdateDrawerStage::Ready, None),
+            UpdateCardState::Failed { version, reason } => {
+                (version, UpdateDrawerStage::Failed, Some(reason.clone()))
+            }
+            _ => return None,
+        };
+        Some(UpdateDrawerEntry {
+            version: version.clone(),
+            stage,
+            failure_reason,
+        })
+    }
+
+    pub(crate) fn on_advanced_sheet_closed(&mut self) -> bool {
+        if matches!(
+            self.card,
+            UpdateCardState::Available { .. } | UpdateCardState::Ready { .. }
+        ) && self.hidden
+        {
+            self.hidden = false;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn close_modal(&mut self) {
         self.modal = None;
     }
@@ -449,6 +617,11 @@ pub(crate) fn download_status_line(
                 "Downloading dev build v{} · {}%"
             ),
             version, percent
+        )
+    } else if downloaded == 0 && total == 0 {
+        format!(
+            weir_text!("正在准备下载 v{}", "Preparing download v{}"),
+            version
         )
     } else {
         format!(
@@ -525,11 +698,7 @@ fn close_icon_button(
 
 impl WeirApp {
     pub(crate) fn start_update_download(&mut self, cx: &mut Context<Self>) {
-        let Some(version) = self
-            .update_ui
-            .current_available_version()
-            .map(str::to_string)
-        else {
+        let Some(version) = self.update_ui.retry_version().map(str::to_string) else {
             return;
         };
         if self.mock_mode {
@@ -866,6 +1035,25 @@ impl WeirApp {
         }
     }
 
+    pub(crate) fn open_update_notes_from_drawer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let home = crate::config::runtime_home();
+        if !self.update_ui.open_notes_modal(&home) {
+            return;
+        }
+        window.close_sheet(cx);
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |app, cx| {
+                app.open_update_notes_dialog(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
     pub(crate) fn open_rollback_confirm_dialog(
         &mut self,
         window: &mut Window,
@@ -1058,13 +1246,24 @@ impl WeirApp {
         &mut self,
         version: String,
         kind: CheckErrorKind,
+        detail: String,
         cx: &mut Context<Self>,
     ) {
         let home = crate::config::runtime_home();
-        if self.update_ui.on_download_failed(&home, &version) {
+        let reason = crate::update::update_failure_reason(kind, &detail);
+        if self.update_ui.on_download_failed(&home, &version, reason) {
             self.update_available = Some(version);
             self.update_ready = None;
             self.update_status = crate::update::update_failure_status(kind).to_string();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_update_failure(&mut self, cx: &mut Context<Self>) {
+        if self.update_ui.dismiss_failed() {
+            self.update_available = None;
+            self.update_ready = None;
+            self.update_status = String::new();
             cx.notify();
         }
     }
@@ -1084,13 +1283,10 @@ impl WeirApp {
         )
     }
 
-    pub(crate) fn floating_update_card_reserve(&self) -> f32 {
-        update_card_reserve_height(&self.update_ui.card)
-    }
-
     pub(crate) fn render_update_card(
         &self,
         compact: bool,
+        capsule_present: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.update_ui.card_is_visible() {
@@ -1103,6 +1299,7 @@ impl WeirApp {
         } else {
             CARD_WIDTH
         };
+        let placement = update_card_overlay_placement(compact, capsule_present);
         let card = match &self.update_ui.card {
             UpdateCardState::Hidden => return None,
             UpdateCardState::WhatsNew { version, .. } => {
@@ -1331,6 +1528,74 @@ impl WeirApp {
                         ),
                     )
             }
+            UpdateCardState::Failed { version, reason } => {
+                let weak_close = weak.clone();
+                let weak_retry = weak.clone();
+                v_flex()
+                    .w_full()
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(icon_block(IconName::TriangleAlert, p, 34., 10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .child(format!(
+                                        weir_text!("下载失败 · v{}", "Download failed · v{}"),
+                                        version
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(p.red)
+                            .child(reason.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                update_card_button(
+                                    "update-card-failed-close",
+                                    weir_text!("关闭", "Close").to_string(),
+                                    p,
+                                )
+                                .ghost()
+                                .on_click(move |_, _window, cx| {
+                                    let _ = weak_close.update(cx, |app, cx| {
+                                        app.dismiss_update_failure(cx);
+                                    });
+                                }),
+                            )
+                            .child(
+                                update_card_button(
+                                    "update-card-failed-retry",
+                                    weir_text!("重试下载", "Retry download").to_string(),
+                                    p,
+                                )
+                                .primary()
+                                .on_click(move |_, _window, cx| {
+                                    let _ = weak_retry.update(cx, |app, cx| {
+                                        app.start_update_download(cx);
+                                    });
+                                }),
+                            ),
+                    )
+            }
             UpdateCardState::Ready { version, .. } => {
                 let weak_later = weak.clone();
                 let weak_view = weak.clone();
@@ -1418,28 +1683,27 @@ impl WeirApp {
                     )
             }
         };
-        let base_bottom = if compact {
-            CARD_BOTTOM_COMPACT
-        } else {
-            CARD_BOTTOM
-        };
         let animation_key = update_card_animation_key(&self.update_ui.card);
+        let shadow = BoxShadow::new(
+            px(0.),
+            px(6.),
+            p.overlay.opacity(if self.dark { 0.36 } else { 0.16 }),
+        )
+        .blur_radius(px(18.));
         Some(
             div()
                 .id("update-floating-card")
                 .absolute()
-                .right(px(if compact {
-                    CARD_RIGHT_COMPACT
-                } else {
-                    CARD_RIGHT
-                }))
-                .bottom(px(base_bottom))
+                .right(px(placement.right))
+                .bottom(px(placement.bottom))
                 .w(px(width))
-                .rounded(px(14.))
+                .rounded(px(12.))
                 .border_1()
                 .border_color(p.border)
                 .bg(p.bg)
-                .p(px(14.))
+                .shadow(vec![shadow])
+                .py(px(10.))
+                .px(px(12.))
                 .child(card)
                 .with_animation(
                     ("weir-update-card", animation_key),
@@ -1447,7 +1711,7 @@ impl WeirApp {
                         .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
                     move |this, delta| {
                         this.opacity(0.55 + 0.45 * delta)
-                            .bottom(px(base_bottom - 6. * (1. - delta)))
+                            .bottom(px(placement.bottom - 6. * (1. - delta)))
                     },
                 )
                 .into_any_element(),
@@ -1731,7 +1995,10 @@ mod tests {
         };
         for card in [&passive, &available, &ready] {
             assert!(update_card_should_float(card, false, false, true, 740.));
-            assert!(!update_card_should_float(card, false, true, true, 740.));
+            assert!(
+                update_card_should_float(card, false, true, true, 740.),
+                "capsule avoidance raises the floating card instead of hiding it"
+            );
             assert!(!update_card_should_float(card, false, false, true, 739.));
             assert!(!update_card_should_float(card, true, false, true, 740.));
             assert_eq!(update_card_reserve_height(card), 112.);
@@ -1759,7 +2026,7 @@ mod tests {
             false,
             640.
         ));
-        assert!(!update_card_should_float(
+        assert!(update_card_should_float(
             &downloading,
             false,
             true,

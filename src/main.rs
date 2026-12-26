@@ -57,6 +57,54 @@ use crate::app::{
 };
 use crate::theme::apply_theme;
 
+pub(crate) fn fit_initial_window_to_work_area(
+    desired: Size<Pixels>,
+    minimum: Size<Pixels>,
+    work_area: Option<Bounds<Pixels>>,
+) -> (Size<Pixels>, Size<Pixels>) {
+    let Some(work_area) = work_area else {
+        return (desired, minimum);
+    };
+    let available_width = work_area.size.width.as_f32();
+    let available_height = work_area.size.height.as_f32();
+    if !available_width.is_finite()
+        || !available_height.is_finite()
+        || available_width <= 0.0
+        || available_height <= 0.0
+    {
+        return (desired, minimum);
+    }
+    let fit_dimension = |desired: f32, minimum: f32, available: f32| -> (f32, f32) {
+        let desired = if desired.is_finite() && desired > 0.0 {
+            desired
+        } else {
+            available
+        };
+        let mut minimum = if minimum.is_finite() && minimum > 0.0 {
+            minimum
+        } else {
+            1.0
+        };
+        minimum = minimum.min(available);
+        let fitted = desired.min(available).max(minimum);
+        (fitted, minimum)
+    };
+    let (width, min_width) = fit_dimension(
+        desired.width.as_f32(),
+        minimum.width.as_f32(),
+        available_width,
+    );
+    let (height, min_height) = fit_dimension(
+        desired.height.as_f32(),
+        minimum.height.as_f32(),
+        available_height,
+    );
+    (
+        size(px(width), px(height)),
+        size(px(min_width), px(min_height)),
+    )
+}
+
 fn parse_page(value: &str) -> Page {
     match value.to_ascii_lowercase().as_str() {
         "proxies" | "nodes" => Page::Proxies,
@@ -271,13 +319,15 @@ fn main() {
         } else {
             (1120., 740.)
         };
+        let work_area = cx.primary_display().map(|display| display.visible_bounds());
+        let (initial_size, initial_min_size) = fit_initial_window_to_work_area(
+            size(px(width), px(height)),
+            size(px(800.), px(640.)),
+            work_area,
+        );
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                None,
-                size(px(width), px(height)),
-                cx,
-            )),
-            window_min_size: Some(size(px(800.), px(640.))),
+            window_bounds: Some(WindowBounds::centered(None, initial_size, cx)),
+            window_min_size: Some(initial_min_size),
             // Created hidden first; WeirApp presents it after a short warm-up
             // (first snapshot or 150 ms) so the first visible frame is complete.
             show: false,

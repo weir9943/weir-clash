@@ -20,6 +20,7 @@ pub mod local_nodes;
 pub mod node_detail;
 pub mod node_filter;
 pub mod region;
+pub mod trajectory;
 
 pub const CONTRACT_VERSION: u32 = 1;
 pub const DEFAULT_CONTROL_PORT: u16 = 47811;
@@ -1088,21 +1089,31 @@ pub fn rpc_call_from(
     serde_json::from_str(&response_line).map_err(|e| e.to_string())
 }
 
+pub const REDACTED_URL_CACHE_CAPACITY: usize = 256;
+
 static REGISTERED_URLS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
     std::sync::OnceLock::new();
 
 /// Registers a subscription URL (or any temporary user-entered URL) so every
 /// log, diagnostics bundle and feedback rendering replaces it with the
 /// canonical `[redacted-url]` marker, including its token/query payload.
+/// The registry is bounded and LRU-ordered: re-registering refreshes recency
+/// and the least recently used entry is evicted at capacity.
 pub fn register_redacted_url(url: &str) {
     let trimmed = url.trim();
     if trimmed.len() < 8 {
         return;
     }
     let registry = REGISTERED_URLS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-    if let Ok(mut urls) = registry.lock()
-        && !urls.iter().any(|existing| existing == trimmed)
-    {
+    if let Ok(mut urls) = registry.lock() {
+        if let Some(index) = urls.iter().position(|existing| existing == trimmed) {
+            let existing = urls.remove(index);
+            urls.push(existing);
+            return;
+        }
+        if urls.len() >= REDACTED_URL_CACHE_CAPACITY {
+            urls.remove(0);
+        }
         urls.push(trimmed.to_string());
     }
 }
@@ -1424,6 +1435,108 @@ mod tests {
         assert!(
             clean.contains("token=[secret-redacted]"),
             "redaction must mask inline token assignments"
+        );
+    }
+
+    #[test]
+    fn redacted_url_registry_is_bounded_lru_with_refresh_and_eviction() {
+        let nonce = format!(
+            "lru-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let touched = format!("https://{nonce}-touched.example/sub?token=secret");
+        super::register_redacted_url(&touched);
+        for index in 0..320 {
+            super::register_redacted_url(&format!(
+                "https://{nonce}-old-{index}.example/sub?token=secret"
+            ));
+        }
+        super::register_redacted_url(&touched);
+        for index in 0..120 {
+            super::register_redacted_url(&format!(
+                "https://{nonce}-new-{index}.example/sub?token=secret"
+            ));
+        }
+        let urls = super::registered_redacted_urls();
+        assert!(
+            urls.len() <= 256,
+            "redacted URL registry must stay bounded, got {} entries",
+            urls.len()
+        );
+        assert!(
+            urls.iter().any(|url| url == &touched),
+            "re-registered URL must refresh recency and survive eviction"
+        );
+        assert!(
+            urls.iter()
+                .any(|url| url.contains(&format!("{nonce}-new-119.example"))),
+            "newest registered URL must remain registered"
+        );
+        assert!(
+            !urls
+                .iter()
+                .any(|url| url.contains(&format!("{nonce}-old-0.example"))),
+            "oldest unused URL must be evicted once capacity is exceeded"
+        );
+        let clean = redact_sensitive(&format!("fetch {touched} done"));
+        assert!(clean.contains("[redacted-url]"));
+        assert!(!clean.contains(&nonce), "recent URL must remain redacted");
+    }
+
+    #[test]
+    fn trajectory_ring_is_bounded_fifo_and_sanitizes_text() {
+        let nonce = format!(
+            "traj-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        for index in 0..80 {
+            super::trajectory::record(
+                "test_event",
+                &format!(
+                    "{nonce}-item-{index} authorization: Bearer topsecret token=abc123 url=https://secret.example/x"
+                ),
+            );
+        }
+        let events = super::trajectory::snapshot();
+        assert_eq!(events.len(), 64);
+        assert_eq!(events.len(), super::trajectory::TRAJECTORY_CAPACITY);
+        assert!(
+            events.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+            "trajectory sequence must be monotonic FIFO"
+        );
+        assert!(
+            events
+                .last()
+                .is_some_and(|event| event.detail.contains(&format!("{nonce}-item-79"))),
+            "newest trajectory event must be retained"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.detail.contains(&format!("{nonce}-item-0 "))),
+            "oldest trajectory event must be evicted beyond 64 entries"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.detail.contains("topsecret")
+                    && !event.detail.contains("abc123")
+                    && !event.detail.contains("secret.example")),
+            "trajectory details must be redacted"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.detail.contains("[secret-redacted]")),
+            "trajectory must retain the canonical secret marker"
         );
     }
 

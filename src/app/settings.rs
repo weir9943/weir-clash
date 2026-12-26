@@ -457,6 +457,10 @@ impl WeirApp {
         let request_seq = self
             .port_apply
             .begin_for_mode(port, Instant::now(), tun_active);
+        weir_contract::trajectory::record(
+            "port_apply",
+            &format!("apply requested target={port:?} tun_active={tun_active}"),
+        );
         self.port_conflict_notice_fp = None;
         self.tun_notice =
             Some(weir_text!("正在应用本地代理端口…", "Applying local proxy port…").to_string());
@@ -470,6 +474,21 @@ impl WeirApp {
         outcome: PortApplyOutcome,
         cx: &mut Context<Self>,
     ) {
+        let trajectory_detail = match &outcome {
+            PortApplyOutcome::Applied { requested, actual } => {
+                format!("reconciled requested={requested:?} actual={actual}")
+            }
+            PortApplyOutcome::Conflict { requested, actual } => {
+                format!("conflict requested={requested} actual={actual}")
+            }
+            PortApplyOutcome::Failed { message } => {
+                format!("failed {}", weir_diagnostics::redact_text(message))
+            }
+            PortApplyOutcome::TimedOut { requested } => {
+                format!("timed_out requested={requested:?}")
+            }
+        };
+        weir_contract::trajectory::record("port_apply", &trajectory_detail);
         match port_apply_notice(&outcome) {
             Ok(notice) => {
                 if let PortApplyOutcome::Conflict { requested, .. } = &outcome {

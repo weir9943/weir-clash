@@ -21,6 +21,7 @@ const QUIT_ID: &str = "weir-tray-quit";
 #[cfg(target_os = "windows")]
 const SESSION_END_WINDOW_TITLE: &str = "WeirSessionEndHook";
 const OPEN_DEBOUNCE_WINDOW: Duration = Duration::from_millis(600);
+const RESUME_DEBOUNCE_WINDOW: Duration = Duration::from_millis(2000);
 
 struct OpenDebounce {
     window: Duration,
@@ -45,6 +46,54 @@ impl OpenDebounce {
         self.last_triggered = Some(now);
         true
     }
+}
+
+struct ResumeDebounce {
+    window: Duration,
+    pending_at: Option<Instant>,
+}
+
+impl ResumeDebounce {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            pending_at: None,
+        }
+    }
+
+    fn trigger(&mut self, now: Instant) {
+        self.pending_at = Some(now);
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        if let Some(at) = self.pending_at
+            && now.saturating_duration_since(at) >= self.window
+        {
+            self.pending_at = None;
+            return true;
+        }
+        false
+    }
+}
+
+fn resume_debounce_state() -> &'static std::sync::Mutex<ResumeDebounce> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<ResumeDebounce>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(ResumeDebounce::new(RESUME_DEBOUNCE_WINDOW)))
+}
+
+fn note_resume_trigger() {
+    let mut state = resume_debounce_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.trigger(Instant::now());
+}
+
+fn take_due_resume_trigger(now: Instant) -> bool {
+    let mut state = resume_debounce_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.take_due(now)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,6 +383,21 @@ fn run_tray(port: u16, token: String) {
         if quit_requested {
             break;
         }
+        if take_due_resume_trigger(Instant::now()) {
+            crate::net_conflict::invalidate_external_tun_cache();
+            crate::supervisor::record_trajectory_event("resume_check", "resume_check: requested");
+            let outcome = rpc(port, &token, "resume_check", json!({}), 8_000);
+            let status = match outcome {
+                Some(response) if response.ok => response
+                    .data
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                _ => "request_failed".to_string(),
+            };
+            log_line(&format!("[tray] resume_check status={status}\n"));
+        }
         if last_poll.elapsed() >= Duration::from_millis(1000) {
             last_poll = std::time::Instant::now();
             if let Some(status) = fetch_status(port, &token) {
@@ -533,12 +597,26 @@ fn install_session_end_window() -> Option<SessionEndWindow> {
     ) -> isize {
         const WM_QUERYENDSESSION: u32 = 0x0011;
         const WM_ENDSESSION: u32 = 0x0016;
+        const WM_POWERBROADCAST: u32 = 0x0218;
+        const PBT_APMRESUMESUSPEND: usize = 0x0007;
+        const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+        const WM_DEVICECHANGE: u32 = 0x0219;
         match msg {
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => {
                 if wparam != 0 {
                     session_end_cleanup();
                 }
+                0
+            }
+            WM_POWERBROADCAST
+                if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND =>
+            {
+                note_resume_trigger();
+                1
+            }
+            WM_DEVICECHANGE if matches!(wparam, 0x8000 | 0x8004 | 0x0007) => {
+                note_resume_trigger();
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -724,6 +802,7 @@ fn shell_pipe_roundtrip(request: &[u8], wait_ms: u32) -> Option<Vec<u8>> {
 /// unready window can defer display, or spawns a fresh `Weir.exe` when the
 /// pipe endpoint is not running.
 fn open_weir() {
+    crate::supervisor::record_trajectory_event("tray_summon", "tray open requested");
     #[cfg(target_os = "windows")]
     {
         if post_shell_summon_pipe(Duration::from_millis(600)) {
@@ -919,6 +998,31 @@ mod tests {
         );
         assert!(!debounce.allow(start + Duration::from_millis(700)));
         assert!(debounce.allow(start + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn resume_debounce_merges_power_and_network_signals() {
+        assert!(RESUME_DEBOUNCE_WINDOW >= Duration::from_millis(1500));
+        assert!(RESUME_DEBOUNCE_WINDOW <= Duration::from_millis(2500));
+        let start = Instant::now();
+        let mut debounce = ResumeDebounce::new(RESUME_DEBOUNCE_WINDOW);
+        assert!(!debounce.take_due(start));
+        debounce.trigger(start);
+        assert!(!debounce.take_due(start + Duration::from_millis(800)));
+        debounce.trigger(start + Duration::from_millis(800));
+        assert!(
+            !debounce.take_due(start + Duration::from_millis(2000)),
+            "a second signal inside the window must extend the merged deadline"
+        );
+        assert!(!debounce.take_due(start + Duration::from_millis(2799)));
+        assert!(
+            debounce.take_due(start + Duration::from_millis(2800)),
+            "merged debounce expires once from the latest trigger"
+        );
+        assert!(
+            !debounce.take_due(start + Duration::from_millis(3000)),
+            "one debounced expiry fires only once"
+        );
     }
 
     #[test]

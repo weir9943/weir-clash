@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -886,26 +888,30 @@ fn closed_proxy_tun_or_standby_check_falls_back_direct_without_proxy_error() {
         UPDATE_CONTRACT_VERSION,
     );
     let engine = engine_for(&root, &fixture, "0.3.2");
-    let closed = {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind temp");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        port
-    };
+    let reject_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind reset proxy");
+    let closed = reject_listener
+        .local_addr()
+        .expect("reset proxy addr")
+        .port();
+    let stop_reject = Arc::new(AtomicBool::new(false));
+    let stop_reject_thread = Arc::clone(&stop_reject);
+    let reject_thread = std::thread::spawn(move || {
+        while let Ok((stream, _)) = reject_listener.accept() {
+            if stop_reject_thread.load(Ordering::Acquire) {
+                break;
+            }
+            drop(stream);
+        }
+    });
     let notify = engine.check(UpdateTrack::Stable, UpdateMode::Notify, Some(closed));
     assert!(matches!(notify, CheckOutcome::Available { .. }));
     let auto = engine.check(UpdateTrack::Stable, UpdateMode::Auto, Some(closed));
     assert!(matches!(auto, CheckOutcome::Ready { .. }));
 
-    let dead_feed = {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind temp");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        format!(
-            "http://127.0.0.1:{port}/stable/update-manifest-{}.json",
-            fixture.lang
-        )
-    };
+    let dead_feed = format!(
+        "http://127.0.0.1:{closed}/stable/update-manifest-{}.json",
+        fixture.lang
+    );
     let mut dead_engine = engine_for(&root, &fixture, "0.3.2");
     dead_engine.feed_stable = Some(dead_feed);
     let failed = dead_engine.check(UpdateTrack::Stable, UpdateMode::Notify, Some(closed));
@@ -915,6 +921,9 @@ fn closed_proxy_tun_or_standby_check_falls_back_direct_without_proxy_error() {
         }
         _ => panic!("unreachable feed must fail"),
     }
+    stop_reject.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", closed));
+    reject_thread.join().expect("reset proxy thread");
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -1,5 +1,5 @@
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ pub enum UpdaterEvent {
     DownloadFailed {
         version: String,
         kind: CheckErrorKind,
+        detail: String,
     },
     Status {
         line: String,
@@ -170,6 +171,78 @@ pub(crate) fn update_failure_status(kind: CheckErrorKind) -> &'static str {
 /// addresses and response bodies never reach ui.log.
 fn log_update_failure(kind: CheckErrorKind) {
     tracing::warn!(target: "weir::updater", code = kind.code(), "update check failed");
+}
+
+fn sanitize_update_detail(detail: &str, max_chars: usize) -> String {
+    let single_line: String = detail
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch == '\n' || ch == '\r' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let redacted = weir_diagnostics::redact_text(single_line.trim());
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (index, ch) in trimmed.chars().enumerate() {
+        if index >= max_chars {
+            out.pop();
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn update_failure_reason(kind: CheckErrorKind, detail: &str) -> String {
+    let base = update_failure_status(kind);
+    let clean = sanitize_update_detail(detail, 96);
+    if clean.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} · {clean}")
+    }
+}
+
+pub(crate) fn log_update_lifecycle(home: &Path, event: &str) {
+    let paths = weir_contract::RuntimePaths::new(home.to_path_buf());
+    let clean = sanitize_update_detail(event, 320);
+    if clean.is_empty() {
+        return;
+    }
+    let line = format!(
+        "[{}] [updater] {clean}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    );
+    let _ = weir_diagnostics::append_rotating(
+        &paths.supervisor_log,
+        line.as_bytes(),
+        weir_diagnostics::LOG_MAX_BYTES,
+        weir_diagnostics::LOG_KEEP_FILES,
+    );
+}
+
+pub(crate) fn record_update_trajectory(kind: &str, detail: &str) {
+    weir_contract::trajectory::record(kind, &sanitize_update_detail(detail, 200));
+}
+
+fn record_update_outcome_trajectory(outcome: &CheckOutcome) {
+    let detail = match outcome {
+        CheckOutcome::Disabled => "check disabled".to_string(),
+        CheckOutcome::NotModified => "check not_modified".to_string(),
+        CheckOutcome::UpToDate { latest } => format!("check up_to_date latest={latest}"),
+        CheckOutcome::Available { version, .. } => format!("check available version={version}"),
+        CheckOutcome::Ready { version, .. } => format!("check ready version={version}"),
+        CheckOutcome::Error(err) => format!("check failed code={}", err.kind.code()),
+    };
+    record_update_trajectory("update_transition", &detail);
 }
 
 /// `--mock` never touches the network; manual check returns a local preview.
@@ -337,6 +410,7 @@ pub fn spawn_update_loop(
                 let track = resolve_effective_track(update_track_override(), &prefs);
                 let proxy_port = background_proxy_port(&home);
                 let outcome = engine.check(track, mode, proxy_port);
+                record_update_outcome_trajectory(&outcome);
                 let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 match outcome {
                     CheckOutcome::Disabled => {
@@ -411,18 +485,45 @@ pub fn spawn_update_download(
     let _ = std::thread::Builder::new()
         .name("weir-update-download".into())
         .spawn(move || {
+            let log_home = home.clone();
+            log_update_lifecycle(
+                &log_home,
+                &format!("update download requested version={version}"),
+            );
+            record_update_trajectory(
+                "update_transition",
+                &format!("download requested version={version}"),
+            );
             let Some(engine) = UpdateEngine::from_env(home, exe, current_version) else {
+                log_update_lifecycle(
+                    &log_home,
+                    &format!(
+                        "update download failed version={version} code=other detail=no update feed configured"
+                    ),
+                );
                 let _ = tx.try_send(UpdaterEvent::DownloadFailed {
                     version,
                     kind: CheckErrorKind::Other,
+                    detail: "no update feed configured".to_string(),
                 });
                 return;
             };
             let engine = engine.with_current_track(current_track_for_build_channel(
                 weir_contract::build_info::BUILD_CHANNEL,
             ));
+            log_update_lifecycle(
+                &log_home,
+                &format!(
+                    "update manifest fetch version={version} conditional=false reason=download_intent etag=bypass"
+                ),
+            );
+            log_update_lifecycle(
+                &log_home,
+                &format!("update download start version={version}"),
+            );
             let event_version = version.clone();
             let progress_tx = tx.clone();
+            let verify_home = log_home.clone();
             let progress = move |event: StageProgress| match event {
                 StageProgress::Downloading { downloaded, total } => {
                     let _ = progress_tx.try_send(UpdaterEvent::DownloadProgress {
@@ -432,6 +533,10 @@ pub fn spawn_update_download(
                     });
                 }
                 StageProgress::Verifying => {
+                    log_update_lifecycle(
+                        &verify_home,
+                        &format!("update verify start version={event_version}"),
+                    );
                     let _ = progress_tx.try_send(UpdaterEvent::Verifying(event_version.clone()));
                 }
             };
@@ -447,13 +552,37 @@ pub fn spawn_update_download(
                     version: ready_version,
                     ..
                 } => {
+                    log_update_lifecycle(
+                        &log_home,
+                        &format!("update ready version={ready_version} status=ready"),
+                    );
+                    record_update_trajectory(
+                        "update_transition",
+                        &format!("download ready version={ready_version}"),
+                    );
                     let _ = tx.try_send(UpdaterEvent::Ready(ready_version));
                 }
                 CheckOutcome::Error(err) => {
+                    let clean_detail = sanitize_update_detail(&err.detail, 160);
+                    log_update_lifecycle(
+                        &log_home,
+                        &format!(
+                            "update download failed version={version} code={} detail={clean_detail}",
+                            err.kind.code()
+                        ),
+                    );
+                    record_update_trajectory(
+                        "update_transition",
+                        &format!(
+                            "download failed version={version} code={}",
+                            err.kind.code()
+                        ),
+                    );
                     log_update_failure(err.kind);
                     let _ = tx.try_send(UpdaterEvent::DownloadFailed {
                         version: version.clone(),
                         kind: err.kind,
+                        detail: clean_detail,
                     });
                     let _ = tx.try_send(UpdaterEvent::Status {
                         line: update_failure_status(err.kind).to_string(),
@@ -462,9 +591,21 @@ pub fn spawn_update_download(
                     });
                 }
                 _ => {
+                    let detail = "download ended without a staged package".to_string();
+                    log_update_lifecycle(
+                        &log_home,
+                        &format!(
+                            "update download failed version={version} code=other detail={detail}"
+                        ),
+                    );
+                    record_update_trajectory(
+                        "update_transition",
+                        &format!("download failed version={version} code=other"),
+                    );
                     let _ = tx.try_send(UpdaterEvent::DownloadFailed {
                         version,
                         kind: CheckErrorKind::Other,
+                        detail,
                     });
                 }
             }
@@ -759,6 +900,7 @@ impl WeirApp {
                     weir_contract::build_info::BUILD_CHANNEL,
                 ));
                 let outcome = engine.check_manual(track, mode, proxy_port);
+                record_update_outcome_trajectory(&outcome);
                 if let CheckOutcome::Error(err) = &outcome {
                     log_update_failure(err.kind);
                 }
@@ -811,16 +953,25 @@ impl WeirApp {
                 cx.notify();
                 cx.quit();
             }
-            Err(_) => {
+            Err(err) => {
+                let reason = update_failure_reason(CheckErrorKind::Other, &err);
+                log_update_lifecycle(
+                    &home,
+                    &format!("update handoff failed version={version} detail={reason}"),
+                );
+                record_update_trajectory(
+                    "update_transition",
+                    &format!("handoff failed version={version}"),
+                );
                 tracing::warn!(
                     target: "weir::updater",
                     "full-package update handoff could not be launched"
                 );
-                self.update_status = weir_text!(
-                    "无法开始整包更新，请检查安装目录权限后重试",
-                    "Could not start full-package update. Check install folder permissions and retry."
-                )
-                .to_string();
+                if self.update_ui.on_handoff_failed(&version, reason.clone()) {
+                    self.update_available = Some(version);
+                    self.update_ready = None;
+                }
+                self.update_status = reason;
                 cx.notify();
             }
         }
@@ -1421,5 +1572,50 @@ mod tests {
                 "desensitized log contains a forbidden marker at index {idx}"
             );
         }
+    }
+
+    #[test]
+    fn update_lifecycle_log_writes_redacted_supervisor_trace() {
+        use super::{log_update_lifecycle, update_failure_reason};
+        let home = std::env::temp_dir().join(format!(
+            "weir-update-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        log_update_lifecycle(
+            &home,
+            "update manifest fetch authorization: Bearer topsecret url=https://sub.example.test/manifest?token=leakme",
+        );
+        let exported = home.join("logs").join("supervisor.log");
+        let text = std::fs::read_to_string(&exported).expect("read supervisor update log");
+        assert!(text.contains("[updater]"));
+        assert!(text.contains("update manifest fetch"));
+        for needle in [
+            "Bearer topsecret",
+            "topsecret",
+            "leakme",
+            "sub.example.test",
+            "token=leakme",
+        ] {
+            assert!(!text.contains(needle), "leaked {needle}: {text}");
+        }
+        let reason = update_failure_reason(
+            CheckErrorKind::SourceRejected,
+            "package download returned HTTP 500",
+        );
+        assert!(reason.contains("HTTP 500"));
+        let sensitive = update_failure_reason(
+            CheckErrorKind::SourceRejected,
+            "fetch https://sub.example.test/pkg?token=secret123 failed",
+        );
+        assert!(
+            !sensitive.contains("secret123") && !sensitive.contains("sub.example.test"),
+            "failure reason must be redacted: {sensitive}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

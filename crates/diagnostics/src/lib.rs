@@ -188,6 +188,118 @@ fn safe_json(path: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn sanitize_external(input: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(input.len());
+    let mut last_space = false;
+    for ch in input.chars() {
+        let mapped = if ch.is_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch as u32,
+                0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF
+            ) {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            last_space = false;
+        }
+    }
+    let redacted = redact_text(cleaned.trim());
+    let mut chars = redacted.trim().chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+fn trajectory_summary() -> Vec<Value> {
+    weir_contract::trajectory::snapshot()
+        .into_iter()
+        .map(|event| {
+            json!({
+                "seq": event.seq,
+                "timestamp_ms": event.timestamp_ms,
+                "kind": sanitize_external(&event.kind, 64),
+                "detail": sanitize_external(&event.detail, 240),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn process_resource_summary() -> Value {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessHandleCount(process: *mut c_void, count: *mut u32) -> i32;
+    }
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let process = unsafe { GetCurrentProcess() };
+    let mut memory = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    let memory_ok = unsafe { GetProcessMemoryInfo(process, &mut memory, memory.cb) != 0 };
+    let mut handles = 0u32;
+    let handles_ok = unsafe { GetProcessHandleCount(process, &mut handles) != 0 };
+    json!({
+        "platform": std::env::consts::OS,
+        "working_set_bytes": if memory_ok { Some(memory.working_set_size as u64) } else { None },
+        "handle_count": if handles_ok { Some(handles) } else { None },
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn process_resource_summary() -> Value {
+    json!({
+        "platform": std::env::consts::OS,
+        "working_set_bytes": Value::Null,
+        "handle_count": Value::Null,
+    })
+}
+
 fn sha256_file(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let digest = Sha256::digest(&bytes);
@@ -278,6 +390,8 @@ pub fn export_bundle(
         "override_sha256": sha256_file(&paths.override_json),
         "profile_present": paths.active_profile().is_some(),
         "config_error_summaries": config_errors,
+        "resources": process_resource_summary(),
+        "trajectory": trajectory_summary(),
         "logs": {
             "ui": read_tail(&paths.logs.join("ui.log"), 64 * 1024),
             "supervisor": supervisor_tail,
@@ -385,6 +499,44 @@ mod tests {
             assert!(!text.contains(needle), "leaked {needle}: {text}");
         }
         assert!(text.contains("[user]"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_bundle_includes_process_resource_summary() {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("weir-diag-resources-{}-{id}", std::process::id()));
+        let home = root.join("runtime");
+        let out = root.join("out");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&home).unwrap();
+        weir_contract::trajectory::record(
+            "resume_check",
+            "authorization: Bearer topsecret url=https://secret.example/path?token=leakme",
+        );
+        let exported = export_bundle(&home, &out, "0.3.3", "100%").unwrap();
+        let text = fs::read_to_string(&exported).unwrap();
+        let value: Value = serde_json::from_str(&text).expect("exported json");
+        let resources = value
+            .get("resources")
+            .and_then(Value::as_object)
+            .expect("export must include process resource summary");
+        assert!(resources.contains_key("working_set_bytes"));
+        assert!(resources.contains_key("handle_count"));
+        let trajectory = value
+            .get("trajectory")
+            .and_then(Value::as_array)
+            .expect("export must include bounded trajectory array");
+        assert!(
+            trajectory.iter().any(|event| event["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("[secret-redacted]"))),
+            "trajectory must retain redacted markers: {trajectory:?}"
+        );
+        for needle in ["topsecret", "leakme", "secret.example"] {
+            assert!(!text.contains(needle), "leaked {needle}: {text}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

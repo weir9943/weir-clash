@@ -8,6 +8,7 @@
 - **Non-intrusive update experience:** a bottom-right update card defers to higher-priority bottom capsules so it never covers overview controls, while release highlights render in a centered, grouped What's New dialog.
 - **15-second Boot Guard and one-click rollback:** startup validates the new package within a 15-second Boot Guard window and automatically rolls back the whole package on failure; users can also trigger a verified rollback manually at any time.
 - **Strict front-end/back-end version handshake:** UI, supervisor, and core reject mismatched versions with a clear prompt so every component stays on the same signed Dev release.
+- **ETag-safe checks, downloads, and visible retry:** manual checks and explicit downloads bypass `If-None-Match`; background HTTP 304 responses revalidate against the signed cached manifest instead of masking a newer release, downloads enter a visible progress or `Failed` retry/close state, and `supervisor.log` records redacted update lifecycle events.
 
 **简体中文**
 
@@ -15,6 +16,7 @@
 - **非打扰更新体验：** 右下角更新卡片按底部提示胶囊优先级自动避让，绝不遮挡概览页控件；版本亮点以居中分组「新功能」弹窗呈现。
 - **15 秒 Boot Guard 与一键回退：** 启动时在 15 秒 Boot Guard 窗口内校验新包，失败即自动整包回滚；用户也可随时手动触发可校验的一键回退。
 - **前后端版本强握手：** UI、supervisor 与内核版本不一致时会明确提示并拒绝错配，确保所有组件始终处于同一签名 Dev 发布轨道。
+- **ETag 安全拉取、下载与可见重试：** 手动检查与显式下载不再携带 `If-None-Match`；后台 HTTP 304 会结合已验签缓存清单重新比较而非掩盖更高版本，下载进入可见进度或 `Failed` 重试/关闭态，`supervisor.log` 记录脱敏后的更新生命周期事件。
 
 ## Port & TUN Stability / 端口与 TUN 稳态修复
 
@@ -56,6 +58,8 @@
 - **Command palette and list polish:** `Ctrl+K` shows a dynamic `Esc clear` / `Esc close` hint based on the query, indexes the full unique node set with accurate counts, and the whitelist input clears after a successful add.
 - **Tray double-click and window recovery:** tray open requests are debounced within 600 ms, unchanged tray tooltips and menus are not rewritten at 1 Hz, and single-instance summon waits for a ready main window while restoring collapsed sizes below `800×640`.
 - **Settings footer clipping:** the settings scroll content and footer are protected from vertical compression and keep safe bottom padding, so `Advanced & maintenance` and the version status line remain fully visible with any bottom capsule.
+- **Drawer update actions and true floating card:** the update channel area exposes inline new-version actions, sheet dismissal preserves the available update card, opening the centered update dialog collapses the drawer, and the compact update card is an absolute root overlay with capsule-avoidance offset and zero flow height.
+- **Long-run stability hardening:** the redacted URL registry is a bounded 256-entry LRU, initial windows fit scaled monitor work areas while DPI changes stay dirty and collapse-safe, resume/network-change checks debounce for two seconds and only self-heal confirmed failures, and diagnostics export a redacted 64-entry trajectory with process resource summaries.
 
 **简体中文**
 
@@ -65,3 +69,5 @@
 - **命令面板与列表细节：** `Ctrl+K` 根据查询内容动态显示 `Esc 清空` / `Esc 关闭`；全量唯一节点索引与统计准确；白名单输入在添加成功后自动清空。
 - **托盘双击与窗口恢复：** 托盘打开请求在 600ms 窗口内合并去重，未变化的托盘提示与菜单不再按 1Hz 重复写入；单实例唤出等待主窗口就绪，并自动纠正小于 `800×640` 的塌缩尺寸后强制重绘。
 - **设置页底栏防裁切：** 设置滚动内容与底栏避免被垂直压缩并保留底部安全留白，任何底部胶囊状态下「高级与维护」与版本状态行均完整可见。
+- **抽屉内更新入口与真悬浮卡片：** 更新通道区域内联展示新版入口与操作，抽屉遮罩关闭保留已存在的更新卡片，打开居中更新弹窗时自动收起抽屉；紧凑更新卡片改为根视口绝对定位浮层，底部胶囊仅抬高偏移且占流高度为零。
+- **长稳专项加固：** 脱敏 URL 注册表改为 256 条有界 LRU；首启窗口按缩放显示器工作区适配，DPI 切换保持脏重绘与防塌缩；休眠/网卡变更经两秒防抖后先失效网卡缓存再健康探测，仅在确认异常时触发有界自愈；诊断包导出含进程资源摘要与 64 条脱敏轨迹环形缓冲区。

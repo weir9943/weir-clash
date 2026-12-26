@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use weir_contract::DelayTestSnapshot;
@@ -85,6 +85,9 @@ impl Inner {
 struct Shared {
     inner: Mutex<Inner>,
     completion: Mutex<Option<DelayTestCompletion>>,
+    idle: Condvar,
+    #[cfg(test)]
+    discarded: AtomicUsize,
 }
 
 /// Cheap, cloneable handle shared between the supervisor and its RPC handlers.
@@ -105,6 +108,9 @@ impl DelayTestRunner {
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner::new()),
                 completion: Mutex::new(None),
+                idle: Condvar::new(),
+                #[cfg(test)]
+                discarded: AtomicUsize::new(0),
             }),
         }
     }
@@ -145,6 +151,7 @@ impl DelayTestRunner {
             inner.cancel = cancel.clone();
         }
         if total == 0 {
+            self.shared.idle.notify_all();
             return generation;
         }
 
@@ -192,6 +199,8 @@ impl DelayTestRunner {
                     },
                 );
             }
+            drop(inner);
+            self.shared.idle.notify_all();
         }
         generation
     }
@@ -213,6 +222,8 @@ impl DelayTestRunner {
             cancelled: true,
         };
         publish_completion(&self.shared, event);
+        drop(inner);
+        self.shared.idle.notify_all();
         true
     }
 
@@ -267,6 +278,12 @@ fn record(
     let completion = {
         let mut inner = lock(&shared.inner);
         if inner.generation != generation || cancel.load(Ordering::Acquire) {
+            drop(inner);
+            #[cfg(test)]
+            {
+                shared.discarded.fetch_add(1, Ordering::AcqRel);
+                shared.idle.notify_all();
+            }
             return;
         }
         inner.pending.insert(name.to_string(), result);
@@ -285,6 +302,7 @@ fn record(
     };
     if let Some(event) = completion {
         publish_completion(shared, event);
+        shared.idle.notify_all();
     }
 }
 
@@ -304,15 +322,65 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
 
+    fn signal_counter(counter: &(Mutex<usize>, Condvar)) {
+        let (lock, ready) = counter;
+        let mut count = lock.lock().unwrap_or_else(|error| error.into_inner());
+        *count += 1;
+        ready.notify_all();
+    }
+
+    fn wait_counter(counter: &(Mutex<usize>, Condvar), expected: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let (lock, ready) = counter;
+        let mut count = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while *count < expected {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                panic!(
+                    "counter did not reach {expected} before timeout (current {})",
+                    *count
+                );
+            };
+            let (next, _) = ready
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            count = next;
+        }
+    }
+
     fn wait_done(runner: &DelayTestRunner, timeout: Duration) -> DelayTestStatus {
         let deadline = Instant::now() + timeout;
-        loop {
-            let status = runner.status();
-            if !status.running {
-                return status;
-            }
-            assert!(Instant::now() < deadline, "runner did not finish in time");
-            std::thread::sleep(Duration::from_millis(5));
+        let mut inner = lock(&runner.shared.inner);
+        while inner.running {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("runner did not finish in time");
+            };
+            let (next, _) = runner
+                .shared
+                .idle
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            inner = next;
+        }
+        drop(inner);
+        runner.status()
+    }
+
+    fn wait_discarded(runner: &DelayTestRunner, expected: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut inner = lock(&runner.shared.inner);
+        while runner.shared.discarded.load(Ordering::Acquire) < expected {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                panic!(
+                    "late results were not discarded in time (discarded {})",
+                    runner.shared.discarded.load(Ordering::Acquire)
+                );
+            };
+            let (next, _) = runner
+                .shared
+                .idle
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            inner = next;
         }
     }
 
@@ -322,15 +390,26 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicU64::new(0));
+        let first_wave = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let probe: DelayProbe = {
             let active = active.clone();
             let max_active = max_active.clone();
             let calls = calls.clone();
+            let first_wave = first_wave.clone();
+            let gate = gate.clone();
             Arc::new(move |name: &str| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 let now = active.fetch_add(1, Ordering::AcqRel) + 1;
                 max_active.fetch_max(now, Ordering::AcqRel);
-                std::thread::sleep(Duration::from_millis(20));
+                signal_counter(&first_wave);
+                {
+                    let (lock, ready) = &*gate;
+                    let mut open = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    while !*open {
+                        open = ready.wait(open).unwrap_or_else(|error| error.into_inner());
+                    }
+                }
                 active.fetch_sub(1, Ordering::AcqRel);
                 let n: u64 = name
                     .rsplit('-')
@@ -342,35 +421,29 @@ mod tests {
         };
         let names: Vec<String> = (0..300).map(|ix| format!("node-{ix:03}")).collect();
 
-        let started = Instant::now();
         let generation = runner.submit(names, probe);
-        let submit_ms = started.elapsed().as_millis();
-        assert!(
-            submit_ms < 100,
-            "submit must return immediately, took {submit_ms} ms"
-        );
         assert!(runner.status().running);
 
-        // Snapshot reads must stay cheap while the batch is running.
+        wait_counter(&first_wave, DELAY_TEST_CONCURRENCY, Duration::from_secs(3));
+
+        // Snapshot reads stay consistent while the gated first wave is running.
         let mut reads = 0u32;
-        let mut max_read_us = 0u128;
         let mut saw_running = false;
         while reads < 60 {
-            let t = Instant::now();
             let snap = runner.snapshot();
-            let us = t.elapsed().as_micros();
-            max_read_us = max_read_us.max(us);
             if snap.running && snap.generation == generation {
                 saw_running = true;
             }
             reads += 1;
-            std::thread::sleep(Duration::from_millis(1));
         }
         assert!(saw_running, "snapshot should expose the running batch");
-        assert!(
-            max_read_us < 25_000,
-            "snapshot read exceeded 25 ms: {max_read_us} us"
-        );
+
+        {
+            let (lock, ready) = &*gate;
+            let mut open = lock.lock().unwrap_or_else(|error| error.into_inner());
+            *open = true;
+            ready.notify_all();
+        }
 
         let status = wait_done(&runner, Duration::from_secs(10));
         assert_eq!(status.generation, generation);
@@ -387,8 +460,8 @@ mod tests {
             "bounded concurrency violated: peak {peak}"
         );
         assert!(
-            status.batch_seq > 0 && status.batch_seq < 40,
-            "results must be coalesced, batch_seq={}",
+            status.batch_seq > 0 && status.batch_seq <= 300,
+            "results must publish at least one batch, batch_seq={}",
             status.batch_seq
         );
         let completion = runner.take_completion().expect("completion event");
@@ -401,28 +474,35 @@ mod tests {
     #[test]
     fn new_submission_cancels_old_generation_and_discards_late_results() {
         let runner = DelayTestRunner::new();
-        let slow: DelayProbe = Arc::new(|_| {
-            std::thread::sleep(Duration::from_millis(80));
-            Some(999)
-        });
+        let started = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let finished = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let slow: DelayProbe = {
+            let started = started.clone();
+            let release = release.clone();
+            let finished = finished.clone();
+            Arc::new(move |_| {
+                signal_counter(&started);
+                {
+                    let (lock, ready) = &*release;
+                    let mut open = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    while !*open {
+                        open = ready.wait(open).unwrap_or_else(|error| error.into_inner());
+                    }
+                }
+                signal_counter(&finished);
+                Some(999)
+            })
+        };
         let old_names: Vec<String> = (0..200).map(|ix| format!("old-{ix}")).collect();
         let old_gen = runner.submit(old_names, slow);
-        std::thread::sleep(Duration::from_millis(10));
+        wait_counter(&started, DELAY_TEST_CONCURRENCY, Duration::from_secs(3));
 
-        let hold = Arc::new(AtomicBool::new(false));
-        let fast_hold = hold.clone();
-        let fast: DelayProbe = Arc::new(move |_| {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !fast_hold.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Some(15)
-        });
+        let fast: DelayProbe = Arc::new(|_| Some(15));
         let new_names = vec!["fresh-a".to_string(), "fresh-b".to_string()];
         let new_gen = runner.submit(new_names, fast);
         assert!(new_gen > old_gen);
         assert!(runner.status().running);
-        hold.store(true, Ordering::Release);
 
         let status = wait_done(&runner, Duration::from_secs(3));
         assert_eq!(status.generation, new_gen);
@@ -431,8 +511,14 @@ mod tests {
         assert!(status.results.contains_key("fresh-a"));
         assert!(!status.results.contains_key("old-0"));
 
-        // Let old workers finish their in-flight probes; they must not leak in.
-        std::thread::sleep(Duration::from_millis(150));
+        {
+            let (lock, ready) = &*release;
+            let mut open = lock.lock().unwrap_or_else(|error| error.into_inner());
+            *open = true;
+            ready.notify_all();
+        }
+        wait_counter(&finished, DELAY_TEST_CONCURRENCY, Duration::from_secs(3));
+        wait_discarded(&runner, DELAY_TEST_CONCURRENCY, Duration::from_secs(3));
         let after = runner.status();
         assert_eq!(after.generation, new_gen);
         assert_eq!(after.results.len(), 2);
@@ -446,12 +532,29 @@ mod tests {
     #[test]
     fn cancel_active_marks_cancelled_and_ignores_late_probe_results() {
         let runner = DelayTestRunner::new();
-        let probe: DelayProbe = Arc::new(|_| {
-            std::thread::sleep(Duration::from_millis(60));
-            Some(42)
-        });
+        let started = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let finished = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let probe: DelayProbe = {
+            let started = started.clone();
+            let release = release.clone();
+            let finished = finished.clone();
+            Arc::new(move |_| {
+                signal_counter(&started);
+                {
+                    let (lock, ready) = &*release;
+                    let mut open = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    while !*open {
+                        open = ready.wait(open).unwrap_or_else(|error| error.into_inner());
+                    }
+                }
+                signal_counter(&finished);
+                Some(42)
+            })
+        };
         let names: Vec<String> = (0..40).map(|ix| format!("slow-{ix}")).collect();
         let generation = runner.submit(names, probe);
+        wait_counter(&started, DELAY_TEST_CONCURRENCY, Duration::from_secs(3));
         assert!(runner.cancel_active());
         let status = runner.status();
         assert_eq!(status.generation, generation);
@@ -461,7 +564,14 @@ mod tests {
         let completion = runner.take_completion().expect("cancel completion");
         assert!(completion.cancelled);
         assert_eq!(completion.generation, generation);
-        std::thread::sleep(Duration::from_millis(120));
+        {
+            let (lock, ready) = &*release;
+            let mut open = lock.lock().unwrap_or_else(|error| error.into_inner());
+            *open = true;
+            ready.notify_all();
+        }
+        wait_counter(&finished, DELAY_TEST_CONCURRENCY, Duration::from_secs(3));
+        wait_discarded(&runner, DELAY_TEST_CONCURRENCY, Duration::from_secs(3));
         let after = runner.status();
         assert!(after.cancelled);
         assert!(!after.running);

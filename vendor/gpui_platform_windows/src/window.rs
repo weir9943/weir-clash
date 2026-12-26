@@ -581,17 +581,22 @@ impl WindowsWindow {
         }
         .or_else(WindowsDisplay::primary_monitor)
         .context("failed to find any monitor")?;
+        let (initial_bounds, window_min_size) = fit_window_bounds_to_work_area(
+            params.bounds,
+            display.visible_bounds(),
+            params.window_min_size,
+        );
         let appearance = system_appearance().unwrap_or_default();
         let mut context = WindowCreateContext {
             inner: None,
             handle,
             hide_title_bar,
             display,
-            initial_bounds: params.bounds,
+            initial_bounds,
             is_movable: params.is_movable,
             is_resizable: params.is_resizable,
             is_minimizable: params.is_minimizable,
-            min_size: params.window_min_size,
+            min_size: window_min_size,
             executor,
             current_cursor,
             cursor_visible,
@@ -637,7 +642,7 @@ impl WindowsWindow {
         }
         this.state.border_offset.update(hwnd)?;
         let placement =
-            retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+            retrieve_window_placement(hwnd, display, initial_bounds, &this.state.border_offset)?;
         if params.show {
             let mut placement = placement;
             if !params.focus {
@@ -1860,6 +1865,67 @@ fn recover_collapsed_window_size(
     } else {
         Some(minimum)
     }
+}
+
+fn fit_window_bounds_to_work_area(
+    desired: Bounds<Pixels>,
+    work_area: Bounds<Pixels>,
+    min_size: Option<Size<Pixels>>,
+) -> (Bounds<Pixels>, Option<Size<Pixels>>) {
+    let available_width = work_area.size.width.as_f32();
+    let available_height = work_area.size.height.as_f32();
+    if !available_width.is_finite()
+        || !available_height.is_finite()
+        || available_width <= 0.0
+        || available_height <= 0.0
+    {
+        return (desired, min_size);
+    }
+    let fit_dimension =
+        |desired: f32, minimum: Option<f32>, available: f32| -> (f32, Option<f32>) {
+            let desired = if desired.is_finite() && desired > 0.0 {
+                desired
+            } else {
+                available
+            };
+            let minimum = minimum.map(|minimum| {
+                if minimum.is_finite() && minimum > 0.0 {
+                    minimum.min(available)
+                } else {
+                    available.min(1.0)
+                }
+            });
+            let mut fitted = desired.min(available);
+            if let Some(minimum) = minimum
+                && fitted < minimum
+            {
+                fitted = minimum;
+            }
+            (fitted, minimum)
+        };
+    let (width, min_width) = fit_dimension(
+        desired.size.width.as_f32(),
+        min_size.map(|size| size.width.as_f32()),
+        available_width,
+    );
+    let (height, min_height) = fit_dimension(
+        desired.size.height.as_f32(),
+        min_size.map(|size| size.height.as_f32()),
+        available_height,
+    );
+    let left = work_area.origin.x.as_f32() + (available_width - width) / 2.0;
+    let top = work_area.origin.y.as_f32() + (available_height - height) / 2.0;
+    let fitted_min = match (min_width, min_height) {
+        (Some(width), Some(height)) => Some(gpui::size(px(width), px(height))),
+        _ => min_size,
+    };
+    (
+        Bounds {
+            origin: gpui::point(px(left), px(top)),
+            size: gpui::size(px(width), px(height)),
+        },
+        fitted_min,
+    )
 }
 
 #[cfg(test)]

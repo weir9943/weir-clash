@@ -101,7 +101,7 @@ fn classify_op(op: &str, params: &Value) -> OpAccess {
     match op {
         "ping" | "snapshot" | "status" | "agent_status" | "tun_status" | "node_list"
         | "connections_list" | "config_inspect" | "config_validate" | "test_delays_status"
-        | "node_detail" | "uwp_list" => OpAccess::Read,
+        | "node_detail" | "uwp_list" | "resume_check" => OpAccess::Read,
         "config_patch" => {
             if params
                 .get("dry_run")
@@ -161,6 +161,32 @@ impl Manifest {
 const CONTROL_MAX_LINE: usize = 16 * 1024 * 1024;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const CORE_RESTART_MAX_ATTEMPTS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeHealth {
+    Healthy,
+    CoreUnreachable,
+    MixedPortUnreachable,
+    TunRouteDown,
+}
+
+fn classify_resume_health(
+    core_version_ok: bool,
+    mixed_port_ok: bool,
+    tun_expected: bool,
+    tun_healthy: bool,
+) -> ResumeHealth {
+    if !core_version_ok {
+        return ResumeHealth::CoreUnreachable;
+    }
+    if !mixed_port_ok {
+        return ResumeHealth::MixedPortUnreachable;
+    }
+    if tun_expected && !tun_healthy {
+        return ResumeHealth::TunRouteDown;
+    }
+    ResumeHealth::Healthy
+}
 
 #[derive(Clone, Debug)]
 enum ProfileJob {
@@ -383,6 +409,11 @@ mod child_job {
 
 fn now() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub(crate) fn record_trajectory_event(kind: &str, detail: &str) {
+    let sanitized = weir_diagnostics::redact_text(&sanitize_external(detail, 240));
+    weir_contract::trajectory::record(kind, &sanitized);
 }
 
 fn normalize_mode(value: &str) -> Option<&'static str> {
@@ -1579,6 +1610,7 @@ impl Supervisor {
                 id,
                 serde_json::to_value(self.tray_status()).unwrap_or(Value::Null),
             ),
+            "resume_check" => RpcResponse::ok(id, self.reconcile_after_resume()),
             "agent_status" => RpcResponse::ok(id, self.agent_status_value()),
             "node_list" => self.handle_node_list(id, &req.params),
             "node_detail" => self.handle_node_detail(id, &req.params),
@@ -3824,6 +3856,14 @@ impl Supervisor {
 
     fn set_tun_enabled(&mut self, enabled: bool) -> Result<(), TunError> {
         self.delay_runner.cancel_active();
+        record_trajectory_event(
+            "tun_switch",
+            if enabled {
+                "tun enable requested"
+            } else {
+                "tun disable requested"
+            },
+        );
         if enabled == self.tun_enabled {
             if enabled {
                 self.paused_takeover.clear();
@@ -3869,6 +3909,14 @@ impl Supervisor {
             }
             let result = self.enable_tun();
             crate::net_conflict::invalidate_external_tun_cache();
+            record_trajectory_event(
+                "tun_switch",
+                if result.is_ok() {
+                    "tun enabled"
+                } else {
+                    "tun enable failed"
+                },
+            );
             if result.is_ok() {
                 self.paused_takeover.clear();
             }
@@ -3876,6 +3924,14 @@ impl Supervisor {
         } else {
             let result = self.disable_tun();
             crate::net_conflict::invalidate_external_tun_cache();
+            record_trajectory_event(
+                "tun_switch",
+                if result.is_ok() {
+                    "tun disabled"
+                } else {
+                    "tun disable failed"
+                },
+            );
             if result.is_ok() {
                 self.paused_takeover.clear();
             }
@@ -5121,6 +5177,193 @@ impl Supervisor {
         }
     }
 
+    fn probe_resume_health(&self) -> ResumeHealth {
+        let core_version_ok = mihomo_api::get_version(
+            self.runtime.api_port,
+            &self.runtime.secret,
+            Duration::from_millis(600),
+        )
+        .is_ok();
+        let mixed_port_ok = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], self.effective_mixed_port())),
+            Duration::from_millis(200),
+        )
+        .is_ok();
+        let tun_expected = self.tun_enabled;
+        let tun_healthy = if tun_expected {
+            let scm = tun::scm_state();
+            let status = tun::query_service_status(&self.paths).ok();
+            scm.installed
+                && scm.running
+                && status
+                    .as_ref()
+                    .is_some_and(|status| status.is_active || status.core_pid.is_some())
+        } else {
+            true
+        };
+        classify_resume_health(core_version_ok, mixed_port_ok, tun_expected, tun_healthy)
+    }
+
+    fn reconcile_after_resume(&mut self) -> Value {
+        crate::net_conflict::invalidate_external_tun_cache();
+        if self.core_paused || self.paused_takeover.remembered().is_some() {
+            record_trajectory_event("resume_check", "resume_check: paused");
+            self.log("resume_check: paused");
+            return json!({
+                "status": "paused",
+                "action": "none",
+                "restarted": false,
+            });
+        }
+        let health = self.probe_resume_health();
+        self.apply_resume_health(health)
+    }
+
+    fn apply_resume_health(&mut self, health: ResumeHealth) -> Value {
+        match health {
+            ResumeHealth::Healthy => {
+                record_trajectory_event("resume_check", "resume_check: healthy");
+                self.log("resume_check: healthy");
+                json!({
+                    "status": "healthy",
+                    "action": "none",
+                    "restarted": false,
+                })
+            }
+            ResumeHealth::TunRouteDown => {
+                record_trajectory_event("resume_check", "resume_check: tun_unhealthy");
+                self.log("resume_check: tun unhealthy");
+                if self.tun_enabled && self.tun_active_owner {
+                    match self.sync_tun_runtime_result() {
+                        Ok(()) => {
+                            record_trajectory_event(
+                                "tun_switch",
+                                "tun restore after resume restaged once",
+                            );
+                            self.log("resume_check: tun runtime restaged once");
+                            json!({
+                                "status": "recovering",
+                                "action": "tun_restage",
+                                "restarted": true,
+                            })
+                        }
+                        Err(err) => {
+                            let message = sanitize_text(&err.message);
+                            self.tun_last_error = err.message.clone();
+                            self.log(format!("resume_check: tun restage failed: {message}"));
+                            record_trajectory_event(
+                                "resume_check",
+                                &format!("resume_check: tun_restage_failed: {message}"),
+                            );
+                            json!({
+                                "status": "unhealthy",
+                                "action": "tun_restage_failed",
+                                "restarted": false,
+                                "detail": message,
+                            })
+                        }
+                    }
+                } else {
+                    json!({
+                        "status": "unhealthy",
+                        "action": "none",
+                        "restarted": false,
+                    })
+                }
+            }
+            ResumeHealth::CoreUnreachable | ResumeHealth::MixedPortUnreachable => {
+                let reason = if matches!(health, ResumeHealth::CoreUnreachable) {
+                    "core_unreachable"
+                } else {
+                    "mixed_port_unreachable"
+                };
+                record_trajectory_event("resume_check", &format!("resume_check: {reason}"));
+                self.log(format!("resume_check: {reason}"));
+                if self.shutdown_requested
+                    || self.core_paused
+                    || self.paused_takeover.remembered().is_some()
+                {
+                    self.log("resume_check: recovery skipped while paused");
+                    return json!({
+                        "status": "paused",
+                        "action": "none",
+                        "restarted": false,
+                    });
+                }
+                if self.tun_enabled {
+                    if !self.tun_active_owner {
+                        return json!({
+                            "status": "unhealthy",
+                            "action": "tun_unavailable",
+                            "restarted": false,
+                        });
+                    }
+                    return match self.sync_tun_runtime_result() {
+                        Ok(()) => {
+                            record_trajectory_event(
+                                "tun_switch",
+                                "tun restore after resume core loss restaged once",
+                            );
+                            self.log("resume_check: tun runtime restaged once");
+                            json!({
+                                "status": "recovering",
+                                "action": "tun_restage",
+                                "restarted": true,
+                            })
+                        }
+                        Err(err) => {
+                            let message = sanitize_text(&err.message);
+                            self.tun_last_error = err.message.clone();
+                            self.log(format!("resume_check: tun recovery failed: {message}"));
+                            record_trajectory_event(
+                                "resume_check",
+                                &format!("resume_check: tun_recovery_failed: {message}"),
+                            );
+                            json!({
+                                "status": "unhealthy",
+                                "action": "tun_restage_failed",
+                                "restarted": false,
+                                "detail": message,
+                            })
+                        }
+                    };
+                }
+                if self.core_watchdog_failed
+                    || self.core_restart_attempts >= CORE_RESTART_MAX_ATTEMPTS
+                {
+                    record_trajectory_event("resume_check", "resume_check: recovery_exhausted");
+                    self.log("resume_check: bounded recovery already exhausted");
+                    return json!({
+                        "status": "unhealthy",
+                        "action": "exhausted",
+                        "restarted": false,
+                    });
+                }
+                if self.next_core_restart_at.is_some() {
+                    self.log("resume_check: bounded core recovery already scheduled");
+                    return json!({
+                        "status": "recovering",
+                        "action": "already_scheduled",
+                        "restarted": false,
+                    });
+                }
+                self.stop_core();
+                self.next_core_restart_at = Some(Instant::now());
+                self.core_watchdog_failed = false;
+                record_trajectory_event(
+                    "watchdog_switch",
+                    "resume recovery scheduled bounded core restart",
+                );
+                self.log("resume_check: scheduled one bounded core recovery");
+                json!({
+                    "status": "recovering",
+                    "action": "core_restart_scheduled",
+                    "restarted": false,
+                })
+            }
+        }
+    }
+
     fn watchdog_restart_core(&mut self) {
         if self.core_restart_attempts >= CORE_RESTART_MAX_ATTEMPTS {
             self.handle_core_restart_exhausted();
@@ -5137,6 +5380,13 @@ impl Supervisor {
             "watchdog: restarting core attempt {}/{} slot={slot}",
             self.core_restart_attempts, CORE_RESTART_MAX_ATTEMPTS
         ));
+        record_trajectory_event(
+            "watchdog_switch",
+            &format!(
+                "watchdog restart attempt {}/{} slot={slot}",
+                self.core_restart_attempts, CORE_RESTART_MAX_ATTEMPTS
+            ),
+        );
         match self.spawn_and_probe(&slot) {
             Ok(info) => {
                 self.mark_healthy(&slot, &info);
@@ -5145,6 +5395,10 @@ impl Supervisor {
                 if self.mode == "global" {
                     self.sync_global_selector_for_stage("watchdog restart");
                 }
+                record_trajectory_event(
+                    "watchdog_switch",
+                    &format!("watchdog restart succeeded slot={slot}"),
+                );
                 self.log(format!(
                     "watchdog: core restarted slot={slot} in {} ms",
                     info.probe_ms
@@ -5155,6 +5409,13 @@ impl Supervisor {
                     "watchdog: core restart attempt {}/{} failed: {}",
                     self.core_restart_attempts, CORE_RESTART_MAX_ATTEMPTS, failure.reason
                 ));
+                record_trajectory_event(
+                    "watchdog_switch",
+                    &format!(
+                        "watchdog restart attempt {}/{} failed slot={slot}",
+                        self.core_restart_attempts, CORE_RESTART_MAX_ATTEMPTS
+                    ),
+                );
                 if self.core_restart_attempts >= CORE_RESTART_MAX_ATTEMPTS {
                     self.handle_core_restart_exhausted();
                 } else {
@@ -5173,6 +5434,10 @@ impl Supervisor {
         self.next_core_restart_at = None;
         self.healthy = false;
         self.core_running = false;
+        record_trajectory_event(
+            "watchdog_switch",
+            "watchdog restart exhausted; core offline",
+        );
         self.log(
             "watchdog: core is unavailable after bounded restarts; restoring system proxy and reporting offline",
         );
@@ -6967,6 +7232,62 @@ mod tests {
         assert!(!sup.healthy);
         assert_eq!(sup.core_restart_attempts, 1);
         assert!(sup.next_core_restart_at.is_some());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn resume_check_keeps_healthy_core_untouched_and_schedules_bounded_recovery_when_lost() {
+        assert_eq!(
+            classify_resume_health(true, true, false, false),
+            ResumeHealth::Healthy
+        );
+        assert_eq!(
+            classify_resume_health(false, true, false, false),
+            ResumeHealth::CoreUnreachable
+        );
+        assert_eq!(
+            classify_resume_health(true, false, false, false),
+            ResumeHealth::MixedPortUnreachable
+        );
+        assert_eq!(
+            classify_resume_health(true, true, true, false),
+            ResumeHealth::TunRouteDown
+        );
+
+        let home = unique_test_home("resume-self-heal");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        sup.core_running = true;
+        sup.healthy = true;
+        sup.tun_enabled = false;
+        sup.next_core_restart_at = None;
+        sup.core_restart_attempts = 0;
+        let healthy = sup.apply_resume_health(ResumeHealth::Healthy);
+        assert_eq!(healthy["status"], "healthy");
+        assert_eq!(healthy["action"], "none");
+        assert!(sup.core_running && sup.healthy);
+        assert!(sup.next_core_restart_at.is_none());
+        assert_eq!(sup.core_restart_attempts, 0);
+        assert!(
+            weir_contract::trajectory::snapshot()
+                .iter()
+                .any(|event| event.detail.contains("resume_check: healthy")),
+            "healthy resume probe must record resume_check: healthy trajectory"
+        );
+
+        let lost = sup.apply_resume_health(ResumeHealth::CoreUnreachable);
+        assert_eq!(lost["status"], "recovering");
+        assert_eq!(lost["action"], "core_restart_scheduled");
+        assert!(!sup.core_running);
+        assert!(!sup.healthy);
+        assert!(sup.next_core_restart_at.is_some());
+        assert_eq!(sup.core_restart_attempts, 0);
+
+        let duplicate = sup.apply_resume_health(ResumeHealth::MixedPortUnreachable);
+        assert_eq!(duplicate["action"], "already_scheduled");
+        assert_eq!(
+            sup.core_restart_attempts, 0,
+            "duplicate resume signals must not queue unbounded restarts"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 

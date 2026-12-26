@@ -206,50 +206,117 @@ impl UpdateEngine {
         self.dir().join(format!("etag-{}.txt", track.as_str()))
     }
 
-    fn clear_etag(&self, track: UpdateTrack) {
+    fn manifest_cache_path(&self, track: UpdateTrack) -> PathBuf {
+        self.dir().join(format!("manifest-{}.json", track.as_str()))
+    }
+
+    fn manifest_signature_cache_path(&self, track: UpdateTrack) -> PathBuf {
+        self.dir()
+            .join(format!("manifest-{}.json.minisig", track.as_str()))
+    }
+
+    fn clear_validator_cache(&self, track: UpdateTrack) {
         let _ = fs::remove_file(self.etag_path(track));
+        let _ = fs::remove_file(self.manifest_cache_path(track));
+        let _ = fs::remove_file(self.manifest_signature_cache_path(track));
     }
 
-    pub fn check(
+    fn read_cached_validator_manifest(&self, track: UpdateTrack) -> Option<(Vec<u8>, String)> {
+        let body = fs::read(self.manifest_cache_path(track)).ok()?;
+        let signature = fs::read_to_string(self.manifest_signature_cache_path(track)).ok()?;
+        if body.is_empty()
+            || body.len() > MAX_MANIFEST_BYTES
+            || signature.len() > MAX_MANIFEST_SIG_BYTES
+        {
+            return None;
+        }
+        Some((body, signature))
+    }
+
+    fn persist_validator_cache(
         &self,
         track: UpdateTrack,
-        mode: UpdateMode,
-        proxy_port: Option<u16>,
-    ) -> CheckOutcome {
-        self.check_inner(track, mode, proxy_port, false, None, &|_| {})
+        body: &[u8],
+        signature: &str,
+        etag: &str,
+    ) -> std::io::Result<()> {
+        weir_contract::write_bytes_atomic(&self.manifest_cache_path(track), body)?;
+        weir_contract::write_bytes_atomic(
+            &self.manifest_signature_cache_path(track),
+            signature.as_bytes(),
+        )?;
+        weir_contract::write_bytes_atomic(&self.etag_path(track), etag.as_bytes())
     }
 
-    /// Manual checks bypass the ignored/skipped version marker so a user can
-    /// intentionally re-pull a release they previously rolled back from.
-    pub fn check_manual(
+    fn validate_manifest_for_track(
         &self,
         track: UpdateTrack,
-        mode: UpdateMode,
-        proxy_port: Option<u16>,
-    ) -> CheckOutcome {
-        self.check_inner(track, mode, proxy_port, true, None, &|_| {})
+        body: &[u8],
+        signature_text: &str,
+    ) -> Result<(UpdateManifest, TrackRelease), CheckOutcome> {
+        if let Err(err) = verify_manifest_bytes(body, signature_text, &self.public_key) {
+            self.clear_validator_cache(track);
+            self.record_status(track, "signature_rejected", &err);
+            return Err(CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SignatureRejected,
+                err,
+            )));
+        }
+        let manifest: UpdateManifest = match serde_json::from_slice(body) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                self.clear_validator_cache(track);
+                return Err(CheckOutcome::Error(CheckError::new(
+                    CheckErrorKind::SourceRejected,
+                    format!("invalid update manifest: {err}"),
+                )));
+            }
+        };
+        if manifest.schema != UPDATE_MANIFEST_SCHEMA {
+            self.clear_validator_cache(track);
+            return Err(CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!("unsupported manifest schema {}", manifest.schema),
+            )));
+        }
+        if !manifest_contract_compatible(&manifest, UPDATE_CONTRACT_VERSION) {
+            self.clear_validator_cache(track);
+            return Err(CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!(
+                    "release requires contract v{} (current v{})",
+                    manifest.min_contract, UPDATE_CONTRACT_VERSION
+                ),
+            )));
+        }
+        let Some(release) = manifest.release_for(track).cloned() else {
+            self.clear_validator_cache(track);
+            return Err(CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!("no {} release in manifest", track.as_str()),
+            )));
+        };
+        if let Err(err) = language_gate(&release) {
+            self.clear_validator_cache(track);
+            self.record_status(track, "language_mismatch", &err);
+            return Err(CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                err,
+            )));
+        }
+        if let Err(err) = validate_release_package(&release) {
+            self.clear_validator_cache(track);
+            self.record_status(track, "package_rejected", &err);
+            return Err(CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                err,
+            )));
+        }
+        Ok((manifest, release))
     }
 
-    /// Explicitly downloads and stages the exact version the user approved from
-    /// the notification card, reporting chunk progress and verification state.
-    pub fn download_update_for_version(
-        &self,
-        track: UpdateTrack,
-        proxy_port: Option<u16>,
-        expected_version: &str,
-        progress: &(dyn Fn(StageProgress) + Send + Sync),
-    ) -> CheckOutcome {
-        self.check_inner(
-            track,
-            UpdateMode::Auto,
-            proxy_port,
-            true,
-            Some(expected_version),
-            progress,
-        )
-    }
-
-    fn check_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn finish_verified_manifest(
         &self,
         track: UpdateTrack,
         mode: UpdateMode,
@@ -257,145 +324,10 @@ impl UpdateEngine {
         manual: bool,
         expected_version: Option<&str>,
         progress: &(dyn Fn(StageProgress) + Send + Sync),
+        channel_switch: bool,
+        manifest: &UpdateManifest,
+        release: &TrackRelease,
     ) -> CheckOutcome {
-        if mode == UpdateMode::Off {
-            return CheckOutcome::Disabled;
-        }
-        let channel_switch = self.is_channel_switch(track);
-        let Some(feed_url) = self.feed_for(track) else {
-            return CheckOutcome::Error(CheckError::new(
-                CheckErrorKind::Other,
-                format!("no update feed configured for {} channel", track.as_str()),
-            ));
-        };
-        // A channel switch must always fetch the full signed manifest: replaying
-        // a stored validator could answer 304 and hide the switch. A non-empty
-        // blacklist likewise disables validators because a 304 carries no
-        // version that could be checked against the blacklist.
-        let etag = if channel_switch || has_blacklist(&self.home) {
-            None
-        } else {
-            fs::read_to_string(self.etag_path(track))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
-        let response = match http_get(feed_url, etag.as_deref(), proxy_port, MAX_MANIFEST_BYTES) {
-            Ok(response) => response,
-            Err(err) => {
-                let mut error = err.into_check_error();
-                error.detail = format!("feed fetch failed: {}", error.detail);
-                return CheckOutcome::Error(error);
-            }
-        };
-        if response.status == 304 {
-            if has_blacklist(&self.home) {
-                self.clear_etag(track);
-                self.record_status(
-                    track,
-                    "error",
-                    "cached validator cannot mask a blacklisted update",
-                );
-                return CheckOutcome::Error(CheckError::new(
-                    CheckErrorKind::SourceRejected,
-                    "feed answered 304 while a version is blacklisted",
-                ));
-            }
-            self.record_status(track, "not_modified", &self.current_version);
-            return CheckOutcome::NotModified;
-        }
-        if response.status != 200 {
-            return CheckOutcome::Error(CheckError::new(
-                CheckErrorKind::SourceRejected,
-                format!("feed returned HTTP {}", response.status),
-            ));
-        }
-        let signature_url = sibling_signature_url(feed_url);
-        let signature_response =
-            match http_get(&signature_url, None, proxy_port, MAX_MANIFEST_SIG_BYTES) {
-                Ok(response) => response,
-                Err(err) => {
-                    let mut error = err.into_check_error();
-                    error.detail = format!("manifest signature fetch failed: {}", error.detail);
-                    return CheckOutcome::Error(error);
-                }
-            };
-        if signature_response.status != 200 {
-            return CheckOutcome::Error(CheckError::new(
-                CheckErrorKind::SourceRejected,
-                format!(
-                    "manifest signature returned HTTP {}",
-                    signature_response.status
-                ),
-            ));
-        }
-        let signature_text = match String::from_utf8(signature_response.body) {
-            Ok(text) => text,
-            Err(_) => {
-                return CheckOutcome::Error(CheckError::new(
-                    CheckErrorKind::SignatureRejected,
-                    "manifest signature is not UTF-8",
-                ));
-            }
-        };
-        if let Err(err) = verify_manifest_bytes(&response.body, &signature_text, &self.public_key) {
-            self.clear_etag(track);
-            self.record_status(track, "signature_rejected", &err);
-            return CheckOutcome::Error(CheckError::new(CheckErrorKind::SignatureRejected, err));
-        }
-        let manifest: UpdateManifest = match serde_json::from_slice(&response.body) {
-            Ok(manifest) => manifest,
-            Err(err) => {
-                self.clear_etag(track);
-                return CheckOutcome::Error(CheckError::new(
-                    CheckErrorKind::SourceRejected,
-                    format!("invalid update manifest: {err}"),
-                ));
-            }
-        };
-        if manifest.schema != UPDATE_MANIFEST_SCHEMA {
-            self.clear_etag(track);
-            return CheckOutcome::Error(CheckError::new(
-                CheckErrorKind::SourceRejected,
-                format!("unsupported manifest schema {}", manifest.schema),
-            ));
-        }
-        if !manifest_contract_compatible(&manifest, UPDATE_CONTRACT_VERSION) {
-            self.clear_etag(track);
-            return CheckOutcome::Error(CheckError::new(
-                CheckErrorKind::SourceRejected,
-                format!(
-                    "release requires contract v{} (current v{})",
-                    manifest.min_contract, UPDATE_CONTRACT_VERSION
-                ),
-            ));
-        }
-        let Some(release) = manifest.release_for(track) else {
-            self.clear_etag(track);
-            return CheckOutcome::Error(CheckError::new(
-                CheckErrorKind::SourceRejected,
-                format!("no {} release in manifest", track.as_str()),
-            ));
-        };
-        if let Err(err) = language_gate(release) {
-            self.clear_etag(track);
-            self.record_status(track, "language_mismatch", &err);
-            return CheckOutcome::Error(CheckError::new(CheckErrorKind::SourceRejected, err));
-        }
-        if let Err(err) = validate_release_package(release) {
-            self.clear_etag(track);
-            self.record_status(track, "package_rejected", &err);
-            return CheckOutcome::Error(CheckError::new(CheckErrorKind::SourceRejected, err));
-        }
-        // Persist the feed validator only after the signed manifest has passed
-        // every structural, contract, track and language check, so a rejected
-        // response can never leave an ETag that turns a later check into 304.
-        if let Some(next_etag) = response.etag.as_deref()
-            && !next_etag.trim().is_empty()
-            && !has_blacklist(&self.home)
-        {
-            let _ = weir_contract::write_bytes_atomic(&self.etag_path(track), next_etag.as_bytes());
-        }
         // Same-channel checks keep the strict anti-downgrade gate. An explicit
         // cross-channel switch may move to any different release, including a
         // numerically lower stable after preview, while an equal version stays
@@ -484,6 +416,218 @@ impl UpdateEngine {
                 }
             }
         }
+    }
+
+    pub fn check(
+        &self,
+        track: UpdateTrack,
+        mode: UpdateMode,
+        proxy_port: Option<u16>,
+    ) -> CheckOutcome {
+        self.check_inner(track, mode, proxy_port, false, None, &|_| {})
+    }
+
+    /// Manual checks bypass the ignored/skipped version marker so a user can
+    /// intentionally re-pull a release they previously rolled back from.
+    pub fn check_manual(
+        &self,
+        track: UpdateTrack,
+        mode: UpdateMode,
+        proxy_port: Option<u16>,
+    ) -> CheckOutcome {
+        self.check_inner(track, mode, proxy_port, true, None, &|_| {})
+    }
+
+    /// Explicitly downloads and stages the exact version the user approved from
+    /// the notification card, reporting chunk progress and verification state.
+    pub fn download_update_for_version(
+        &self,
+        track: UpdateTrack,
+        proxy_port: Option<u16>,
+        expected_version: &str,
+        progress: &(dyn Fn(StageProgress) + Send + Sync),
+    ) -> CheckOutcome {
+        self.check_inner(
+            track,
+            UpdateMode::Auto,
+            proxy_port,
+            true,
+            Some(expected_version),
+            progress,
+        )
+    }
+
+    fn check_inner(
+        &self,
+        track: UpdateTrack,
+        mode: UpdateMode,
+        proxy_port: Option<u16>,
+        manual: bool,
+        expected_version: Option<&str>,
+        progress: &(dyn Fn(StageProgress) + Send + Sync),
+    ) -> CheckOutcome {
+        if mode == UpdateMode::Off {
+            return CheckOutcome::Disabled;
+        }
+        let channel_switch = self.is_channel_switch(track);
+        let Some(feed_url) = self.feed_for(track) else {
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::Other,
+                format!("no update feed configured for {} channel", track.as_str()),
+            ));
+        };
+        // Channel switches, manual checks and non-empty blacklists must always
+        // fetch the full signed manifest: replaying a stored validator could
+        // answer 304 and hide the switch, manual refresh, or blacklist check.
+        let etag = if channel_switch || manual || has_blacklist(&self.home) {
+            None
+        } else {
+            fs::read_to_string(self.etag_path(track))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let mut response = match http_get(feed_url, etag.as_deref(), proxy_port, MAX_MANIFEST_BYTES)
+        {
+            Ok(response) => response,
+            Err(err) => {
+                let mut error = err.into_check_error();
+                error.detail = format!("feed fetch failed: {}", error.detail);
+                return CheckOutcome::Error(error);
+            }
+        };
+        if response.status == 304 {
+            if has_blacklist(&self.home) {
+                self.clear_validator_cache(track);
+                self.record_status(
+                    track,
+                    "error",
+                    "cached validator cannot mask a blacklisted update",
+                );
+                return CheckOutcome::Error(CheckError::new(
+                    CheckErrorKind::SourceRejected,
+                    "feed answered 304 while a version is blacklisted",
+                ));
+            }
+            if channel_switch || manual {
+                self.clear_validator_cache(track);
+                self.record_status(track, "error", "unexpected 304 without a validator");
+                return CheckOutcome::Error(CheckError::new(
+                    CheckErrorKind::SourceRejected,
+                    "feed answered 304 for a forced full manifest check",
+                ));
+            }
+            let cached =
+                self.read_cached_validator_manifest(track)
+                    .and_then(|(body, signature)| {
+                        self.validate_manifest_for_track(track, &body, &signature)
+                            .ok()
+                    });
+            if let Some((manifest, release)) = cached {
+                if version_is_newer(&release.version, &self.current_version) {
+                    return self.finish_verified_manifest(
+                        track,
+                        mode,
+                        proxy_port,
+                        manual,
+                        expected_version,
+                        progress,
+                        channel_switch,
+                        &manifest,
+                        &release,
+                    );
+                }
+                self.record_status(track, "not_modified", &self.current_version);
+                return CheckOutcome::NotModified;
+            }
+            self.clear_validator_cache(track);
+            tracing::warn!(
+                target: "weir::updater",
+                "cached manifest unavailable for HTTP 304; refetching full manifest"
+            );
+            response = match http_get(feed_url, None, proxy_port, MAX_MANIFEST_BYTES) {
+                Ok(response) => response,
+                Err(err) => {
+                    let mut error = err.into_check_error();
+                    error.detail = format!("feed refetch failed: {}", error.detail);
+                    return CheckOutcome::Error(error);
+                }
+            };
+            if response.status == 304 {
+                return CheckOutcome::Error(CheckError::new(
+                    CheckErrorKind::SourceRejected,
+                    "feed repeated HTTP 304 without a conditional validator",
+                ));
+            }
+        }
+        if response.status != 200 {
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!("feed returned HTTP {}", response.status),
+            ));
+        }
+        let signature_url = sibling_signature_url(feed_url);
+        let signature_response =
+            match http_get(&signature_url, None, proxy_port, MAX_MANIFEST_SIG_BYTES) {
+                Ok(response) => response,
+                Err(err) => {
+                    let mut error = err.into_check_error();
+                    error.detail = format!("manifest signature fetch failed: {}", error.detail);
+                    return CheckOutcome::Error(error);
+                }
+            };
+        if signature_response.status != 200 {
+            return CheckOutcome::Error(CheckError::new(
+                CheckErrorKind::SourceRejected,
+                format!(
+                    "manifest signature returned HTTP {}",
+                    signature_response.status
+                ),
+            ));
+        }
+        let signature_text = match String::from_utf8(signature_response.body) {
+            Ok(text) => text,
+            Err(_) => {
+                return CheckOutcome::Error(CheckError::new(
+                    CheckErrorKind::SignatureRejected,
+                    "manifest signature is not UTF-8",
+                ));
+            }
+        };
+        let (manifest, release) =
+            match self.validate_manifest_for_track(track, &response.body, &signature_text) {
+                Ok(verified) => verified,
+                Err(outcome) => return outcome,
+            };
+        // Persist the signed manifest and validator together only after every
+        // structural, contract, track, language and package check passed.
+        if let Some(next_etag) = response
+            .etag
+            .as_deref()
+            .map(str::trim)
+            .filter(|etag| !etag.is_empty())
+            && !has_blacklist(&self.home)
+            && let Err(err) =
+                self.persist_validator_cache(track, &response.body, &signature_text, next_etag)
+        {
+            self.clear_validator_cache(track);
+            tracing::warn!(
+                target: "weir::updater",
+                %err,
+                "failed to persist validated manifest cache"
+            );
+        }
+        self.finish_verified_manifest(
+            track,
+            mode,
+            proxy_port,
+            manual,
+            expected_version,
+            progress,
+            channel_switch,
+            &manifest,
+            &release,
+        )
     }
 
     #[cfg(test)]
@@ -781,27 +925,38 @@ fn resolve_trusted_redirect(current: &str, location: &str) -> Result<String, Str
     }
     let (current_scheme, current_authority) =
         origin_parts(current).ok_or_else(|| "invalid current URL".to_string())?;
-    if current_scheme != "https" {
+    let local_http = allow_local_http(current);
+    if current_scheme != "https" && !local_http {
         return Err("only https feed URLs are allowed".to_string());
     }
+    let base_scheme = if local_http { "http" } else { "https" };
     let next = if location.starts_with("https://") {
         location.to_string()
     } else if location.starts_with("http://") {
-        return Err("refused https to http redirect".to_string());
+        if local_http && allow_local_http(location) {
+            location.to_string()
+        } else {
+            return Err("refused https to http redirect".to_string());
+        }
     } else if location.starts_with("//") {
         return Err("refused protocol-relative redirect".to_string());
     } else if location.starts_with('/') {
-        format!("https://{current_authority}{location}")
+        format!("{base_scheme}://{current_authority}{location}")
     } else {
         return Err("refused relative redirect".to_string());
     };
     let (next_scheme, next_authority) =
         origin_parts(&next).ok_or_else(|| "invalid redirect URL".to_string())?;
-    if next_scheme != "https" {
+    let allowed_scheme = if local_http {
+        next_scheme == "http"
+    } else {
+        next_scheme == "https"
+    };
+    if !allowed_scheme {
         return Err("refused cross-origin or downgraded redirect".to_string());
     }
     if next_authority == current_authority
-        || trusted_github_asset_hop(&current_authority, &next_authority)
+        || (!local_http && trusted_github_asset_hop(&current_authority, &next_authority))
     {
         Ok(next)
     } else {
@@ -1656,9 +1811,126 @@ mod tests {
         feed.clear_requests();
         assert_eq!(
             engine.check(track, UpdateMode::Notify, None),
-            CheckOutcome::NotModified
+            CheckOutcome::Available {
+                version: "0.3.0-preview.2".into(),
+                channel_switch: false,
+            },
+            "a 304 with a newer validated cached manifest must keep the update available"
         );
         assert_eq!(feed.if_none_match_headers(), vec![valid_etag.clone()]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn manual_check_never_sends_if_none_match_and_refreshes_full_manifest() {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let (pair, public_key) = test_keypair();
+        let feed = MockFeed::start(|_| HashMap::new());
+        let newer_ui = b"stable-ui-0.3.1-manual-refresh".to_vec();
+        let original = b"stable-ui-0.3.0-manual-refresh".to_vec();
+        let (_manifest_path, manifest) =
+            publish_release(&feed, &pair, lang, "stable", "0.3.1", &newer_ui);
+        let etag = mock_etag(&manifest);
+
+        let home = fresh_home("manual-bypass-etag");
+        let exe = seed_exe(&home, &original);
+        let engine = engine_for(
+            &feed,
+            lang,
+            &home,
+            &exe,
+            &public_key,
+            "0.3.0",
+            Some(UpdateTrack::Stable),
+        );
+        feed.clear_requests();
+        assert_eq!(
+            engine.check(UpdateTrack::Stable, UpdateMode::Notify, None),
+            CheckOutcome::Available {
+                version: "0.3.1".into(),
+                channel_switch: false,
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(engine.etag_path(UpdateTrack::Stable)).expect("validator persisted"),
+            etag
+        );
+
+        feed.clear_requests();
+        assert_eq!(
+            engine.check_manual(UpdateTrack::Stable, UpdateMode::Notify, None),
+            CheckOutcome::Available {
+                version: "0.3.1".into(),
+                channel_switch: false,
+            },
+            "manual check must refetch and re-verify the full signed manifest"
+        );
+        let headers = feed.if_none_match_headers();
+        assert!(
+            headers.iter().all(|value| value.is_empty()),
+            "manual check must not send If-None-Match: {headers:?}"
+        );
+        assert!(
+            feed.requests()
+                .iter()
+                .any(|path| path.ends_with(".minisig")),
+            "manual check must fetch the manifest signature: {:?}",
+            feed.requests()
+        );
+        assert_eq!(read_status_json(&home)["status"], "available");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn not_modified_with_cached_newer_manifest_keeps_update_available() {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let (pair, public_key) = test_keypair();
+        let feed = MockFeed::start(|_| HashMap::new());
+        let newer_ui = b"stable-ui-0.3.1-cached-304".to_vec();
+        let original = b"stable-ui-0.3.0-cached-304".to_vec();
+        let (_manifest_path, manifest) =
+            publish_release(&feed, &pair, lang, "stable", "0.3.1", &newer_ui);
+        let etag = mock_etag(&manifest);
+
+        let home = fresh_home("cached-304-available");
+        let exe = seed_exe(&home, &original);
+        let engine = engine_for(
+            &feed,
+            lang,
+            &home,
+            &exe,
+            &public_key,
+            "0.3.0",
+            Some(UpdateTrack::Stable),
+        );
+        feed.clear_requests();
+        assert_eq!(
+            engine.check(UpdateTrack::Stable, UpdateMode::Notify, None),
+            CheckOutcome::Available {
+                version: "0.3.1".into(),
+                channel_switch: false,
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(engine.etag_path(UpdateTrack::Stable)).expect("validator persisted"),
+            etag
+        );
+
+        feed.clear_requests();
+        assert_eq!(
+            engine.check(UpdateTrack::Stable, UpdateMode::Notify, None),
+            CheckOutcome::Available {
+                version: "0.3.1".into(),
+                channel_switch: false,
+            },
+            "304 must re-compare the cached signed manifest and keep UpdateAvailable"
+        );
+        let headers = feed.if_none_match_headers();
+        assert!(
+            headers.iter().any(|value| value == &etag),
+            "background check should replay the persisted ETag: {headers:?}"
+        );
+        assert_eq!(read_status_json(&home)["status"], "available");
         let _ = fs::remove_dir_all(&home);
     }
 

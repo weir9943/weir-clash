@@ -956,7 +956,8 @@ fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp
     } else {
         weir_text!("检查更新", "Check now")
     };
-    h_flex()
+    let weak_check_button = weak_check.clone();
+    let row = h_flex()
         .w_full()
         .items_center()
         .justify_between()
@@ -996,7 +997,7 @@ fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp
                         .label(update_check_label)
                         .disabled(update_checking)
                         .on_click(move |_, window, cx| {
-                            let _ = weak_check.update(cx, |app, cx| {
+                            let _ = weak_check_button.update(cx, |app, cx| {
                                 app.check_updates_now(window, cx);
                             });
                         }),
@@ -1008,7 +1009,160 @@ fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp
                         .child(weir_text!("Dev 开发版", "Dev build")),
                 ),
         )
-        .into_any_element()
+        .into_any_element();
+
+    let mut content = v_flex().w_full().gap(px(6.)).child(row);
+    if let Some(entry) = app.update_ui.drawer_entry() {
+        let weak_view = weak_check.clone();
+        let weak_download = weak_check.clone();
+        let weak_restart = weak_check.clone();
+        let weak_retry = weak_check.clone();
+        let weak_dismiss = weak_check.clone();
+        let stage_copy = match entry.stage {
+            crate::update_ui::UpdateDrawerStage::Available => format!(
+                weir_text!(
+                    "发现新版本 v{} · 可直接更新",
+                    "New version v{} available · update now"
+                ),
+                entry.version
+            ),
+            crate::update_ui::UpdateDrawerStage::Downloading => format!(
+                weir_text!("正在下载开发版 v{}", "Downloading dev build v{}"),
+                entry.version
+            ),
+            crate::update_ui::UpdateDrawerStage::Ready => format!(
+                weir_text!(
+                    "开发版 v{} 已就绪 · 可重启更新",
+                    "Dev build v{} ready · restart to update"
+                ),
+                entry.version
+            ),
+            crate::update_ui::UpdateDrawerStage::Failed => format!(
+                weir_text!("下载失败 · v{}", "Download failed · v{}"),
+                entry.version
+            ),
+        };
+        let mut actions = h_flex().w_full().justify_end().flex_wrap().gap(px(6.));
+        let mut has_actions = false;
+        if entry.can_view() {
+            has_actions = true;
+            actions = actions.child(
+                Button::new("advanced-update-view")
+                    .small()
+                    .outline()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .label(weir_text!("查看更新", "View update"))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_view.update(cx, |app, cx| {
+                            app.open_update_notes_from_drawer(window, cx);
+                        });
+                    }),
+            );
+        }
+        if entry.can_download() {
+            has_actions = true;
+            actions = actions.child(
+                Button::new("advanced-update-download")
+                    .small()
+                    .primary()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .label(weir_text!("下载更新", "Download update"))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_download.update(cx, |app, cx| {
+                            app.start_update_download(cx);
+                        });
+                        window.close_sheet(cx);
+                    }),
+            );
+        }
+        if entry.can_restart() {
+            has_actions = true;
+            actions = actions.child(
+                Button::new("advanced-update-restart")
+                    .small()
+                    .primary()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .label(weir_text!("重启更新", "Restart to update"))
+                    .on_click(move |_, _window, cx| {
+                        let _ = weak_restart.update(cx, |app, cx| {
+                            app.apply_ready_update_and_restart(cx);
+                        });
+                    }),
+            );
+        }
+        if entry.can_retry() {
+            has_actions = true;
+            actions = actions.child(
+                Button::new("advanced-update-retry")
+                    .small()
+                    .primary()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .label(weir_text!("重试下载", "Retry download"))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_retry.update(cx, |app, cx| {
+                            app.start_update_download(cx);
+                        });
+                        window.close_sheet(cx);
+                    }),
+            );
+            actions = actions.child(
+                Button::new("advanced-update-dismiss")
+                    .small()
+                    .ghost()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .label(weir_text!("关闭", "Close"))
+                    .on_click(move |_, _window, cx| {
+                        let _ = weak_dismiss.update(cx, |app, cx| {
+                            app.dismiss_update_failure(cx);
+                        });
+                    }),
+            );
+        }
+        let reason = entry.failure_reason.clone();
+        content = content.child(
+            v_flex()
+                .w_full()
+                .gap(px(5.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface)
+                .p(px(10.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.fg)
+                        .child(stage_copy),
+                )
+                .when_some(reason, |this, reason| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(10.5))
+                            .line_height(px(14.))
+                            .text_color(p.red)
+                            .child(reason),
+                    )
+                })
+                .when(has_actions, |this| this.child(actions)),
+        );
+    }
+    content.into_any_element()
 }
 
 fn advanced_agent_row(app: &WeirApp, p: Palette, weak_agent: WeakEntity<WeirApp>) -> AnyElement {
@@ -1274,6 +1428,16 @@ fn advanced_core_rows(app: &WeirApp, p: Palette) -> AnyElement {
 }
 
 impl WeirApp {
+    pub(crate) fn on_advanced_sheet_closed(&mut self, cx: &mut Context<Self>) {
+        if self.update_ui.on_advanced_sheet_closed() {
+            self.update_available = self
+                .update_ui
+                .current_available_version()
+                .map(str::to_string);
+            cx.notify();
+        }
+    }
+
     /// Right-hand sheet: low-frequency maintenance lives here.
     pub(crate) fn open_advanced_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_autostart_probe(cx);
@@ -1285,6 +1449,7 @@ impl WeirApp {
             let app = entity.read(cx);
             let p = palette(app.dark);
             let weak_check = weak.clone();
+            let weak_close = weak.clone();
             let weak_notes = weak.clone();
             let weak_rollback = weak.clone();
             let weak_agent = weak.clone();
@@ -1319,6 +1484,12 @@ impl WeirApp {
                     24.,
                     p.fg,
                 ))
+                .overlay_closable(true)
+                .on_close(move |_, _, cx| {
+                    let _ = weak_close.update(cx, |app, cx| {
+                        app.on_advanced_sheet_closed(cx);
+                    });
+                })
                 .child(body)
         });
     }

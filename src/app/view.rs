@@ -353,11 +353,6 @@ impl Render for WeirApp {
             self.page == Page::Overview,
             window.viewport_size().height.as_f32(),
         );
-        let update_card_reserve = if float_update_card {
-            self.floating_update_card_reserve()
-        } else {
-            0.
-        };
         let content = match self.page {
             Page::Overview => self.render_overview(window, cx),
             Page::Proxies => self.render_proxies(window, cx),
@@ -379,7 +374,7 @@ impl Render for WeirApp {
             content
         };
         let update_card = if float_update_card {
-            self.render_update_card(compact, cx)
+            self.render_update_card(compact, capsule_present, cx)
         } else {
             None
         };
@@ -387,10 +382,7 @@ impl Render for WeirApp {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(div().flex_1().min_h_0().w_full().child(content))
-            .when(update_card_reserve > 0., |this| {
-                this.child(div().w_full().flex_shrink_0().h(px(update_card_reserve)))
-            });
+            .child(div().flex_1().min_h_0().w_full().child(content));
         v_flex()
             .relative()
             .size_full()

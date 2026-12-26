@@ -1023,8 +1023,12 @@ impl WeirApp {
                             UpdaterEvent::Verifying(version) => {
                                 app.on_update_verifying(version, cx);
                             }
-                            UpdaterEvent::DownloadFailed { version, kind } => {
-                                app.on_update_download_failed(version, kind, cx);
+                            UpdaterEvent::DownloadFailed {
+                                version,
+                                kind,
+                                detail,
+                            } => {
+                                app.on_update_download_failed(version, kind, detail, cx);
                             }
                             UpdaterEvent::Status {
                                 line,

@@ -959,4 +959,260 @@ mod tests {
         assert!(notice.contains("0.3.1"));
         assert!(notice.contains(weir_text!("覆盖安装", "reinstall")));
     }
+
+    #[test]
+    fn smoke_16_drawer_update_entry_survives_sheet_dismiss_and_opens_modal() {
+        use crate::update_ui::{
+            UpdateCardState, UpdateDrawerStage, UpdateModalKind, UpdateUiState,
+        };
+
+        let dir = temp_dir("drawer-update-entry");
+        let mut update = UpdateUiState::load(&dir, "0.3.3-dev-38", false, false, false);
+        assert!(
+            update.drawer_entry().is_none(),
+            "drawer has no new-version entry before an update is available"
+        );
+
+        assert!(update.on_available(&dir, "0.3.3-dev-39".into(), Vec::new()));
+        let entry = update
+            .drawer_entry()
+            .expect("drawer open state must present the available update entry");
+        assert_eq!(entry.version, "0.3.3-dev-39");
+        assert_eq!(entry.stage, UpdateDrawerStage::Available);
+        assert!(entry.can_view());
+        assert!(entry.can_download());
+        assert!(!entry.can_restart());
+
+        assert!(!update.on_advanced_sheet_closed());
+        assert!(
+            update.card_is_visible(),
+            "closing the advanced sheet via backdrop must keep the floating update card"
+        );
+        assert!(matches!(
+            update.card,
+            UpdateCardState::Available { ref version, .. } if version == "0.3.3-dev-39"
+        ));
+        assert!(
+            update.open_notes_modal(&dir),
+            "the centered update dialog remains reachable after sheet dismissal"
+        );
+        assert_eq!(
+            update.modal.as_ref().map(|modal| modal.kind),
+            Some(UpdateModalKind::Available)
+        );
+        assert_eq!(
+            update.modal.as_ref().map(|modal| modal.version.as_str()),
+            Some("0.3.3-dev-39")
+        );
+        update.close_modal();
+        assert!(
+            update.card_is_visible(),
+            "closing the centered update dialog must leave the update card intact"
+        );
+
+        assert!(update.on_ready("0.3.3-dev-39".into(), Vec::new()));
+        let ready = update.drawer_entry().expect("ready entry stays visible");
+        assert_eq!(ready.stage, UpdateDrawerStage::Ready);
+        assert!(ready.can_view());
+        assert!(!ready.can_download());
+        assert!(ready.can_restart());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smoke_17_download_failure_stays_visible_and_retry_recovers() {
+        use crate::update_ui::{UpdateCardState, UpdateDrawerStage, UpdateUiState};
+
+        let dir = temp_dir("download-failed-retry");
+        let mut update = UpdateUiState::load(&dir, "0.3.3-dev-38", false, false, false);
+        assert!(update.on_available(&dir, "0.3.3-dev-39".into(), Vec::new()));
+        assert!(update.begin_download("0.3.3-dev-39"));
+        assert!(matches!(update.card, UpdateCardState::Downloading { .. }));
+        assert!(update.on_download_failed(
+            &dir,
+            "0.3.3-dev-39",
+            "Source verification failed · HTTP 500".into()
+        ));
+        assert!(
+            update.card_is_visible(),
+            "a failed download must never silently hide the update card"
+        );
+        assert!(matches!(
+            &update.card,
+            UpdateCardState::Failed { version, reason }
+                if version == "0.3.3-dev-39" && reason.contains("HTTP 500")
+        ));
+        let failed = update
+            .drawer_entry()
+            .expect("drawer must expose the failed download entry");
+        assert_eq!(failed.stage, UpdateDrawerStage::Failed);
+        assert!(failed.can_retry());
+        assert!(!failed.can_view());
+        assert!(!failed.can_download());
+        assert!(!failed.can_restart());
+        assert!(
+            failed
+                .failure_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("HTTP 500"))
+        );
+
+        assert!(
+            update.begin_download("0.3.3-dev-39"),
+            "retry download restarts from the visible Failed state"
+        );
+        assert!(matches!(
+            &update.card,
+            UpdateCardState::Downloading { version, downloaded: 0, total: 0, .. }
+                if version == "0.3.3-dev-39"
+        ));
+        assert!(update.on_download_progress("0.3.3-dev-39", 48, 100));
+        assert!(update.on_ready("0.3.3-dev-39".into(), Vec::new()));
+        assert!(matches!(update.card, UpdateCardState::Ready { .. }));
+        assert!(update.on_handoff_failed(
+            "0.3.3-dev-39",
+            "Could not start full-package update · access denied".into()
+        ));
+        assert!(matches!(
+            &update.card,
+            UpdateCardState::Failed { version, reason }
+                if version == "0.3.3-dev-39" && reason.contains("full-package update")
+        ));
+        assert!(update.card_is_visible());
+        assert!(update.begin_download("0.3.3-dev-39"));
+        assert!(matches!(update.card, UpdateCardState::Downloading { .. }));
+        assert!(update.on_ready("0.3.3-dev-39".into(), Vec::new()));
+
+        let mut dismiss = UpdateUiState::load(&dir, "0.3.3-dev-38", false, false, false);
+        assert!(dismiss.on_available(&dir, "0.3.3-dev-40".into(), Vec::new()));
+        assert!(dismiss.begin_download("0.3.3-dev-40"));
+        assert!(dismiss.on_download_failed(&dir, "0.3.3-dev-40", "Network timeout".into()));
+        assert!(dismiss.dismiss_failed());
+        assert!(!dismiss.card_is_visible());
+        assert!(!dismiss.dismiss_failed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smoke_18_update_card_floats_independently_with_capsule_avoidance_and_zero_flow() {
+        use crate::update_ui::{
+            UpdateCardState, update_card_overlay_placement, update_card_should_float,
+        };
+
+        let available = UpdateCardState::Available {
+            version: "0.3.3-dev-39".into(),
+            notes: Vec::new(),
+        };
+        let hidden = UpdateCardState::Hidden;
+
+        let base = update_card_overlay_placement(false, false);
+        assert!(base.absolute, "the update card must be an absolute overlay");
+        assert_eq!(base.right, 20.0);
+        assert_eq!(base.bottom, 78.0);
+        assert_eq!(base.flow_height, 0.0);
+
+        let raised = update_card_overlay_placement(false, true);
+        assert!(raised.absolute);
+        assert!(
+            raised.bottom > base.bottom,
+            "a visible bottom capsule must raise the overlay bottom offset"
+        );
+        assert_eq!(raised.flow_height, 0.0);
+
+        let compact_base = update_card_overlay_placement(true, false);
+        let compact_raised = update_card_overlay_placement(true, true);
+        assert!(compact_raised.bottom > compact_base.bottom);
+        assert_eq!(compact_base.flow_height, 0.0);
+        assert_eq!(compact_raised.flow_height, 0.0);
+
+        assert_eq!(
+            update_card_overlay_placement(false, false).flow_height,
+            0.0,
+            "showing or hiding the card must never reserve main-content flow height"
+        );
+        assert!(update_card_should_float(
+            &available, false, false, true, 740.0
+        ));
+        assert!(
+            update_card_should_float(&available, false, true, true, 740.0),
+            "capsule avoidance raises the floating card instead of hiding it or squeezing flow"
+        );
+        assert!(!update_card_should_float(
+            &hidden, false, false, true, 740.0
+        ));
+        assert!(!update_card_should_float(
+            &available, true, false, true, 740.0
+        ));
+        assert!(!update_card_should_float(
+            &available, false, true, true, 739.0
+        ));
+    }
+
+    #[test]
+    fn smoke_19_initial_window_fits_scaled_monitor_work_areas() {
+        use crate::fit_initial_window_to_work_area;
+        use gpui_kit::{bounds, point, px, size};
+
+        let desired = size(px(1120.), px(740.));
+        let minimum = size(px(800.), px(640.));
+        let work = |left: f32, top: f32, width: f32, height: f32| {
+            Some(bounds(
+                point(px(left), px(top)),
+                size(px(width), px(height)),
+            ))
+        };
+        let work_f32 =
+            |width: f32, height: f32| bounds(point(px(0.), px(0.)), size(px(width), px(height)));
+
+        let w150 = work_f32(1920.0 / 1.5, 1040.0 / 1.5);
+        let (fitted, fitted_min) = fit_initial_window_to_work_area(desired, minimum, Some(w150));
+        assert!(fitted.height.as_f32() <= w150.size.height.as_f32() + 0.01);
+        assert!(fitted.height.as_f32() < 740.0);
+        assert!(fitted_min.height.as_f32() <= w150.size.height.as_f32() + 0.01);
+
+        let w100 = work_f32(1366.0, 728.0);
+        let (fitted, fitted_min) = fit_initial_window_to_work_area(desired, minimum, Some(w100));
+        assert!(fitted.height.as_f32() <= w100.size.height.as_f32() + 0.01);
+        assert!(fitted_min.height.as_f32() <= w100.size.height.as_f32() + 0.01);
+
+        let w125 = work_f32(2560.0 / 1.25, 1400.0 / 1.25);
+        let (fitted, fitted_min) = fit_initial_window_to_work_area(desired, minimum, Some(w125));
+        assert_eq!(fitted.width.as_f32(), 1120.0);
+        assert_eq!(fitted.height.as_f32(), 740.0);
+        assert_eq!(fitted_min.width.as_f32(), 800.0);
+        assert_eq!(fitted_min.height.as_f32(), 640.0);
+
+        let tiny_scaled = work_f32(1366.0 / 1.25, 728.0 / 1.25);
+        let (fitted, fitted_min) =
+            fit_initial_window_to_work_area(desired, minimum, Some(tiny_scaled));
+        assert!(fitted.width.as_f32() <= tiny_scaled.size.width.as_f32() + 0.01);
+        assert!(fitted.height.as_f32() <= tiny_scaled.size.height.as_f32() + 0.01);
+        assert!(fitted_min.height.as_f32() <= tiny_scaled.size.height.as_f32() + 0.01);
+
+        let tiny = work_f32(320.0, 240.0);
+        let (fitted, fitted_min) = fit_initial_window_to_work_area(desired, minimum, Some(tiny));
+        assert_eq!(fitted.width.as_f32(), 320.0);
+        assert_eq!(fitted.height.as_f32(), 240.0);
+        assert_eq!(fitted_min.width.as_f32(), 320.0);
+        assert_eq!(fitted_min.height.as_f32(), 240.0);
+
+        for invalid in [
+            Some(bounds(point(px(0.), px(0.)), size(px(0.), px(0.)))),
+            Some(bounds(point(px(0.), px(0.)), size(px(-10.), px(-20.)))),
+            None,
+        ] {
+            let (fitted, fitted_min) = fit_initial_window_to_work_area(desired, minimum, invalid);
+            assert!(fitted.width.as_f32().is_finite() && fitted.width.as_f32() > 0.0);
+            assert!(fitted.height.as_f32().is_finite() && fitted.height.as_f32() > 0.0);
+            assert!(fitted_min.width.as_f32().is_finite() && fitted_min.width.as_f32() > 0.0);
+            assert!(fitted_min.height.as_f32().is_finite() && fitted_min.height.as_f32() > 0.0);
+        }
+
+        let (fitted, fitted_min) =
+            fit_initial_window_to_work_area(desired, minimum, work(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(fitted.width.as_f32(), 1.0);
+        assert_eq!(fitted.height.as_f32(), 1.0);
+        assert_eq!(fitted_min.width.as_f32(), 1.0);
+        assert_eq!(fitted_min.height.as_f32(), 1.0);
+    }
 }
