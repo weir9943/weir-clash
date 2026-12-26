@@ -19,6 +19,7 @@ use gpui_kit::*;
 
 use crate::bridge::{BridgeCommand, BridgeEvent, BridgeHandle, spawn_bridge};
 use crate::config::{ConfigIssue, ConfigUiState};
+use crate::dot_matrix_loader::{DotMatrixEntity, DotMatrixMode};
 use crate::live_rates::{RateReadout, TrafficChart};
 use crate::mock::{
     HISTORY_POINTS, MockState, NodeInfo, ProxyMode, Snapshot, TrafficPoint, build_nodes, spawn_mock,
@@ -31,7 +32,7 @@ use crate::theme::{SANS_FAMILY, SERIF_FAMILY, TITLEBAR_H, palette};
 use crate::traffic::ConnectionsDelegate;
 use crate::ui_diff::{UiDiff, overview_fp, proxies_header_fp, root_notify_needed, traffic_fp};
 use crate::update::{UpdaterEvent, spawn_update_loop};
-use crate::update_ui::UpdateUiState;
+use crate::update_ui::{UpdateCardState, UpdateUiState, update_card_should_float};
 use crate::widgets::{RadialPulseKind, radial_base_state, tip};
 use weir_contract::{
     AppWhitelistSnapshot, DataPlaneSnapshot, ProxyNodeSnapshot, SupervisorSnapshot, infer_region,
@@ -312,6 +313,11 @@ pub struct WeirApp {
     pub(crate) testing_active: bool,
     pub(crate) testing_all: bool,
     pub(crate) radial: Entity<RadialEntity>,
+    pub(crate) dot_matrix_update: Entity<DotMatrixEntity>,
+    pub(crate) dot_matrix_console: Entity<DotMatrixEntity>,
+    pub(crate) drawer_motion_seq: u64,
+    capsule_motion_seq: u64,
+    capsule_last_visible: bool,
     diff: UiDiff,
     mode_pending: Option<ModePending>,
     system_proxy_pending: Option<SystemProxyPending>,
@@ -750,9 +756,10 @@ impl WeirApp {
 
         subscriptions.push(cx.observe_window_visibility(
             window,
-            |this: &mut WeirApp, visibility, _window, cx| {
+            |this: &mut WeirApp, visibility, window, cx| {
                 let visible = matches!(visibility, WindowVisibility::Visible);
                 this.set_window_visible(visible, cx);
+                this.sync_dot_matrix_loaders(window, cx);
             },
         ));
 
@@ -772,6 +779,8 @@ impl WeirApp {
         let (resume_tx, resume_rx) = smol::channel::unbounded::<()>();
         let task_paused = paused_flag.clone();
         let radial = cx.new(|_| RadialEntity::new());
+        let dot_matrix_update = cx.new(|_| DotMatrixEntity::new(18.));
+        let dot_matrix_console = cx.new(|_| DotMatrixEntity::new(12.));
         cx.set_reduce_motion(settings.reduce_motion);
         let stats_enabled = std::env::var("WEIR_UI_STATS")
             .map(|value| value.trim() == "1")
@@ -815,6 +824,11 @@ impl WeirApp {
             testing_active: false,
             testing_all: false,
             radial,
+            dot_matrix_update,
+            dot_matrix_console,
+            drawer_motion_seq: 0,
+            capsule_motion_seq: 0,
+            capsule_last_visible: false,
             diff: UiDiff::default(),
             mode_pending: None,
             system_proxy_pending: None,
@@ -1152,6 +1166,54 @@ impl WeirApp {
         });
     }
 
+    pub(crate) fn next_drawer_motion_seq(&mut self) -> u64 {
+        self.drawer_motion_seq = self.drawer_motion_seq.wrapping_add(1);
+        self.drawer_motion_seq
+    }
+
+    pub(crate) fn sync_dot_matrix_loaders(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let reduce_motion = self.settings.reduce_motion;
+        let viewport_height = window.viewport_size().height.as_f32();
+        let card_mode = match &self.update_ui.card {
+            UpdateCardState::Downloading { verifying, .. } => Some(if *verifying {
+                DotMatrixMode::VerifyPulse
+            } else {
+                DotMatrixMode::DownloadRipple
+            }),
+            _ => None,
+        };
+        let card_active = card_mode.is_some() && !self.window_paused && self.console.is_none();
+        let card_visible = card_active
+            && update_card_should_float(
+                &self.update_ui.card,
+                self.update_ui.hidden,
+                false,
+                self.page == Page::Overview,
+                viewport_height,
+            );
+        self.dot_matrix_update.update(cx, |loader, cx| {
+            loader.set_inputs(
+                card_mode.unwrap_or(DotMatrixMode::DownloadRipple),
+                card_active,
+                card_visible,
+                reduce_motion,
+                cx,
+            );
+        });
+        let console_visible = self.console.is_some() && !self.window_paused;
+        let console_running =
+            console_visible && self.console.as_ref().is_some_and(|console| console.running);
+        self.dot_matrix_console.update(cx, |loader, cx| {
+            loader.set_inputs(
+                DotMatrixMode::VerifyPulse,
+                console_running,
+                console_visible,
+                reduce_motion,
+                cx,
+            );
+        });
+    }
+
     pub(crate) fn window_ready_for_summon(&self, window: &Window) -> bool {
         let viewport = window.viewport_size();
         self.main_window_gate.is_presented()
@@ -1308,6 +1370,7 @@ impl WeirApp {
         self.seen_visible = true;
         window.minimize_window();
         self.set_window_visible(false, cx);
+        self.sync_dot_matrix_loaders(window, cx);
         tracing::info!(
             target: "weir::shell",
             elapsed_ms = crate::start_elapsed_ms(),

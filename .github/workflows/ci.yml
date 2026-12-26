@@ -80,3 +80,67 @@ jobs:
           python .github/scripts/verify-hygiene.py binary --kind ui --lang en --file target/release/weir-prototype.exe
           python .github/scripts/verify-hygiene.py binary --kind cli --lang en --file target/release/weir.exe
           python .github/scripts/verify-hygiene.py binary --kind tun --lang en --file target/release/weir-tun-service.exe
+
+  windows-e2e:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Load and verify release pins
+        shell: bash
+        run: python .github/scripts/verify-hygiene.py env >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install NSIS (makensis)
+        shell: pwsh
+        run: |
+          $makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if (-not $makensis) {
+            choco install nsis --no-progress -y
+            $candidates = @(
+              (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+              (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
+            $found = $candidates | Select-Object -First 1
+            if (-not $found) { throw 'makensis.exe was not found after installing NSIS' }
+            "MAKENSIS=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+      - name: Download and verify pinned mihomo core
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:MIHOMO_URL -OutFile mihomo.zip
+          $zipHash = (Get-FileHash mihomo.zip -Algorithm SHA256).Hash.ToLower()
+          if ($zipHash -ne $env:MIHOMO_ZIP_SHA256) { throw "mihomo zip sha256 mismatch: $zipHash" }
+          Expand-Archive mihomo.zip -DestinationPath mihomo -Force
+          $exe = Get-ChildItem mihomo -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { throw 'mihomo archive did not contain an exe' }
+          $exeHash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          if ($exeHash -ne $env:MIHOMO_EXE_SHA256) { throw "mihomo exe sha256 mismatch: $exeHash" }
+          New-Item -ItemType Directory -Force -Path runtime\cores\slot-a | Out-Null
+          Copy-Item -LiteralPath $exe.FullName -Destination runtime\cores\slot-a\mihomo.exe -Force
+      - name: Build TUN service component
+        shell: pwsh
+        run: ./scripts/build_release.ps1 -Task tun-service
+      - name: Build English release binaries for installer payload
+        shell: pwsh
+        run: ./scripts/build_release.ps1 -Task workspace -Lang en
+      - name: Stage portable payload for NSIS E2E
+        shell: pwsh
+        run: ./scripts/stage_portable.ps1 -OutDir dist\Weir-e2e -Clean
+      - name: Build NSIS installer with makensis
+        shell: pwsh
+        run: |
+          $version = "$env:WEIR_PIN_VERSION-e2e"
+          ./scripts/installer/build_installers.ps1 -Lang en -StageDir dist\Weir-e2e -OutFile dist\Weir-e2e-Setup.exe -Version $version
+          if (-not (Test-Path -LiteralPath dist\Weir-e2e-Setup.exe -PathType Leaf)) { throw 'NSIS installer was not produced' }
+      - name: NSIS silent install, read-only boundary, and silent uninstall
+        shell: pwsh
+        run: ./scripts/e2e/installer_e2e.ps1 -InstallerPath dist\Weir-e2e-Setup.exe -InstallDir 'C:\Program Files\Weir E2E'
+      - name: Updater NTFS handoff and rollback E2E
+        shell: pwsh
+        run: cargo test -p weir-updater --locked -- --test-threads=1

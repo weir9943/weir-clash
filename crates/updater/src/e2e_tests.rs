@@ -619,6 +619,114 @@ fn apply_lock_failure_restores_old_exe_and_bin_without_half_state() {
 }
 
 #[test]
+fn ntfs_handoff_vcurrent_to_vnext_atomic_swap_and_rollback_leaves_no_corruption() {
+    let old_ui = b"ntfs-old-ui-0.3.2-dev-1".to_vec();
+    let new_ui = b"ntfs-new-ui-0.3.3-dev-2".to_vec();
+    let old_core = b"ntfs-old-core-0.3.2-dev-1".to_vec();
+    let new_core = b"ntfs-new-core-0.3.3-dev-2".to_vec();
+    let root = temp_root("ntfs-handoff");
+    let home = seed_install(&root, false, &old_ui, &old_core);
+    let fixture = dev_release_fixture("0.3.3-dev-2", &new_ui, &new_core, sample_release_notes());
+    let engine = dev_engine_for(&root, &fixture, "0.3.2-dev-1");
+    assert_eq!(
+        engine.check(UpdateTrack::Dev, UpdateMode::Auto, None),
+        CheckOutcome::Ready {
+            version: "0.3.3-dev-2".into(),
+            channel_switch: false,
+        }
+    );
+
+    let mut platform = RecordingPlatform::default();
+    let applied = apply_staged_update_with_platform(
+        &home,
+        &root,
+        "0.3.2-dev-1",
+        "0.3.3-dev-2",
+        &mut platform,
+        fast_limits(),
+    )
+    .expect("atomic vCurrent -> vNext handoff on NTFS");
+    assert_eq!(applied.version, "0.3.3-dev-2");
+    assert_eq!(applied.previous_version, "0.3.2-dev-1");
+    assert_eq!(fs::read(root.join("Weir.exe")).expect("new ui"), new_ui);
+    assert_bin_matches_package(&root, &new_core);
+    assert!(!staged_manifest_path(&home).exists());
+    assert_eq!(
+        fs::read(
+            root.join("runtime")
+                .join("updater")
+                .join("rollback")
+                .join("0.3.2-dev-1")
+                .join("Weir.exe")
+        )
+        .expect("vCurrent snapshot"),
+        old_ui
+    );
+
+    let candidate =
+        find_valid_rollback_snapshot(&home, "0.3.3-dev-2").expect("valid vCurrent snapshot");
+    assert_eq!(candidate.version, "0.3.2-dev-1");
+    let mut rollback_platform = RecordingPlatform::default();
+    let rolled_back = perform_manual_rollback_with_platform(
+        &home,
+        &root,
+        "0.3.3-dev-2",
+        "0.3.2-dev-1",
+        &mut rollback_platform,
+        fast_limits(),
+    )
+    .expect("rollback vNext -> vCurrent on NTFS");
+    assert_eq!(rolled_back.version, "0.3.2-dev-1");
+    assert_eq!(
+        fs::read(root.join("Weir.exe")).expect("restored ui"),
+        old_ui
+    );
+    assert_eq!(
+        fs::read(root.join("bin").join("weir.exe")).expect("restored cli"),
+        b"old-cli"
+    );
+    assert_eq!(
+        fs::read(root.join("bin").join("mihomo.exe")).expect("restored core"),
+        old_core
+    );
+    assert_eq!(
+        fs::read(root.join("bin").join("weir-tun-service.exe")).expect("restored tun"),
+        b"old-tun-service"
+    );
+    assert!(!staged_manifest_path(&home).exists());
+    assert!(
+        !home
+            .join("updater")
+            .join("rollback")
+            .join("0.3.2-dev-1")
+            .exists(),
+        "consumed rollback snapshot must be removed"
+    );
+    let guard = load_guard(&home);
+    assert!(guard.pending_version.is_none());
+    assert_eq!(guard.current_version, "0.3.2-dev-1");
+    assert_eq!(guard.last_good_version, "0.3.2-dev-1");
+
+    let mut residue = Vec::new();
+    for dir in [&root, &root.join("bin"), &home.join("updater")] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".download") || name.ends_with(".part") || name.ends_with(".tmp")
+                {
+                    residue.push(name);
+                }
+            }
+        }
+    }
+    assert!(
+        residue.is_empty(),
+        "NTFS handoff and rollback must not leave partial or corrupt residue: {residue:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn two_early_exits_rollback_whole_package_and_block_auto_retry() {
     let old_ui = b"old-ui-0.3.2".to_vec();
     let new_ui = b"new-ui-0.3.3".to_vec();

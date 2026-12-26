@@ -3063,7 +3063,29 @@ mod tests {
     }
 
     const DAILY_FIXTURE: &str = include_str!("../tests/fixtures/daily-sanitized.yaml");
+    const MINIMAL_GEOSITE_DAT: &[u8] = &[
+        0x0A, 0x20, 0x0A, 0x02, 0x63, 0x6E, 0x12, 0x10, 0x08, 0x02, 0x12, 0x0C, 0x65, 0x78, 0x61,
+        0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x74, 0x65, 0x73, 0x74, 0x12, 0x08, 0x08, 0x00, 0x12, 0x04,
+        0x74, 0x65, 0x73, 0x74, 0x0A, 0x1D, 0x0A, 0x07, 0x70, 0x72, 0x69, 0x76, 0x61, 0x74, 0x65,
+        0x12, 0x07, 0x08, 0x02, 0x12, 0x03, 0x6C, 0x61, 0x6E, 0x12, 0x09, 0x08, 0x00, 0x12, 0x05,
+        0x6C, 0x6F, 0x63, 0x61, 0x6C,
+    ];
     static REAL_CORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn seed_offline_geosite(paths: &RuntimePaths) {
+        fs::create_dir_all(&paths.preflight_data).expect("create preflight data dir");
+        fs::write(
+            paths.preflight_data.join("GeoSite.dat"),
+            MINIMAL_GEOSITE_DAT,
+        )
+        .expect("seed offline GeoSite.dat");
+    }
+
+    fn seed_offline_run_geosite(paths: &RuntimePaths) {
+        fs::create_dir_all(&paths.run).expect("create runtime data dir");
+        fs::write(paths.run.join("GeoSite.dat"), MINIMAL_GEOSITE_DAT)
+            .expect("seed offline runtime GeoSite.dat");
+    }
 
     fn test_mihomo_binary() -> Option<PathBuf> {
         if let Ok(env) = std::env::var("WEIR_TEST_MIHOMO") {
@@ -3429,6 +3451,7 @@ mod tests {
         paths.ensure_dirs().expect("runtime dirs");
         fs::write(&paths.override_json, "{\n}\n").expect("default override");
         let cfg = real_core_cfg();
+        seed_offline_geosite(&paths);
 
         let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
             .expect("fixture preflight passes with real mihomo");
@@ -3533,6 +3556,7 @@ mod tests {
         paths.ensure_dirs().expect("runtime dirs");
         fs::write(&paths.override_json, "{\n}\n").expect("default override");
         let cfg = real_core_cfg();
+        seed_offline_geosite(&paths);
 
         let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
             .expect("fixture with dns.listen/tun/mixed-port still preflights");
@@ -3608,6 +3632,7 @@ mod tests {
         paths.ensure_dirs().expect("runtime dirs");
         fs::write(&paths.override_json, "{\n}\n").expect("default override");
         let cfg = real_core_cfg();
+        seed_offline_geosite(&paths);
 
         let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
             .expect("fixture preflight passes");
@@ -3866,6 +3891,7 @@ mod tests {
             serde_json::from_str::<Value>(&live_text).unwrap()["mixed-port"],
             cfg.mixed_port
         );
+        seed_offline_run_geosite(&paths);
         let guard = spawn_real_core_with_initial(&root, &exe, &paths, &cfg, &live_text);
         let proxies = mihomo_api::get_proxies(cfg.api_port, &cfg.secret).expect("GET /proxies");
         let listed = proxies
@@ -3929,6 +3955,7 @@ mod tests {
         let cfg = real_core_cfg();
         // Fresh runtime: no geodata, no provider cache, no saved profile.
         assert!(!paths.run.join("GeoSite.dat").exists());
+        seed_offline_geosite(&paths);
 
         let started = Instant::now();
         let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
@@ -3991,5 +4018,41 @@ mod tests {
 
         let yaml_error = crate::subscription::clean_local_import("proxies: [").unwrap_err();
         assert!(yaml_error.contains("YAML"), "{yaml_error}");
+    }
+
+    #[test]
+    fn real_core_offline_geosite_fixture_is_embedded_and_seeded_without_network() {
+        let root = unique_test_dir("realcore-offline-geosite");
+        let _root_guard = TempRootGuard { root: root.clone() };
+        let paths = RuntimePaths::new(root.join("runtime"));
+        paths.ensure_dirs().expect("runtime dirs");
+        seed_offline_geosite(&paths);
+        assert_eq!(MINIMAL_GEOSITE_DAT.len(), 65);
+        assert_eq!(
+            fs::read(paths.preflight_data.join("GeoSite.dat")).expect("seeded geosite"),
+            MINIMAL_GEOSITE_DAT
+        );
+        if real_core_skip(
+            "real_core_offline_geosite_fixture_is_embedded_and_seeded_without_network",
+        ) {
+            return;
+        }
+        let _lock = REAL_CORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let exe = copy_mihomo_to_temp(&root);
+        fs::write(&paths.override_json, "{\n}\n").expect("default override");
+        let cfg = real_core_cfg();
+        let started = Instant::now();
+        let prepared = prepare_profile_text_result(&paths, &exe, DAILY_FIXTURE, &cfg)
+            .expect("seeded offline geosite must pass real mihomo preflight");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "offline preflight must not wait on jsDelivr: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            fs::read(paths.run.join("GeoSite.dat")).expect("shared offline geosite"),
+            MINIMAL_GEOSITE_DAT
+        );
+        assert!(prepared.text.contains("\"geosite\""));
     }
 }

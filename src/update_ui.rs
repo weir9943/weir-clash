@@ -16,6 +16,7 @@ use weir_updater::{
 };
 
 use crate::app::WeirApp;
+use crate::dot_matrix_loader::DotMatrixEntity;
 use crate::theme::{MONO_FAMILY, Palette, palette};
 
 const CARD_WIDTH: f32 = 388.;
@@ -871,6 +872,25 @@ fn icon_block(icon: IconName, p: Palette, size: f32, radius: f32) -> impl IntoEl
         .justify_center()
         .text_color(p.fg)
         .child(Icon::new(icon).size(px((size * 0.44).max(14.))))
+}
+
+fn loader_icon_block(
+    loader: Entity<DotMatrixEntity>,
+    p: Palette,
+    size: f32,
+    radius: f32,
+) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .size(px(size))
+        .rounded(px(radius))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(loader)
 }
 
 fn version_badge(version: &str, p: Palette, background: Hsla) -> impl IntoElement {
@@ -1746,7 +1766,12 @@ impl WeirApp {
                             .w_full()
                             .items_center()
                             .gap(px(10.))
-                            .child(icon_block(IconName::ArrowDown, p, 34., 10.))
+                            .child(loader_icon_block(
+                                self.dot_matrix_update.clone(),
+                                p,
+                                34.,
+                                10.,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -1941,6 +1966,10 @@ impl WeirApp {
             }
         };
         let animation_key = update_card_animation_key(&self.update_ui.card);
+        let motion_ms = crate::motion_polish::effective_motion_ms(
+            crate::motion_polish::OVERLAY_MS,
+            self.settings.reduce_motion,
+        );
         let shadow = BoxShadow::new(
             px(0.),
             px(6.),
@@ -1964,7 +1993,7 @@ impl WeirApp {
                 .child(card)
                 .with_animation(
                     ("weir-update-card", animation_key),
-                    Animation::new(Duration::from_millis(180))
+                    Animation::new(Duration::from_millis(motion_ms))
                         .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
                     move |this, delta| {
                         this.opacity(0.55 + 0.45 * delta)

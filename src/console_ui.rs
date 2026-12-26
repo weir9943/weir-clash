@@ -267,6 +267,7 @@ impl WeirApp {
             .map(|console| console.module)
             .unwrap_or(ConsoleModule::Audit);
         let running = console.map(|console| console.running).unwrap_or(false);
+        let running_loader = self.dot_matrix_console.clone();
         let draft = console
             .map(|console| console.command_draft.clone())
             .unwrap_or_default();
@@ -377,13 +378,14 @@ impl WeirApp {
                                         draft
                                     }),
                             )
-                            .when(running, |this| {
+                            .when(running, move |this| {
                                 this.child(
                                     div()
                                         .flex_shrink_0()
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .bg(p.amber),
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(running_loader.clone()),
                                 )
                             }),
                     )
@@ -486,6 +488,18 @@ impl WeirApp {
                 p,
                 weak.clone(),
             ));
+
+        let module_key: usize = match module {
+            ConsoleModule::Audit => 0,
+            ConsoleModule::Ai => 1,
+            ConsoleModule::Shortcuts => 2,
+        };
+        let module_bar = crate::motion_polish::settle_div(
+            module_bar,
+            ("weir-console-modules", module_key),
+            crate::motion_polish::SEGMENT_MS,
+            self.settings.reduce_motion,
+        );
 
         let body: AnyElement = match module {
             ConsoleModule::Audit => {

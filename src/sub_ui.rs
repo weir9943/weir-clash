@@ -587,6 +587,8 @@ impl WeirApp {
         self.tun_error = None;
         self.tun_notice = None;
         let weak = cx.weak_entity();
+        let motion_seq = self.next_drawer_motion_seq();
+        let reduce_motion = self.settings.reduce_motion;
         window.open_sheet_at(Placement::Right, cx, move |sheet, _window, cx| {
             let Some(entity) = weak.upgrade() else {
                 return sheet;
@@ -734,24 +736,29 @@ impl WeirApp {
                         app.close_subscription_sheet_feedback(cx);
                     });
                 })
-                .child(
-                    v_flex()
-                        .id("sub-sheet-scroll")
-                        .size_full()
-                        .gap(px(12.))
-                        .pt(px(2.))
-                        .overflow_y_scrollbar()
-                        .child(header)
-                        .when_some(feedback, |this, feedback| this.child(feedback))
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(1.))
-                                .bg(p.border),
-                        )
-                        .child(list)
-                        .child(footer),
-                )
+                .child(crate::motion_polish::settle_div(
+                    div().size_full().child(
+                        v_flex()
+                            .id("sub-sheet-scroll")
+                            .size_full()
+                            .gap(px(12.))
+                            .pt(px(2.))
+                            .overflow_y_scrollbar()
+                            .child(header)
+                            .when_some(feedback, |this, feedback| this.child(feedback))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.))
+                                    .bg(p.border),
+                            )
+                            .child(list)
+                            .child(footer),
+                    ),
+                    ("weir-drawer-enter", motion_seq),
+                    crate::motion_polish::DRAWER_MS,
+                    reduce_motion,
+                ))
         });
     }
 }

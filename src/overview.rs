@@ -8,11 +8,11 @@ use weir_contract::weir_text;
 
 use crate::app::{Page, TakeoverMemory, WeirApp, is_compact, master_pill_text};
 use crate::mock::ProxyMode;
+use crate::motion_polish::polished_segmented_control;
 use crate::settings::TunServiceAction;
 use crate::theme::{Palette, SANS_FAMILY, palette, tnum};
 use crate::widgets::{
-    caps_label, flat_card, latency_text, region_badge, sans_title, segmented_control, status_dot,
-    tip,
+    caps_label, flat_card, latency_text, region_badge, sans_title, status_dot, tip,
 };
 
 impl WeirApp {
@@ -238,10 +238,16 @@ impl WeirApp {
                                     .child(mode_hint),
                             ),
                     )
-                    .child(segmented_control(
+                    .child(polished_segmented_control(
                         "overview-mode",
                         mode_options,
                         self.mode,
+                        match self.mode {
+                            ProxyMode::Rule => 0,
+                            ProxyMode::Global => 1,
+                            ProxyMode::Direct => 2,
+                        },
+                        self.settings.reduce_motion,
                         p,
                         move |mode, _window, cx| {
                             let _ = weak_mode.update(cx, |app, cx| app.set_mode(mode, cx));

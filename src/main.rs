@@ -15,10 +15,12 @@ mod command;
 mod config;
 mod console;
 mod console_ui;
+mod dot_matrix_loader;
 mod feedback;
 mod live_rates;
 mod local_import;
 mod mock;
+mod motion_polish;
 mod node_detail_ui;
 mod os_integration;
 mod overview;
@@ -172,6 +174,7 @@ pub(crate) fn parse_args_from(
             "--paper" | "--light" => theme_override = Some(false),
             "--compact" | "--small" => options.compact = true,
             "--main" | "--large" => options.compact = false,
+            "--maximized" | "--wide" => options.maximized = true,
             "--open-command" => options.open_command = true,
             "--open-sheet" => options.open_sheet = true,
             "--open-config" => options.open_config = true,
@@ -326,8 +329,13 @@ fn main() {
             size(px(800.), px(640.)),
             work_area,
         );
+        let window_bounds = if launch.maximized {
+            WindowBounds::Maximized(work_area.unwrap_or_else(|| Bounds::maximized(None, cx)))
+        } else {
+            WindowBounds::centered(None, initial_size, cx)
+        };
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, initial_size, cx)),
+            window_bounds: Some(window_bounds),
             window_min_size: Some(initial_min_size),
             // Created hidden first; WeirApp presents it after a short warm-up
             // (first snapshot or 150 ms) so the first visible frame is complete.

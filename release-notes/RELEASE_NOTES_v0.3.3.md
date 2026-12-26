@@ -105,3 +105,15 @@
 - **Fake-IP 感知的审计分类：** TUN + Fake-IP 接管下国内直连探测被虚拟网卡拦截时改为带说明的 WARN 而非误报 FAIL，真实超时与连接失败仍保持 FAIL。
 - **节点按延迟排序：** 节点页工具栏新增默认/按延迟排序；已测速节点按毫秒升序排列，未测速、超时、失败与信息行稳定垫底，并与地区筛选和关键词搜索叠加生效。
 - **订阅备注、编辑与定时更新：** 订阅条目支持持久化备注与受校验的 URL 编辑、关闭/12/24/72 小时自动更新周期、旧订阅存储兼容，并在拉取或 YAML 策略校验失败时保留上一份可用配置与记录脱敏原因。
+
+## Dot-Matrix Micro Loader & Motion Polish / 点阵微加载器与动效抛光
+
+**English**
+
+- **4x4 dot-matrix micro loader with zero idle frames:** update-card download and signature-verification states and the CLI console running indicator use a compact Paper/Ink 4x4 dot-matrix loader with distinct download-ripple and verify-pulse frames; idle, hidden, and reduced-motion states drop the ticker and stop all animation frames.
+- **Restrained micro-transitions:** segmented controls and overlay/drawer surfaces use short built-in GPUI transitions that skip animation entirely when Reduce motion is enabled, keeping switches instant and layout stable.
+
+**简体中文**
+
+- **4×4 点阵微加载器与零空闲停帧守卫：** 更新浮卡下载/验签态与 CLI 控制台运行态改用克制的 Paper/Ink 4×4 点阵加载器，分别提供下载波纹与验签脉冲帧；空闲、隐藏或开启减少动效时彻底停止定时器与后台帧。
+- **克制动效抛光：** 分段切换控件与浮层/抽屉进出采用短时内置 GPUI 过渡，开启减少动效时跳过动画并瞬时切换，保持布局稳定与低耗帧。

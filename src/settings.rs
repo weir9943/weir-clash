@@ -14,8 +14,9 @@ use weir_contract::autostart::AutostartMode;
 use weir_contract::{AgentControl, weir_text};
 
 use crate::app::{WeirApp, is_compact};
+use crate::motion_polish::polished_segmented_control;
 use crate::theme::{MONO_FAMILY, Palette, palette};
-use crate::widgets::{caps_label, flat_card, sans_title, segmented_control, status_dot};
+use crate::widgets::{caps_label, flat_card, sans_title, status_dot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TunServiceAction {
@@ -290,13 +291,15 @@ impl WeirApp {
             weir_text!("纸白 · 墨黑", "Paper · Ink").to_string(),
             p,
             compact,
-            segmented_control(
+            polished_segmented_control(
                 "settings-theme",
                 vec![
                     (weir_text!("纸白", "Paper"), false),
                     (weir_text!("墨黑", "Ink"), true),
                 ],
                 self.dark,
+                usize::from(self.dark),
+                self.settings.reduce_motion,
                 p,
                 move |dark, window, cx| {
                     let _ = weak.update(cx, |app, cx| app.set_dark(dark, window, cx));
@@ -318,7 +321,7 @@ impl WeirApp {
             self.autostart_status_text().to_string(),
             p,
             compact,
-            segmented_control(
+            polished_segmented_control(
                 "settings-autostart-mode",
                 vec![
                     (weir_text!("关闭", "Off"), AutostartMode::Off),
@@ -329,6 +332,12 @@ impl WeirApp {
                     ),
                 ],
                 self.settings.autostart_mode,
+                match self.settings.autostart_mode {
+                    AutostartMode::Off => 0,
+                    AutostartMode::User => 1,
+                    AutostartMode::Elevated => 2,
+                },
+                self.settings.reduce_motion,
                 p,
                 move |mode, window, cx| {
                     let _ = weak.update(cx, |app, cx| app.set_autostart_mode(mode, window, cx));
@@ -361,23 +370,30 @@ impl WeirApp {
 
     fn settings_update_row(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.weak_entity();
+        let selected_mode = match self.settings.update_mode.as_str() {
+            "off" => "off",
+            "auto" => "auto",
+            _ => "notify",
+        };
         setting_row(
             weir_text!("自动更新", "Auto update"),
             update_mode_caption().to_string(),
             p,
             compact,
-            segmented_control(
+            polished_segmented_control(
                 "settings-update-mode",
                 vec![
                     (weir_text!("关闭", "Off"), "off"),
                     (weir_text!("提醒后下载", "Notify & download"), "notify"),
                     (weir_text!("自动后台下载", "Auto download"), "auto"),
                 ],
-                match self.settings.update_mode.as_str() {
-                    "off" => "off",
-                    "auto" => "auto",
-                    _ => "notify",
+                selected_mode,
+                match selected_mode {
+                    "off" => 0,
+                    "auto" => 2,
+                    _ => 1,
                 },
+                self.settings.reduce_motion,
                 p,
                 move |mode, _window, cx| {
                     let _ = weak.update(cx, |app, cx| app.set_update_mode(mode, cx));
@@ -1194,7 +1210,7 @@ fn advanced_agent_row(app: &WeirApp, p: Palette, weak_agent: WeakEntity<WeirApp>
                         )),
                 ),
         )
-        .child(segmented_control(
+        .child(polished_segmented_control(
             "advanced-agent-control",
             vec![
                 (weir_text!("关闭", "Off"), AgentControl::Off),
@@ -1202,6 +1218,12 @@ fn advanced_agent_row(app: &WeirApp, p: Palette, weak_agent: WeakEntity<WeirApp>
                 (weir_text!("完全", "Full"), AgentControl::Full),
             ],
             app.settings.agent_control,
+            match app.settings.agent_control {
+                AgentControl::Off => 0,
+                AgentControl::ReadOnly => 1,
+                AgentControl::Full => 2,
+            },
+            app.settings.reduce_motion,
             p,
             move |control, _window, cx| {
                 let _ = weak_agent.update(cx, |app, cx| app.set_agent_control(control, cx));
@@ -1443,6 +1465,8 @@ impl WeirApp {
     pub(crate) fn open_advanced_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_autostart_probe(cx);
         let weak = cx.weak_entity();
+        let motion_seq = self.next_drawer_motion_seq();
+        let reduce_motion = self.settings.reduce_motion;
         window.open_sheet_at(Placement::Right, cx, move |sheet, _, cx| {
             let Some(entity) = weak.upgrade() else {
                 return sheet;
@@ -1491,7 +1515,12 @@ impl WeirApp {
                         app.on_advanced_sheet_closed(cx);
                     });
                 })
-                .child(body)
+                .child(crate::motion_polish::settle_div(
+                    body,
+                    ("weir-drawer-enter", motion_seq),
+                    crate::motion_polish::DRAWER_MS,
+                    reduce_motion,
+                ))
         });
     }
 }

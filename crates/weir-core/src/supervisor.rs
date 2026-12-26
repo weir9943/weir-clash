@@ -7978,4 +7978,145 @@ mod tests {
             "subscription-schedule"
         );
     }
+
+    #[test]
+    fn resume_check_and_due_subscription_refresh_converge_without_deadlock_and_keep_last_good() {
+        use std::io::{Read, Write};
+
+        let home = unique_test_home("resume-sub-refresh-race");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().expect("runtime dirs");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind slow 500 server");
+        let port = listener.local_addr().expect("slow server addr").port();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+
+        let schedules = [
+            (
+                "sub12",
+                12u16,
+                "proxies:\n  - { name: n12, type: trojan, server: a.example.test, port: 443, password: p }\n",
+            ),
+            (
+                "sub24",
+                24u16,
+                "proxies:\n  - { name: n24, type: trojan, server: b.example.test, port: 443, password: p }\n",
+            ),
+            (
+                "sub72",
+                72u16,
+                "proxies:\n  - { name: n72, type: trojan, server: c.example.test, port: 443, password: p }\n",
+            ),
+        ];
+        let entries: Vec<Value> = schedules
+            .iter()
+            .map(|(id, hours, _)| {
+                json!({
+                    "id": id,
+                    "name": id,
+                    "url": format!("http://127.0.0.1:{port}/{id}.yaml"),
+                    "auto_update": true,
+                    "auto_interval_hours": hours,
+                    "last_success_unix": 0
+                })
+            })
+            .collect();
+        fs::create_dir_all(home.join("subscriptions")).expect("create subscription store dir");
+        for (id, _, yaml) in schedules {
+            fs::write(crate::subscription::saved_path(&home, id), yaml).expect("seed last-good");
+        }
+        fs::write(
+            home.join("subscriptions.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "active_id": "sub12",
+                "entries": entries
+            }))
+            .expect("encode store"),
+        )
+        .expect("write store");
+        let profile_last_good = b"resume-last-good-profile";
+        fs::write(&paths.profile_yaml, profile_last_good).expect("seed active profile");
+
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let plan = sup.subscriptions.due_schedule_plan(now);
+        assert_eq!(
+            plan.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["sub12", "sub24", "sub72"]
+        );
+        assert_eq!(
+            plan.iter().map(|(_, hours)| *hours).collect::<Vec<_>>(),
+            vec![12, 24, 72]
+        );
+
+        sup.maybe_auto_refresh_subscription();
+        assert!(
+            sup.subscriptions.is_busy(),
+            "scheduled refresh should be in flight while resume_check runs"
+        );
+        let resume = sup.reconcile_after_resume();
+        assert_eq!(resume["status"], "recovering");
+        assert_eq!(resume["action"], "core_restart_scheduled");
+        assert!(sup.next_core_restart_at.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sup.subscriptions.has_pending() {
+            sup.harvest_subscription();
+            if sup.subscriptions.has_pending() {
+                assert!(
+                    Instant::now() < deadline,
+                    "resume_check and scheduled refresh must converge without deadlock"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(server.join().is_ok(), "local 500 server should finish");
+        assert_eq!(
+            fs::read(&paths.profile_yaml).expect("read active profile"),
+            profile_last_good,
+            "failed scheduled refresh must not overwrite the active last-good profile"
+        );
+        assert_eq!(
+            fs::read(crate::subscription::saved_path(&home, "sub12"))
+                .expect("read saved subscription"),
+            schedules[0].2.as_bytes(),
+            "failed scheduled refresh must keep the saved last-good YAML"
+        );
+        let snapshot = sup.subscriptions.snapshot();
+        assert_eq!(snapshot.active_id, "sub12");
+        assert!(!snapshot.busy);
+        assert!(
+            snapshot.entries[0].last_error.contains("last-good")
+                || snapshot.entries[0]
+                    .last_error
+                    .contains(weir_text!("上一份可用配置", "last-good")),
+            "failure notice must mention last-good retention: {}",
+            snapshot.entries[0].last_error
+        );
+        let stored: Value = serde_json::from_slice(
+            &fs::read(home.join("subscriptions.json")).expect("read persisted store"),
+        )
+        .expect("parse persisted store");
+        assert_eq!(stored["entries"][0]["auto_failures"], 1);
+        assert!(
+            stored["entries"][0]["last_auto_attempt_unix"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
 }

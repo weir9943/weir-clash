@@ -180,7 +180,7 @@ pub struct SubscriptionManager {
     last_notice: String,
     last_notice_error: bool,
     notice_seq: u64,
-    last_auto_sweep: Instant,
+    last_auto_sweep: Option<Instant>,
 }
 
 impl SubscriptionManager {
@@ -197,7 +197,7 @@ impl SubscriptionManager {
             last_notice: String::new(),
             last_notice_error: false,
             notice_seq: 0,
-            last_auto_sweep: Instant::now(),
+            last_auto_sweep: None,
         }
     }
 
@@ -319,10 +319,14 @@ impl SubscriptionManager {
     }
 
     pub fn start_auto_refresh(&mut self, proxy: Option<String>) -> Option<String> {
-        if self.is_busy() || self.last_auto_sweep.elapsed() < Duration::from_secs(60) {
+        if self.is_busy()
+            || self
+                .last_auto_sweep
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(60))
+        {
             return None;
         }
-        self.last_auto_sweep = Instant::now();
+        self.last_auto_sweep = Some(Instant::now());
         let now = now_unix();
         let due = self
             .store
@@ -353,6 +357,9 @@ impl SubscriptionManager {
         let _ = std::thread::Builder::new()
             .name("weir-subscription".into())
             .spawn(move || {
+                #[cfg(test)]
+                let result = fetch_subscription_for_test(&worker_job.url, proxy.as_deref());
+                #[cfg(not(test))]
                 let result = fetch_subscription(&worker_job.url, proxy.as_deref());
                 let _ = tx.send(JobOutcome {
                     job: worker_job,
@@ -376,6 +383,21 @@ impl SubscriptionManager {
 
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn due_schedule_plan(&self, now: u64) -> Vec<(String, u16)> {
+        self.store
+            .entries
+            .iter()
+            .filter(|entry| auto_refresh_due(entry, now))
+            .map(|entry| {
+                (
+                    entry.id.clone(),
+                    effective_auto_interval_hours(entry) as u16,
+                )
+            })
+            .collect()
     }
 
     pub fn pending_id(&self) -> Option<&str> {

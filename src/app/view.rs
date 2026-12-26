@@ -337,6 +337,7 @@ impl Render for WeirApp {
             );
         }
         self.stats_root_renders = self.stats_root_renders.wrapping_add(1);
+        self.sync_dot_matrix_loaders(window, cx);
         if self.console.is_some() {
             return self.render_console(window, cx);
         }
@@ -348,6 +349,12 @@ impl Render for WeirApp {
             .or_else(|| self.render_tun_capsule(compact, cx))
             .or_else(|| self.render_update_capsule(compact, cx));
         let capsule_present = capsule.is_some();
+        if capsule_present && !self.capsule_last_visible {
+            self.capsule_motion_seq = self.capsule_motion_seq.wrapping_add(1);
+        }
+        self.capsule_last_visible = capsule_present;
+        let capsule_sequence = self.capsule_motion_seq;
+        let reduce_motion = self.settings.reduce_motion;
         let float_update_card = self.floating_update_card_allowed(
             capsule_present,
             self.page == Page::Overview,
@@ -400,23 +407,27 @@ impl Render for WeirApp {
             .child(self.render_titlebar(cx))
             .child(content_region)
             .child(self.render_nav(compact, cx))
-            .when_some(capsule, |this, capsule| {
+            .when_some(capsule, move |this, capsule| {
                 let placement = crate::update_ui::bottom_capsule_overlay_placement(compact);
                 debug_assert!(placement.absolute);
                 debug_assert_eq!(placement.flow_height, 0.0);
                 debug_assert!(placement.mouse_passthrough_outside_content);
-                this.child(
-                    h_flex()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(placement.bottom))
-                        .h(px(placement.height))
-                        .w_full()
-                        .justify_center()
-                        .px(px(if compact { 16. } else { 32. }))
-                        .child(capsule),
-                )
+                let overlay = h_flex()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(placement.bottom))
+                    .h(px(placement.height))
+                    .w_full()
+                    .justify_center()
+                    .px(px(if compact { 16. } else { 32. }))
+                    .child(capsule);
+                this.child(crate::motion_polish::settle_div(
+                    overlay,
+                    ("weir-capsule-enter", capsule_sequence),
+                    crate::motion_polish::OVERLAY_MS,
+                    reduce_motion,
+                ))
             })
             .when_some(update_card, |this, card| this.child(card))
             .into_any_element()

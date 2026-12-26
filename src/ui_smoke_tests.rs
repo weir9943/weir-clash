@@ -1478,4 +1478,117 @@ mod tests {
             "console output toolbar must expose copy and anomaly filter controls"
         );
     }
+
+    #[test]
+    fn smoke_25_dot_matrix_loader_modes_reduce_motion_and_idle_guard() {
+        use crate::dot_matrix_loader::{
+            DOT_MATRIX_CELLS, DOT_MATRIX_FRAME_MS, DotMatrixLoader, DotMatrixMode, dot_matrix_frame,
+        };
+        use std::time::{Duration, Instant};
+
+        let ripple = dot_matrix_frame(DotMatrixMode::DownloadRipple, 0);
+        let pulse = dot_matrix_frame(DotMatrixMode::VerifyPulse, 0);
+        assert_eq!(DOT_MATRIX_CELLS, 16);
+        assert_eq!(ripple.cells.len(), 16);
+        assert_eq!(pulse.cells.len(), 16);
+        assert_ne!(
+            ripple, pulse,
+            "download ripple and verify pulse must compute distinct 4x4 frames"
+        );
+        assert_ne!(
+            dot_matrix_frame(DotMatrixMode::DownloadRipple, 1),
+            ripple,
+            "download ripple must advance across frames"
+        );
+        assert_ne!(
+            dot_matrix_frame(DotMatrixMode::VerifyPulse, 1),
+            pulse,
+            "verify pulse must advance across frames"
+        );
+
+        let mut loader = DotMatrixLoader::new();
+        assert!(loader.set_inputs(DotMatrixMode::DownloadRipple, true, true, false));
+        assert!(loader.should_tick());
+        assert_eq!(
+            loader.next_wake(Instant::now()),
+            Some(Duration::from_millis(DOT_MATRIX_FRAME_MS))
+        );
+        assert_ne!(
+            loader.frame_for_elapsed(0),
+            loader.frame_for_elapsed(DOT_MATRIX_FRAME_MS)
+        );
+
+        assert!(loader.set_inputs(DotMatrixMode::DownloadRipple, false, true, false));
+        assert!(!loader.should_tick());
+        assert!(loader.next_wake(Instant::now()).is_none());
+        assert_eq!(
+            loader.frame_for_elapsed(DOT_MATRIX_FRAME_MS * 4),
+            dot_matrix_frame(DotMatrixMode::DownloadRipple, 0),
+            "idle state must freeze without scheduling frames"
+        );
+
+        loader.set_inputs(DotMatrixMode::DownloadRipple, true, false, false);
+        assert!(loader.next_wake(Instant::now()).is_none());
+        loader.set_inputs(DotMatrixMode::DownloadRipple, true, true, true);
+        assert!(!loader.should_tick());
+        assert!(loader.next_wake(Instant::now()).is_none());
+        assert_eq!(
+            loader.frame_for_elapsed(DOT_MATRIX_FRAME_MS * 9),
+            dot_matrix_frame(DotMatrixMode::DownloadRipple, 0),
+            "reduce_motion must render a frozen static frame"
+        );
+
+        loader.set_inputs(DotMatrixMode::VerifyPulse, true, true, false);
+        assert!(loader.should_tick());
+        assert_ne!(
+            loader.frame_for_elapsed(DOT_MATRIX_FRAME_MS),
+            dot_matrix_frame(DotMatrixMode::DownloadRipple, 0),
+            "active verify pulse must resume with its own mode"
+        );
+
+        let source = include_str!("dot_matrix_loader.rs");
+        assert!(source.contains("active && self.visible && !self.reduce_motion"));
+        assert!(source.contains("self.ticker = None"));
+        assert!(source.contains("smol::Timer::after"));
+    }
+
+    #[test]
+    fn smoke_26_motion_polish_reduce_motion_and_source_contract() {
+        use crate::motion_polish::{OVERLAY_MS, SEGMENT_MS, effective_motion_ms, fade_progress};
+
+        assert_eq!(effective_motion_ms(SEGMENT_MS, true), 0);
+        assert_eq!(effective_motion_ms(SEGMENT_MS, false), SEGMENT_MS);
+        assert_eq!(effective_motion_ms(OVERLAY_MS, true), 0);
+        assert_eq!(fade_progress(0.0, true), 1.0);
+        assert!(fade_progress(0.0, false) < 1.0);
+        assert_eq!(fade_progress(1.0, false), 1.0);
+
+        let motion = include_str!("motion_polish.rs");
+        assert!(motion.contains("with_animation"));
+        assert!(motion.contains("effective_motion_ms"));
+        assert!(motion.contains("polished_segmented_control"));
+        assert!(include_str!("overview.rs").contains("polished_segmented_control"));
+        assert!(
+            include_str!("settings.rs")
+                .matches("polished_segmented_control")
+                .count()
+                >= 4,
+            "all settings segmented controls should use the shared micro transition"
+        );
+        assert!(include_str!("update_ui.rs").contains("dot_matrix_update"));
+        assert!(include_str!("console_ui.rs").contains("dot_matrix_console"));
+        assert!(include_str!("app/view.rs").contains("sync_dot_matrix_loaders"));
+    }
+
+    #[test]
+    fn smoke_27_launch_args_enable_maximized_gui_qa_viewport() {
+        let standard = crate::parse_args_from(args(&["--main"]), false);
+        assert!(!standard.maximized);
+        assert!(!standard.compact);
+        let maximized = crate::parse_args_from(args(&["--maximized", "--main"]), false);
+        assert!(maximized.maximized);
+        assert!(!maximized.compact);
+        let wide = crate::parse_args_from(args(&["--wide"]), false);
+        assert!(wide.maximized);
+    }
 }

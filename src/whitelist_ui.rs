@@ -168,6 +168,8 @@ impl WeirApp {
     pub(crate) fn open_whitelist_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_running_apps(cx);
         let weak = cx.weak_entity();
+        let motion_seq = self.next_drawer_motion_seq();
+        let reduce_motion = self.settings.reduce_motion;
         window.open_sheet_at(Placement::Right, cx, move |sheet, _window, cx| {
             let Some(entity) = weak.upgrade() else {
                 return sheet;
@@ -559,15 +561,20 @@ impl WeirApp {
                     24.,
                     p.fg,
                 ))
-                .child(
-                    v_flex()
-                        .id("whitelist-sheet-scroll")
-                        .size_full()
-                        .gap(px(10.))
-                        .pt(px(2.))
-                        .overflow_y_scrollbar()
-                        .child(content),
-                )
+                .child(crate::motion_polish::settle_div(
+                    div().size_full().child(
+                        v_flex()
+                            .id("whitelist-sheet-scroll")
+                            .size_full()
+                            .gap(px(10.))
+                            .pt(px(2.))
+                            .overflow_y_scrollbar()
+                            .child(content),
+                    ),
+                    ("weir-drawer-enter", motion_seq),
+                    crate::motion_polish::DRAWER_MS,
+                    reduce_motion,
+                ))
         });
     }
 }

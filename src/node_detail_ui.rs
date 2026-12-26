@@ -235,6 +235,8 @@ impl WeirApp {
         }
         cx.notify();
 
+        let motion_seq = self.next_drawer_motion_seq();
+        let reduce_motion = self.settings.reduce_motion;
         window.open_sheet_at(Placement::Right, cx, move |sheet, _, cx| {
             let Some(entity) = weak.upgrade() else {
                 return sheet;
@@ -595,7 +597,12 @@ impl WeirApp {
                     let weak = weak_close_inner.clone();
                     let _ = weak.update(cx, |app, cx| app.reset_node_detail(cx));
                 })
-                .child(body)
+                .child(crate::motion_polish::settle_div(
+                    body,
+                    ("weir-drawer-enter", motion_seq),
+                    crate::motion_polish::DRAWER_MS,
+                    reduce_motion,
+                ))
                 .footer(footer)
         });
     }
