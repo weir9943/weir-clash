@@ -46,6 +46,42 @@ impl OpenDebounce {
         self.last_triggered = Some(now);
         true
     }
+
+    fn reset(&mut self) {
+        self.last_triggered = None;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrayOpenAction {
+    Summoned,
+    SpawnUi(std::path::PathBuf),
+    MissingUi,
+}
+
+fn plan_tray_open(summoned: bool, ui: Option<std::path::PathBuf>) -> TrayOpenAction {
+    if summoned {
+        TrayOpenAction::Summoned
+    } else if let Some(ui) = ui {
+        TrayOpenAction::SpawnUi(ui)
+    } else {
+        TrayOpenAction::MissingUi
+    }
+}
+
+fn attempt_tray_open<F>(debounce: &mut OpenDebounce, now: Instant, open: F) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    if !debounce.allow(now) {
+        return false;
+    }
+    if open() {
+        true
+    } else {
+        debounce.reset();
+        false
+    }
 }
 
 struct ResumeDebounce {
@@ -338,13 +374,15 @@ fn run_tray(port: u16, token: String) {
                 | TrayIconEvent::DoubleClick {
                     button: MouseButton::Left,
                     ..
-                } if open_debounce.allow(Instant::now()) => open_weir(),
+                } => {
+                    let _ = attempt_tray_open(&mut open_debounce, Instant::now(), open_weir);
+                }
                 _ => {}
             }
         }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == open_id && open_debounce.allow(Instant::now()) {
-                open_weir();
+            if event.id == open_id {
+                let _ = attempt_tray_open(&mut open_debounce, Instant::now(), open_weir);
             } else if event.id == sysproxy_id {
                 if let Some(status) = fetch_status(port, &token) {
                     let next = !status.system_proxy_owned;
@@ -798,30 +836,63 @@ fn shell_pipe_roundtrip(request: &[u8], wait_ms: u32) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn build_ui_command(ui: &std::path::Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(ui);
+    if let Some(root) = weir_contract::app_root_for(ui) {
+        cmd.current_dir(root);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+    cmd
+}
+
 /// Re-opens the GPUI shell through the single-instance summon pipe so an
-/// unready window can defer display, or spawns a fresh `Weir.exe` when the
-/// pipe endpoint is not running.
-fn open_weir() {
+/// unready window can defer display, or spawns a fresh `Weir.exe` from the
+/// installation root when the pipe endpoint is not running. Returns false when
+/// no UI binary is available or the fallback spawn fails so the debounce can
+/// rearm for the next click.
+fn open_weir() -> bool {
     crate::supervisor::record_trajectory_event("tray_summon", "tray open requested");
     #[cfg(target_os = "windows")]
     {
-        if post_shell_summon_pipe(Duration::from_millis(600)) {
-            return;
-        }
-        use std::os::windows::process::CommandExt;
-        let Some(ui) = weir_contract::resolve_ui_binary() else {
-            log_line("[tray] Weir.exe not found beside the Weir launcher\n");
-            return;
+        let summoned = post_shell_summon_pipe(Duration::from_millis(600));
+        let ui = if summoned {
+            None
+        } else {
+            weir_contract::resolve_ui_binary()
         };
-        let mut cmd = std::process::Command::new(ui);
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        cmd.creation_flags(0x0000_0008 | 0x0000_0200);
-        if let Err(err) = cmd.spawn() {
-            log_line(&format!("[tray] failed to launch UI: {err}\n"));
+        match plan_tray_open(summoned, ui) {
+            TrayOpenAction::Summoned => true,
+            TrayOpenAction::SpawnUi(ui) => {
+                let mut cmd = build_ui_command(&ui);
+                match cmd.spawn() {
+                    Ok(_) => {
+                        crate::supervisor::record_trajectory_event(
+                            "tray_summon",
+                            "tray spawned Weir.exe fallback",
+                        );
+                        true
+                    }
+                    Err(err) => {
+                        log_line(&format!("[tray] failed to launch UI: {err}\n"));
+                        false
+                    }
+                }
+            }
+            TrayOpenAction::MissingUi => {
+                log_line("[tray] Weir.exe not found beside the Weir launcher\n");
+                false
+            }
         }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
 }
 
@@ -977,6 +1048,71 @@ mod tests {
     fn session_end_window_hides_from_main_window_title() {
         assert_ne!(SESSION_END_WINDOW_TITLE, "Weir");
         assert!(SESSION_END_WINDOW_TITLE.starts_with("WeirSessionEndHook"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn tray_open_plan_spawns_install_root_ui_when_pipe_unreachable() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-tray-open-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let install = base.join("Weir Installed App");
+        let bin = install.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ui = install.join("Weir.exe");
+        let cli = bin.join("weir.exe");
+        std::fs::write(&ui, b"stub-ui").unwrap();
+        std::fs::write(&cli, b"stub-cli").unwrap();
+        let resolved = weir_contract::resolve_ui_binary_for(&cli).expect("ui from install root");
+        assert_eq!(resolved, ui);
+        assert_eq!(
+            plan_tray_open(false, Some(resolved.clone())),
+            TrayOpenAction::SpawnUi(resolved.clone())
+        );
+        assert_eq!(
+            plan_tray_open(true, Some(resolved.clone())),
+            TrayOpenAction::Summoned
+        );
+        assert_eq!(plan_tray_open(false, None), TrayOpenAction::MissingUi);
+        let command = build_ui_command(&resolved);
+        assert_eq!(command.get_program(), resolved.as_os_str());
+        assert_eq!(command.get_current_dir(), Some(install.as_path()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tray_open_attempt_rearms_debounce_after_failed_fallback() {
+        let start = Instant::now();
+        let mut debounce = OpenDebounce::new(OPEN_DEBOUNCE_WINDOW);
+        let mut attempts = 0u32;
+        assert!(!attempt_tray_open(&mut debounce, start, || {
+            attempts += 1;
+            false
+        }));
+        assert_eq!(attempts, 1);
+        assert!(attempt_tray_open(
+            &mut debounce,
+            start + Duration::from_millis(50),
+            || {
+                attempts += 1;
+                true
+            }
+        ));
+        assert_eq!(attempts, 2);
+        assert!(!attempt_tray_open(
+            &mut debounce,
+            start + Duration::from_millis(100),
+            || {
+                attempts += 1;
+                true
+            }
+        ));
+        assert_eq!(attempts, 2);
     }
 
     #[test]

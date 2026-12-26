@@ -1367,6 +1367,10 @@ pub fn bundled_service_binary() -> Option<PathBuf> {
     weir_contract::resolve_bin_tool("weir-tun-service.exe")
 }
 
+pub fn bundled_service_binary_for(exe: &Path) -> Option<PathBuf> {
+    sibling_binary_for(exe, "weir-tun-service.exe")
+}
+
 pub fn file_sha256(path: &Path) -> Option<String> {
     sha256_file(path).ok()
 }
@@ -1987,6 +1991,18 @@ fn sibling_binary(name: &str) -> Option<PathBuf> {
     weir_contract::resolve_bin_tool(name)
 }
 
+fn sibling_binary_for(exe: &Path, name: &str) -> Option<PathBuf> {
+    weir_contract::resolve_bin_tool_for(exe, name)
+}
+
+fn install_service_args(core_bin: &Path, anchor: &str) -> String {
+    format!(
+        "--install-service --install-core \"{}\" --sha256 {}",
+        core_bin.display(),
+        anchor
+    )
+}
+
 fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
@@ -2076,11 +2092,7 @@ fn install_or_update(paths: &RuntimePaths, core_bin: &Path) -> Result<String, Tu
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(PINNED_CORE_SHA256);
-    let args = format!(
-        "--install-service --install-core \"{}\" --sha256 {}",
-        core_bin.display(),
-        anchor
-    );
+    let args = install_service_args(core_bin, anchor);
     let result = run_elevated(&installer, &args, Duration::from_secs(180));
     result?;
     // Wait for the service to come up and answer /version.
@@ -2171,8 +2183,8 @@ pub fn wintun_self_check(core_bin: &Path) -> (bool, String) {
             false,
             format!(
                 weir_text!(
-                    "找不到内核文件 {}。请确认 runtime/cores 下的 mihomo.exe 完整后重试。",
-                    "Core file not found {}. Verify mihomo.exe under runtime/cores is intact and retry."
+                    "找不到内核文件 {}。请确认安装目录 bin 或 runtime/cores 下的 mihomo.exe 完整后重试。",
+                    "Core file not found {}. Verify mihomo.exe under the install bin/ or runtime/cores is intact and retry."
                 ),
                 core_bin.display()
             ),
@@ -2480,6 +2492,61 @@ mod tests {
         assert!(normalize_provider_path("/abs/x.yaml").is_none());
         assert!(normalize_provider_path("C:/abs/x.yaml").is_none());
         assert!(normalize_provider_path("./").is_none());
+    }
+
+    #[test]
+    fn non_portable_fixture_resolves_tun_binaries_and_quotes_install_args() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-tun-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let install = base.join("Weir Install Dir");
+        let bin = install.join("bin");
+        let user_runtime = base.join("Weir User Data").join("runtime");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&user_runtime).unwrap();
+        std::fs::write(install.join("Weir.exe"), b"stub-ui").unwrap();
+        for name in [
+            "weir.exe",
+            "mihomo.exe",
+            "weir-tun-service.exe",
+            "weir-tun-service-install.exe",
+            "weir-tun-service-uninstall.exe",
+        ] {
+            std::fs::write(bin.join(name), b"stub").unwrap();
+        }
+        let cli = bin.join("weir.exe");
+        let paths = RuntimePaths::for_executable(&user_runtime, &cli);
+        let core = paths.slot_binary_resolved("slot-a");
+        assert_eq!(core, bin.join("mihomo.exe"));
+        assert_eq!(
+            bundled_service_binary_for(&cli),
+            Some(bin.join("weir-tun-service.exe"))
+        );
+        assert_eq!(
+            sibling_binary_for(&cli, "weir-tun-service-install.exe"),
+            Some(bin.join("weir-tun-service-install.exe"))
+        );
+        let anchor = "a".repeat(64);
+        let args = install_service_args(&core, &anchor);
+        assert_eq!(
+            args,
+            format!(
+                "--install-service --install-core \"{}\" --sha256 {}",
+                core.display(),
+                anchor
+            )
+        );
+        paths.ensure_dirs().unwrap();
+        assert!(
+            !install.join("runtime").exists(),
+            "non-portable runtime state must stay in the user data directory"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

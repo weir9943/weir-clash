@@ -154,9 +154,26 @@ pub fn app_root_for(exe: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Finds a sibling tool following the portable layout: `bin/<name>` from the
-/// root, the current directory when running inside `bin/`, or the flat
-/// development target directory. `WEIR_BIN_DIR` overrides discovery.
+/// Finds a sibling tool following the installed/portable layout rooted at
+/// `exe`: `bin/<name>` from the root, `<name>` from inside `bin/`, or the flat
+/// development target directory. Never returns `exe` itself.
+pub fn resolve_bin_tool_for(exe: &Path, name: &str) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let mut candidates = Vec::with_capacity(3);
+    if is_bin_dir(dir) {
+        candidates.push(dir.join(name));
+    } else {
+        candidates.push(dir.join(BIN_DIR_NAME).join(name));
+        candidates.push(dir.join(name));
+    }
+    let exe_text = exe.to_string_lossy();
+    candidates.into_iter().find(|path| {
+        path.is_file() && !crate::autostart::same_exe_path(&path.to_string_lossy(), &exe_text)
+    })
+}
+
+/// Finds a sibling tool for the current executable. `WEIR_BIN_DIR` overrides
+/// discovery for development/test layouts.
 pub fn resolve_bin_tool(name: &str) -> Option<PathBuf> {
     if let Ok(override_dir) = std::env::var("WEIR_BIN_DIR")
         && !override_dir.trim().is_empty()
@@ -167,40 +184,39 @@ pub fn resolve_bin_tool(name: &str) -> Option<PathBuf> {
         }
     }
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let mut candidates = Vec::with_capacity(3);
-    if is_bin_dir(dir) {
-        candidates.push(dir.join(name));
-    } else {
-        candidates.push(dir.join(BIN_DIR_NAME).join(name));
-        candidates.push(dir.join(name));
-    }
-    candidates.into_iter().find(|path| path.is_file())
+    resolve_bin_tool_for(&exe, name)
 }
 
-/// Resolves the GUI shell binary from an L1 process running in `bin/` (or the
-/// flat development directory).
-pub fn resolve_ui_binary() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+/// Resolves the GUI shell binary relative to `exe`: `<root>/Weir.exe` for a
+/// process running in `<root>/bin/`, or a sibling UI binary for flat layouts.
+/// Never returns `exe` itself, including on case-insensitive Windows paths.
+pub fn resolve_ui_binary_for(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    if is_bin_dir(dir) {
-        if let Some(root) = dir.parent() {
-            for name in [UI_EXE_NAME, LEGACY_UI_EXE_NAME] {
-                let candidate = root.join(name);
-                if candidate.is_file() && candidate != exe {
-                    return Some(candidate);
-                }
-            }
-        }
-        return None;
-    }
+    let search_dir = if is_bin_dir(dir) { dir.parent()? } else { dir };
+    let exe_text = exe.to_string_lossy();
     for name in [UI_EXE_NAME, LEGACY_UI_EXE_NAME] {
-        let candidate = dir.join(name);
-        if candidate.is_file() && candidate != exe {
+        let candidate = search_dir.join(name);
+        if candidate.is_file()
+            && !crate::autostart::same_exe_path(&candidate.to_string_lossy(), &exe_text)
+        {
             return Some(candidate);
         }
     }
     None
+}
+
+/// Resolves the GUI shell binary for the current executable.
+pub fn resolve_ui_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    resolve_ui_binary_for(&exe)
+}
+
+/// Resolves the bundled `bin/mihomo.exe` inside the installation tree rooted
+/// at `exe`. Never derives the install root from the runtime directory or cwd.
+pub fn bundled_core_binary_for(exe: &Path) -> Option<PathBuf> {
+    let root = app_root_for(exe)?;
+    let candidate = root.join(BIN_DIR_NAME).join("mihomo.exe");
+    candidate.is_file().then_some(candidate)
 }
 
 /// True when `root` carries the portable distribution marker.
@@ -208,17 +224,15 @@ pub fn is_portable_root(root: &Path) -> bool {
     root.join(PORTABLE_MARKER).is_file()
 }
 
-fn has_runtime_anchor(root: &Path) -> bool {
-    is_portable_root(root) || root.join(RUNTIME_DIR_NAME).is_dir()
-}
-
-/// Pure resolver used by `resolve_home` and unit tests. A marked portable tree
-/// always resolves to its own sibling `runtime/` and never follows an inherited
-/// environment override or a public user directory.
+/// Pure resolver used by `resolve_home` and unit tests. Only the explicit
+/// portable marker pins runtime to `<root>/runtime`; unmarked installations
+/// honor `WEIR_HOME` first so non-portable installs can keep mutable state in
+/// a separate user-writable runtime directory even when the install root is
+/// read-only or contains an old runtime folder.
 pub fn resolve_home_from(exe: Option<&Path>, env_home: Option<&str>) -> PathBuf {
     let portable = exe
         .and_then(app_root_for)
-        .is_some_and(|root| has_runtime_anchor(&root));
+        .is_some_and(|root| is_portable_root(&root));
     resolve_home_from_parts(exe, env_home, portable)
 }
 
@@ -229,7 +243,7 @@ pub fn resolve_home_from_parts(
 ) -> PathBuf {
     if let Some(exe) = exe
         && let Some(root) = app_root_for(exe)
-        && (portable_marker || has_runtime_anchor(&root))
+        && portable_marker
     {
         return root.join(RUNTIME_DIR_NAME);
     }
@@ -428,6 +442,7 @@ pub fn backup_corrupt_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<Option
 #[derive(Clone, Debug)]
 pub struct RuntimePaths {
     pub home: PathBuf,
+    install_root: Option<PathBuf>,
     pub manifest: PathBuf,
     pub override_json: PathBuf,
     pub override_yaml: PathBuf,
@@ -450,6 +465,17 @@ pub struct RuntimePaths {
 
 impl RuntimePaths {
     pub fn new(home: impl Into<PathBuf>) -> Self {
+        let install_root = std::env::current_exe()
+            .ok()
+            .and_then(|exe| app_root_for(&exe));
+        Self::with_install_root(home, install_root)
+    }
+
+    pub fn for_executable(home: impl Into<PathBuf>, exe: &Path) -> Self {
+        Self::with_install_root(home, app_root_for(exe))
+    }
+
+    pub fn with_install_root(home: impl Into<PathBuf>, install_root: Option<PathBuf>) -> Self {
         let home = home.into();
         let cores = home.join("cores");
         let run = home.join("run");
@@ -475,7 +501,12 @@ impl RuntimePaths {
             supervisor_log: logs.join("supervisor.log"),
             mihomo_log: logs.join("mihomo.log"),
             home,
+            install_root,
         }
+    }
+
+    pub fn install_root(&self) -> Option<&Path> {
+        self.install_root.as_deref()
     }
 
     pub fn slot_dir(&self, slot: &str) -> PathBuf {
@@ -486,7 +517,8 @@ impl RuntimePaths {
         self.cores.join(slot).join("mihomo.exe")
     }
 
-    /// Core bundled under `<root>/bin/mihomo.exe` in the portable layout.
+    /// Core bundled under `<install_root>/bin/mihomo.exe`. The install root is
+    /// captured from the executable layout and never inferred from runtime home.
     pub fn bundled_core_binary(&self) -> Option<PathBuf> {
         if let Ok(dir) = std::env::var("WEIR_BIN_DIR")
             && !dir.trim().is_empty()
@@ -496,8 +528,11 @@ impl RuntimePaths {
                 return Some(candidate);
             }
         }
-        let exe = std::env::current_exe().ok()?;
-        let root = app_root_for(&exe)?;
+        let root = self.install_root.clone().or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| app_root_for(&exe))
+        })?;
         let candidate = root.join(BIN_DIR_NAME).join("mihomo.exe");
         candidate.is_file().then_some(candidate)
     }
@@ -1608,6 +1643,113 @@ mod tests {
         assert_eq!(super::app_root_for(&ui_exe).unwrap(), root.to_path_buf());
     }
 
+    fn non_portable_fixture_base(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "weir-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn non_portable_fixture_child_mode() {
+        if std::env::var_os("WEIR_FIXTURE_CHILD").is_none() {
+            return;
+        }
+        let install = std::path::PathBuf::from(
+            std::env::var_os("WEIR_FIXTURE_INSTALL").expect("fixture install path"),
+        );
+        let runtime = std::path::PathBuf::from(
+            std::env::var_os("WEIR_FIXTURE_RUNTIME").expect("fixture runtime path"),
+        );
+        let exe = std::env::current_exe().expect("current exe");
+        assert_eq!(
+            super::app_root_for(&exe).as_deref(),
+            Some(install.as_path())
+        );
+        assert_eq!(super::resolve_home(), runtime);
+        let ui = super::resolve_ui_binary().expect("ui binary");
+        assert_eq!(ui, install.join("Weir.exe"));
+        let service = super::resolve_bin_tool("weir-tun-service.exe").expect("tun service");
+        assert_eq!(service, install.join("bin").join("weir-tun-service.exe"));
+        let paths = super::RuntimePaths::new(super::resolve_home());
+        let core = paths.bundled_core_binary().expect("bundled core");
+        assert_eq!(core, install.join("bin").join("mihomo.exe"));
+        assert_eq!(paths.slot_binary_resolved("slot-a"), core);
+        paths.ensure_dirs().expect("fixture runtime dirs");
+        std::fs::write(paths.run.join("fixture.txt"), b"ok").expect("state write");
+        let stale = install.join("runtime");
+        if stale.is_dir() {
+            assert!(
+                std::fs::read_dir(&stale)
+                    .expect("stale runtime listing")
+                    .next()
+                    .is_none(),
+                "non-portable runtime must stay outside install_dir/runtime"
+            );
+        }
+    }
+
+    #[test]
+    fn non_portable_install_fixture_uses_user_runtime_and_install_binaries() {
+        let base = non_portable_fixture_base("non-portable-fixture");
+        let install = base.join("Weir Install Dir");
+        let bin = install.join("bin");
+        let user_runtime = base.join("Weir User Data").join("runtime");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(install.join("runtime")).unwrap();
+        std::fs::create_dir_all(&user_runtime).unwrap();
+        std::fs::write(install.join("Weir.exe"), b"stub-ui").unwrap();
+        std::fs::write(bin.join("mihomo.exe"), b"stub-core").unwrap();
+        std::fs::write(bin.join("weir-tun-service.exe"), b"stub-service").unwrap();
+        std::fs::write(bin.join("weir-tun-service-install.exe"), b"stub-installer").unwrap();
+        std::fs::write(
+            bin.join("weir-tun-service-uninstall.exe"),
+            b"stub-uninstaller",
+        )
+        .unwrap();
+        let test_exe = std::env::current_exe().unwrap();
+        std::fs::copy(&test_exe, bin.join("weir.exe")).unwrap();
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let system32 = system_root.join("System32");
+        let cwd = if system32.is_dir() {
+            system32
+        } else {
+            system_root
+        };
+        let output = std::process::Command::new(bin.join("weir.exe"))
+            .arg("non_portable_fixture_child_mode")
+            .arg("--nocapture")
+            .current_dir(&cwd)
+            .env("WEIR_FIXTURE_CHILD", "1")
+            .env("WEIR_FIXTURE_INSTALL", &install)
+            .env("WEIR_FIXTURE_RUNTIME", &user_runtime)
+            .env("WEIR_HOME", &user_runtime)
+            .env_remove("WEIR_BIN_DIR")
+            .output()
+            .expect("spawn fixture child");
+        assert!(
+            output.status.success(),
+            "fixture child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(user_runtime.join("run").join("fixture.txt").is_file());
+        assert_eq!(
+            std::fs::read_dir(install.join("runtime")).unwrap().count(),
+            0,
+            "install_dir/runtime must remain untouched in non-portable mode"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn existing_sibling_runtime_anchors_unmarked_self_managed_folders() {
         let base = std::env::temp_dir().join(format!(
@@ -1631,18 +1773,31 @@ mod tests {
         for exe in [&ui_exe, &cli_exe] {
             assert_eq!(
                 super::resolve_home_from(Some(exe), Some(&other_text)),
-                runtime,
-                "an existing sibling runtime/ must win over inherited overrides without .portable"
+                other_home,
+                "an unmarked non-portable install must honor the explicit user runtime override"
             );
             assert_eq!(
                 super::resolve_home_from_parts(Some(exe), Some(&other_text), false),
-                runtime
+                other_home
+            );
+            assert_eq!(
+                super::resolve_home_from(Some(exe), None),
+                runtime,
+                "without an override an unmarked nested install still uses its sibling runtime/"
             );
         }
         assert_eq!(
             super::resolve_home_from(Some(&ui_exe), None),
             super::resolve_home_from(Some(&cli_exe), None)
         );
+        std::fs::write(root.join(super::PORTABLE_MARKER), "weir-portable-v1").unwrap();
+        for exe in [&ui_exe, &cli_exe] {
+            assert_eq!(
+                super::resolve_home_from(Some(exe), Some(&other_text)),
+                runtime,
+                "only the explicit .portable marker pins runtime beside the executable"
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

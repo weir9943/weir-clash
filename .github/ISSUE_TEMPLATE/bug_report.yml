@@ -1,5 +1,5 @@
-name: Bug report
-description: Provide reproducible details. The feedback assistant in dev builds can prefill this form with the standard version string and a redacted environment summary.
+name: Bug 反馈 / Bug Report
+description: 用大白话描述现象即可；版本号可选，中英文都可以。 / Describe what happened in plain words; version is optional and Chinese or English is fine.
 title: "[Bug] "
 labels:
   - bug
@@ -7,21 +7,22 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Do not upload subscription URLs, node credentials, passwords, controller secrets, or your local username.
-        Dev builds can use the `!` button in the bottom-right corner to generate a redacted diagnostics bundle and prefill this form.
+        **中文** 感谢反馈！请勿粘贴订阅地址、节点密码、令牌或本机用户名。版本号只是可选项，没有也能正常提交和讨论。
+
+        **English** Thanks for reporting! Do not paste subscription URLs, node credentials, tokens, or your local username. The version is optional; you can submit and discuss without it.
   - type: input
     id: weir_version
     attributes:
-      label: Standard version
-      description: Copy it from Settings -> version footer -> About Weir, or let the feedback assistant fill it in.
-      placeholder: Weir 0.3.3-dev-37 (a8782cb218, 2026-12-25) - mihomo Meta v1.19.35 - Windows
+      label: 版本号（可选） / Version (optional)
+      description: 可在 Weir 底部版本栏查看，或打开「设置 → 高级与维护 → 导出脱敏诊断」；示例 0.3.3-dev-40、v0.3.3-dev.3、安装版/便携版。留空或只写安装版/便携版都可以。 / See the version footer in Weir, or open Settings → Advanced & maintenance → Export redacted diagnostics; examples include 0.3.3-dev-40, v0.3.3-dev.3, Installed/Portable. Leaving it blank is fine.
+      placeholder: "例如 / e.g. 0.3.3-dev-40 或 v0.3.3-dev.3（安装版 / 便携版）"
     validations:
-      required: true
+      required: false
   - type: dropdown
     id: category
     attributes:
-      label: Category
-      description: Pick the closest match.
+      label: 分类（可选） / Category (optional)
+      description: 选一个最接近的即可，也可以留空。 / Pick the closest match, or leave it blank.
       options:
         - Interface
         - Cannot connect or drops
@@ -29,31 +30,28 @@ body:
         - Lag or crash
         - Other
     validations:
-      required: true
+      required: false
   - type: textarea
     id: summary
     attributes:
-      label: What went wrong (brief)
-      description: Describe what you saw in one or two sentences. Do not enter placeholders such as "none" or "...".
-      placeholder: "Example: After enabling the virtual adapter, foreign sites keep loading while local sites work."
+      label: 问题现象 / What happened
+      description: 用一两句话说明看到了什么即可，中英文都可以。 / Describe what you saw in one or two sentences; Chinese or English is fine.
+      placeholder: "例如：开启虚拟网卡后，部分网站一直转圈。"
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: What you did (steps to reproduce)
-      description: List what you clicked and what you saw, in order.
-      placeholder: |
-        1. Open Weir and switch to ...
-        2. Click ...
-        3. Wait a few seconds and observe ...
+      label: 复现步骤（可选） / Steps (optional)
+      description: 记得多少写多少，不需要严格的英文排查格式。 / Share as much as you remember; no strict format required.
+      placeholder: "例如：打开 Weir → 开启虚拟网卡 → 等几秒观察"
     validations:
-      required: true
+      required: false
   - type: textarea
     id: environment
     attributes:
-      label: Environment & redaction check
-      description: Filled by the feedback assistant with the standard version, OS/DPI, core version, and redaction state. Confirm it contains no real credentials or username.
-      placeholder: "Version - Weir 0.2.0-dev-0 (...) - OS - Windows / x64 - DPI 150% - Redaction - diagnostics generated"
+      label: 环境信息（可选） / Environment (optional)
+      description: 可留空，或从「设置 → 高级与维护 → 导出脱敏诊断」获取脱敏环境摘要。 / Optional; or use Settings → Advanced & maintenance → Export redacted diagnostics.
+      placeholder: "Windows 版本 / DPI / 安装版或便携版（可留空）"
     validations:
-      required: true
+      required: false

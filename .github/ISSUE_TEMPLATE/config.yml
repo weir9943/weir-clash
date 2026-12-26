@@ -1,8 +1,8 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Report a security vulnerability privately
+  - name: 私下报告安全问题 / Report a security vulnerability privately
     url: https://github.com/weir9943/weir-clash/security/advisories/new
-    about: Do not paste subscription URLs, node credentials, passwords, or local paths in public issues.
-  - name: Read the README first
+    about: 请勿在公开 Issue 粘贴订阅地址、节点凭据、密码或本机路径。 / Do not paste subscription URLs, node credentials, passwords, or local paths in public issues.
+  - name: 先阅读说明 / Read the README first
     url: https://github.com/weir9943/weir-clash#readme
-    about: Build commands, configuration, and verification notes.
+    about: 构建命令、配置方法与验证说明。 / Build commands, configuration, and verification notes.

@@ -777,6 +777,13 @@ mod tests {
             decide_instance_startup(true, false, false, true),
             InstanceStartupDecision::Proceed
         );
+        // After the window closes, the supervisor still owns the control plane
+        // with the same home; a tray-spawned shell must proceed instead of
+        // being treated as a foreign single-instance conflict.
+        assert_eq!(
+            decide_instance_startup(true, false, false, false),
+            InstanceStartupDecision::Proceed
+        );
         assert_eq!(
             decide_instance_startup(false, true, false, false),
             InstanceStartupDecision::BlockedCrossPath

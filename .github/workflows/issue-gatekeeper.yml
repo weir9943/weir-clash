@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Validate issue form and gate non-conforming issues
+      - name: Validate issue form and offer polite guidance
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
@@ -32,7 +32,7 @@ jobs:
             const issue_number = issue.number;
             const evaluation = evaluateIssue(issue, rules);
             const plan = planGate(issue, evaluation, rules);
-            core.info(`gate ok=${evaluation.ok} missing=${evaluation.missing.length}`);
+            core.info(`gate kind=${evaluation.kind} ok=${evaluation.ok} missing=${evaluation.missing.length}`);
 
             if (plan.addLabels.length > 0) {
               await github.rest.issues.addLabels({ owner, repo, issue_number, labels: plan.addLabels });
@@ -52,15 +52,7 @@ jobs:
                 body: plan.comment,
               });
             }
-            if (plan.close) {
-              await github.rest.issues.update({
-                owner,
-                repo,
-                issue_number,
-                state: 'closed',
-                state_reason: plan.closeReason || 'not_planned',
-              });
-            } else if (plan.reopen) {
+            if (plan.reopen) {
               await github.rest.issues.update({
                 owner,
                 repo,

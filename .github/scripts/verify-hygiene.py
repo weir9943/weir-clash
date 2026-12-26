@@ -1024,6 +1024,63 @@ def emit_release_pins_env(root: Path):
     return 0
 
 
+# User-facing bilingual issue forms and the gatekeeper reply strings are
+# explicitly exempt from the pure-English .github scan. Every other file keeps
+# the strict English-only rule.
+BILINGUAL_ISSUE_WHITELIST = {
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/scripts/issue-gatekeeper.js",
+}
+
+
+def check_installer_contract(root: Path):
+    failures = []
+    details = {}
+    build_script = root / "scripts" / "installer" / "build_installers.ps1"
+    template = root / "scripts" / "installer" / "weir-installer.nsi"
+    if not build_script.is_file():
+        failures.append("installer build script is missing")
+        return failures, details
+    if not template.is_file():
+        failures.append("installer template is missing")
+        return failures, details
+    build_text = build_script.read_text(encoding="utf-8", errors="replace")
+    template_text = template.read_text(encoding="utf-8", errors="replace")
+    required = ("Weir.exe", "bin\\weir.exe", "bin\\mihomo.exe", "bin\\weir-tun-service.exe")
+    for rel in required:
+        if f'"{rel}"' not in build_text:
+            failures.append(f"installer required payload list is missing {rel}")
+    if 'File "${STAGE_DIR}\\Weir.exe"' not in template_text:
+        failures.append("installer template does not pack Weir.exe at the install root")
+    if 'SetOutPath "$INSTDIR\\bin"' not in template_text or 'File "${STAGE_DIR}\\bin\\*"' not in template_text:
+        failures.append("installer template does not pack bin payload into $INSTDIR\\bin")
+    if ".portable" in template_text:
+        failures.append("installer template must not install the portable marker")
+    if "MUI_FINISHPAGE_RUN" not in template_text or "MUI_FINISHPAGE_RUN_FUNCTION LaunchWeirDeElevated" not in template_text:
+        failures.append("installer template lacks a de-elevated finish-page launch hook")
+    launcher = re.search(r"Function\s+LaunchWeirDeElevated\b(.*?)FunctionEnd", template_text, re.S)
+    if not launcher:
+        failures.append("installer template is missing LaunchWeirDeElevated")
+    else:
+        body = launcher.group(1)
+        if '"$SYSDIR\\explorer.exe" "$INSTDIR\\Weir.exe"' not in body:
+            failures.append("installer finish-page launch must start $INSTDIR\\Weir.exe through explorer.exe with quoting")
+        if re.search(r"\b(?:ExecShell|runas)\b", body, re.I):
+            failures.append("installer finish-page launch must not use ExecShell or runas")
+    if "WorkingDirectory = $$WorkingDirectory" not in template_text:
+        failures.append("installer shortcut helper must set WorkingDirectory")
+    if 'StrCpy $ShortcutWorkDir "$INSTDIR"' not in template_text:
+        failures.append("installer shortcuts must use $INSTDIR as working directory")
+    if template_text.count("Call CreateShortcutWithWorkDir") < 2:
+        failures.append("installer must create both shortcuts through the working-directory helper")
+    if "WEIR_STR_RUN_WEIR" not in build_text:
+        failures.append("installer build script is missing the bilingual run-now label")
+    details["required_payload"] = list(required)
+    return failures, details
+
+
 def check_source(root: Path):
     failures = []
     details = {}
@@ -1042,6 +1099,8 @@ def check_source(root: Path):
                 continue
             if p.suffix.lower() not in TEXT_SUFFIXES:
                 continue
+            if rel_posix(p, root) in BILINGUAL_ISSUE_WHITELIST:
+                continue
             text = p.read_text(encoding="utf-8")
             for idx, line in enumerate(text.splitlines(), 1):
                 if CJK_RE.search(line):
@@ -1056,6 +1115,7 @@ def check_source(root: Path):
     if cjk_strict:
         failures.append("CJK text in pure-English files")
         details["strict_english_hits"] = format_hits(cjk_strict)
+    details["bilingual_issue_whitelist"] = sorted(BILINGUAL_ISSUE_WHITELIST)
 
     # 2. Comments across first-party and vendored source.
     comment_hits = []
@@ -1167,6 +1227,13 @@ def check_source(root: Path):
     if fingerprint_hits:
         failures.append("local identity/path/test fingerprints in source")
         details["source_fingerprint_samples"] = [list(x) for x in fingerprint_hits[:30]]
+
+    installer_failures, installer_details = check_installer_contract(root)
+    details["installer_contract_ok"] = not installer_failures
+    details["installer_contract"] = installer_details
+    if installer_failures:
+        failures.append("installer static contract failed")
+        details["installer_contract_failures"] = installer_failures
 
     # 5. Release pins must stay aligned with Cargo.toml, tun.rs and both workflows.
     pin_result = check_release_pins(root)

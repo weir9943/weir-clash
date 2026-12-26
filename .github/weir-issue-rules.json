@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "version_regex": "Weir\\s+\\d+\\.\\d+\\.\\d+(?:-dev\\.\\d+)?(?:-dev-\\d+)?\\s+\\([0-9a-f]{10}(?:-dirty)?,\\s*\\d{4}-\\d{2}-\\d{2}\\)",
+  "accepted_version_regex": "(?:^|[^0-9A-Za-z])v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?",
   "summary_min_chars": 6,
   "steps_min_chars": 10,
   "environment_min_chars": 8,
@@ -51,7 +52,8 @@
   },
   "labels": {
     "invalid": "invalid",
-    "needs_info": "needs-info"
+    "needs_info": "needs-info",
+    "triage": "triage"
   },
   "url_max_length": 1800
 }

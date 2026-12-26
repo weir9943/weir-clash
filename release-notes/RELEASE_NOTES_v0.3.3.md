@@ -1,5 +1,17 @@
 # Weir v0.3.3 Release Notes / 发布说明
 
+## Installed Build & TUN Memory / 安装版与 TUN 内存优化
+
+**English**
+
+- **Installed setup and non-portable runtime repair:** the NSIS installers keep the exact root `Weir.exe` + `bin/` layout without shipping the portable marker, set shortcut working directories, launch from the Finish page through the logged-on user shell instead of an elevated token, and resolve TUN core and service binaries from the install root while keeping all runtime state in the user runtime directory even when a stale `runtime/` folder exists beside the installation.
+- **Bounded TUN-hosted core memory:** `weir-tun-service` starts its managed `weir-mihomo.exe` with explicit `GOGC=25` and `GOMEMLIMIT=64MiB` in a cleared minimal child environment, giving TUN traffic and large rule sets more headroom while blocking unrelated host environment variables.
+
+**简体中文**
+
+- **安装版与非便携运行目录修复：** NSIS 安装程序保持根目录 `Weir.exe` 与 `bin/` 的精确布局且不写入便携标记，为快捷方式显式设置工作目录，安装末尾通过当前登录用户桌面外壳降权启动而非继承管理员令牌；非便携模式从安装根目录解析 TUN 内核与服务二进制，即使安装目录残留旧 `runtime/` 也始终把运行状态写入用户数据目录，并修复托盘唤出失败后的防抖重试回退。
+- **TUN 托管内核内存上限：** `weir-tun-service` 在清空并仅保留最小白名单的受控子进程环境中显式注入 `GOGC=25` 与 `GOMEMLIMIT=64MiB`，为全机 TUN 流量与大规则集保留缓冲，同时避免透传宿主机无关环境变量。
+
 ## Whole-Package Atomic Updater & Rollback / 整包原子更新与主动回退
 
 **English**

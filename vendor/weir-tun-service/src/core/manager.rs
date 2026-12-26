@@ -24,6 +24,37 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
+pub(super) const CORE_GOGC: &str = "25";
+pub(super) const CORE_GOMEMLIMIT: &str = "64MiB";
+const CORE_ENV_ALLOWLIST: &[&str] = &["SystemRoot", "WINDIR"];
+
+pub(super) fn core_runtime_env_pairs(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    pipe_sddl: Option<String>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env = Vec::with_capacity(5);
+    for key in CORE_ENV_ALLOWLIST {
+        if let Some(value) = lookup(key).filter(|value| !value.is_empty()) {
+            env.push((std::ffi::OsString::from(key), value));
+        }
+    }
+    env.push((
+        std::ffi::OsString::from("GOGC"),
+        std::ffi::OsString::from(CORE_GOGC),
+    ));
+    env.push((
+        std::ffi::OsString::from("GOMEMLIMIT"),
+        std::ffi::OsString::from(CORE_GOMEMLIMIT),
+    ));
+    if let Some(sddl) = pipe_sddl.filter(|value| !value.is_empty()) {
+        env.push((
+            std::ffi::OsString::from("LISTEN_NAMEDPIPE_SDDL"),
+            std::ffi::OsString::from(sddl),
+        ));
+    }
+    env
+}
+
 pub(super) const CORE_IPC_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const CORE_IPC_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Time the core gets after SIGTERM to shut down before SIGKILL.
@@ -803,13 +834,19 @@ pub async fn run_with_logging(
         let OwnerIdentity::Windows { sid } = owner else {
             return Err(anyhow!("Windows core requires a Windows owner identity"));
         };
-        Command::new(bin_path)
+        let env = core_runtime_env_pairs(
+            |key| std::env::var_os(key),
+            Some(windows_owner_pipe_sddl(sid)),
+        );
+        let mut command = Command::new(bin_path);
+        command
             .kill_on_drop(true)
             .args(args)
-            .env("LISTEN_NAMEDPIPE_SDDL", windows_owner_pipe_sddl(sid))
+            .env_clear()
+            .envs(env)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?
+            .stderr(Stdio::piped());
+        command.spawn()?
     };
 
     #[cfg(unix)]
@@ -1208,6 +1245,61 @@ fn windows_owner_pipe_sddl(sid: &str) -> String {
 
 pub static CORE_MANAGER: Lazy<Arc<Mutex<CoreManager>>> =
     Lazy::new(|| Arc::new(Mutex::new(CoreManager::new())));
+
+#[cfg(test)]
+mod core_env_tests {
+    use super::{CORE_GOGC, CORE_GOMEMLIMIT, core_runtime_env_pairs};
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    #[test]
+    fn managed_core_env_injects_go_limits_and_blocks_host_variables() {
+        let host = HashMap::from([
+            ("SystemRoot".to_string(), OsString::from(r"C:\Windows")),
+            ("WINDIR".to_string(), OsString::from(r"C:\Windows")),
+            ("PATH".to_string(), OsString::from(r"C:\leak\bin")),
+            ("GOGC".to_string(), OsString::from("100")),
+            ("GOMEMLIMIT".to_string(), OsString::from("1GiB")),
+            (
+                "HTTP_PROXY".to_string(),
+                OsString::from("http://leak.invalid"),
+            ),
+            ("LOCALAPPDATA".to_string(), OsString::from(r"C:\leak\local")),
+            ("WEIR_TEST_SECRET".to_string(), OsString::from("topsecret")),
+        ]);
+        let sddl = "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)";
+        let env = core_runtime_env_pairs(|key| host.get(key).cloned(), Some(sddl.to_string()));
+        let pairs: HashMap<String, String> = env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(pairs.get("GOGC").map(String::as_str), Some(CORE_GOGC));
+        assert_eq!(
+            pairs.get("GOMEMLIMIT").map(String::as_str),
+            Some(CORE_GOMEMLIMIT)
+        );
+        assert_eq!(CORE_GOGC, "25");
+        assert_eq!(CORE_GOMEMLIMIT, "64MiB");
+        assert_eq!(
+            pairs.get("LISTEN_NAMEDPIPE_SDDL").map(String::as_str),
+            Some(sddl)
+        );
+        assert_eq!(
+            pairs.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(pairs.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
+        for blocked in ["PATH", "HTTP_PROXY", "LOCALAPPDATA", "WEIR_TEST_SECRET"] {
+            assert!(!pairs.contains_key(blocked), "leaked host env: {blocked}");
+        }
+        assert_eq!(pairs.len(), 5, "only the controlled allowlist may pass");
+    }
+}
 
 #[cfg(all(test, unix))]
 mod tests {

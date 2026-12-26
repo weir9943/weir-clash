@@ -67,6 +67,9 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Weir contributors"
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom OptionsPageCreate OptionsPageLeave
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_TEXT "${WEIR_STR_RUN_WEIR}"
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchWeirDeElevated
 !insertmacro MUI_PAGE_FINISH
 
 UninstPage custom un.OptionsPageCreate un.OptionsPageLeave
@@ -108,6 +111,10 @@ Var HashTarget
 Var MarkerPath
 Var RollbackDir
 Var RollbackHash
+Var ShortcutLink
+Var ShortcutTarget
+Var ShortcutWorkDir
+Var ShortcutIcon
 
 !macro CheckRunningProcess IMAGE RESULT
   nsExec::ExecToStack '"$SYSDIR\cmd.exe" /C "$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${IMAGE}" /NH | "$SYSDIR\find.exe" /I "${IMAGE}" >NUL'
@@ -503,6 +510,40 @@ Function un.OptionsPageLeave
   ${EndIf}
 FunctionEnd
 
+; Launches through explorer.exe so an elevated installer delegates to the
+; logged-on user's medium-integrity shell instead of creating an elevated
+; UI/tray pair with isolated named-pipe ACLs.
+Function LaunchWeirDeElevated
+  ${If} ${FileExists} "$INSTDIR\Weir.exe"
+    ${If} ${FileExists} "$ShortcutStartMenuDir\Weir.lnk"
+      Exec '"$SYSDIR\explorer.exe" "$ShortcutStartMenuDir\Weir.lnk"'
+    ${Else}
+      Exec '"$SYSDIR\explorer.exe" "$INSTDIR\Weir.exe"'
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function CreateShortcutWithWorkDir
+  ClearErrors
+  FileOpen $ScriptHandle "$PLUGINSDIR\weir-shortcut.ps1" w
+  ${If} ${Errors}
+    Return
+  ${EndIf}
+  FileWrite $ScriptHandle "param([string]$$LinkPath, [string]$$TargetPath, [string]$$WorkingDirectory, [string]$$IconPath)$\r$\n"
+  FileWrite $ScriptHandle "$$ErrorActionPreference = 'Stop'$\r$\n"
+  FileWrite $ScriptHandle "$$shell = New-Object -ComObject WScript.Shell$\r$\n"
+  FileWrite $ScriptHandle "$$link = $$shell.CreateShortcut($$LinkPath)$\r$\n"
+  FileWrite $ScriptHandle "$$link.TargetPath = $$TargetPath$\r$\n"
+  FileWrite $ScriptHandle "$$link.WorkingDirectory = $$WorkingDirectory$\r$\n"
+  FileWrite $ScriptHandle "$$link.IconLocation = ($$IconPath + ',0')$\r$\n"
+  FileWrite $ScriptHandle "$$link.Description = 'Weir'$\r$\n"
+  FileWrite $ScriptHandle "$$link.Save()$\r$\n"
+  FileClose $ScriptHandle
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\weir-shortcut.ps1" "$ShortcutLink" "$ShortcutTarget" "$ShortcutWorkDir" "$ShortcutIcon"'
+  Pop $ProcRc
+  Pop $ProcOut
+FunctionEnd
+
 Section "Install"
   SetShellVarContext current
   Call CloseWeirProcesses
@@ -643,11 +684,19 @@ Section "Install"
   WriteRegStr HKCU "$InstallStateKey" "InstallDir" "$INSTDIR"
 
   CreateDirectory "$ShortcutStartMenuDir"
-  CreateShortcut "$ShortcutStartMenuDir\Weir.lnk" "$INSTDIR\Weir.exe" "" "$INSTDIR\Weir.exe" 0
+  StrCpy $ShortcutLink "$ShortcutStartMenuDir\Weir.lnk"
+  StrCpy $ShortcutTarget "$INSTDIR\Weir.exe"
+  StrCpy $ShortcutWorkDir "$INSTDIR"
+  StrCpy $ShortcutIcon "$INSTDIR\Weir.exe"
+  Call CreateShortcutWithWorkDir
   WriteRegDWORD HKCU "$UninstallRegKey" "StartMenuShortcut" 1
   ${If} $CreateDesktopShortcut == "1"
     CreateDirectory "$ShortcutDesktopDir"
-    CreateShortcut "$ShortcutDesktopDir\Weir.lnk" "$INSTDIR\Weir.exe" "" "$INSTDIR\Weir.exe" 0
+    StrCpy $ShortcutLink "$ShortcutDesktopDir\Weir.lnk"
+    StrCpy $ShortcutTarget "$INSTDIR\Weir.exe"
+    StrCpy $ShortcutWorkDir "$INSTDIR"
+    StrCpy $ShortcutIcon "$INSTDIR\Weir.exe"
+    Call CreateShortcutWithWorkDir
     WriteRegDWORD HKCU "$UninstallRegKey" "DesktopShortcut" 1
   ${Else}
     ${If} $PrevDesktopShortcut == "1"

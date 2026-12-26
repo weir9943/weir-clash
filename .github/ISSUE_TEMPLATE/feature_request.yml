@@ -1,0 +1,20 @@
+name: 功能建议与体验反馈 / Feature Request & Feedback
+description: 只需写下希望解决的痛点或期待效果；不需要版本号或系统环境。 / Just describe the pain point or outcome you want; no version or system details needed.
+title: "[Feature] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **中文** 欢迎直接写下你的想法，中英文都可以。无需填写版本号、系统环境或英文排查格式。
+
+        **English** Share your idea in Chinese or English. No version string, system details, or English template format is required.
+  - type: textarea
+    id: idea
+    attributes:
+      label: 希望解决什么痛点 / 期待效果
+      description: 用大白话写清楚想解决什么问题、希望达到什么效果即可。 / Describe the pain point and the outcome you expect in plain words.
+      placeholder: "例如：希望节点列表支持按延迟排序，找低延迟节点更方便。"
+    validations:
+      required: true
