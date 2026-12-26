@@ -2154,17 +2154,58 @@ impl Supervisor {
                 let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
                     return RpcResponse::err(id, "BAD_PARAM", "id is required");
                 };
-                let auto = req
+                let result = match req
                     .params
-                    .get("auto_update")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                match self.subscriptions.set_auto(entry_id, auto) {
+                    .get("auto_interval_hours")
+                    .and_then(Value::as_u64)
+                {
+                    Some(hours) => match u16::try_from(hours) {
+                        Ok(hours) => self.subscriptions.set_auto_schedule(entry_id, hours),
+                        Err(_) => Err(weir_text!(
+                            "自动更新周期仅支持关闭、12、24 或 72 小时",
+                            "Auto-update interval must be off, 12, 24 or 72 hours"
+                        )
+                        .to_string()),
+                    },
+                    None => {
+                        let auto = req
+                            .params
+                            .get("auto_update")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        self.subscriptions.set_auto(entry_id, auto)
+                    }
+                };
+                match result {
                     Ok(()) => {
                         self.bump_revision();
                         RpcResponse::ok(id, self.snapshot_value())
                     }
                     Err(err) => RpcResponse::err(id, "NOT_FOUND", sanitize_text(&err)),
+                }
+            }
+            "subscription_edit" => {
+                let Some(entry_id) = req.params.get("id").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "BAD_PARAM", "id is required");
+                };
+                if self.subscriptions.is_busy() {
+                    return RpcResponse::err(
+                        id,
+                        "SUBSCRIPTION_BUSY",
+                        "another subscription task is running",
+                    );
+                }
+                let remark = req.params.get("remark").and_then(Value::as_str);
+                let url = req.params.get("url").and_then(Value::as_str);
+                match self.subscriptions.update_entry(entry_id, remark, url) {
+                    Ok(url_changed) => {
+                        self.bump_revision();
+                        self.log(format!(
+                            "subscription edited id={entry_id} url_changed={url_changed}"
+                        ));
+                        RpcResponse::ok(id, self.snapshot_value())
+                    }
+                    Err(err) => RpcResponse::err(id, "BAD_PARAM", sanitize_text(&err)),
                 }
             }
             "subscription_clear_notice" => {
@@ -5980,6 +6021,8 @@ fn audit_subject(op: &str, params: &Value) -> String {
         }
         "diagnostics_export" => "diagnostics".to_string(),
         "subscription_add" => "[redacted-url]".to_string(),
+        "subscription_edit" => "[redacted-url]".to_string(),
+        "subscription_set_auto" => "subscription-schedule".to_string(),
         "node_detail" => "node-detail".to_string(),
         "uwp_exempt" => params
             .get("target")
@@ -7913,5 +7956,26 @@ mod tests {
         assert_eq!(err.code, "TUN_STAGE_FAILED");
         assert_eq!(sup.tun_last_error, "simulated TUN staged reload failure");
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn audit_subject_redacts_subscription_edit_url_and_schedule_metadata() {
+        let subject = audit_subject(
+            "subscription_edit",
+            &json!({
+                "id": "sub",
+                "remark": "primary",
+                "url": "https://sub.example.test/api?token=must-not-leak"
+            }),
+        );
+        assert_eq!(subject, "[redacted-url]");
+        assert!(!subject.contains("must-not-leak"));
+        assert_eq!(
+            audit_subject(
+                "subscription_set_auto",
+                &json!({"id": "sub", "auto_interval_hours": 12})
+            ),
+            "subscription-schedule"
+        );
     }
 }

@@ -25,7 +25,7 @@ use crate::mock::{
 };
 use crate::os_integration::RunningApp;
 use crate::prefs::StoredPrefs;
-use crate::proxies::{ProxiesDelegate, region_breakdown};
+use crate::proxies::{NodeSort, ProxiesDelegate, region_breakdown};
 use crate::radial::RadialEntity;
 use crate::theme::{SANS_FAMILY, SERIF_FAMILY, TITLEBAR_H, palette};
 use crate::traffic::ConnectionsDelegate;
@@ -353,6 +353,7 @@ pub struct WeirApp {
     pub(crate) test_start_tick: u64,
     pub(crate) test_nonce: u32,
     pub(crate) proxy_region: Option<&'static str>,
+    pub(crate) proxy_sort: NodeSort,
     pub(crate) settings: SettingsState,
     pub(crate) proxies_list: Entity<ListState<ProxiesDelegate>>,
     pub(crate) proxies_search: Entity<InputState>,
@@ -393,6 +394,9 @@ pub struct WeirApp {
     pub(crate) feedback_status: Option<String>,
     pub(crate) onboarding_url_input: Entity<InputState>,
     pub(crate) subscription_url_input: Entity<InputState>,
+    pub(crate) subscription_edit_id: Option<String>,
+    pub(crate) subscription_edit_remark_input: Entity<InputState>,
+    pub(crate) subscription_edit_url_input: Entity<InputState>,
     pub(crate) subscription_sheet_open: bool,
     pub(crate) mixed_port_input: Entity<InputState>,
     pub(crate) whitelist_path_input: Entity<InputState>,
@@ -628,6 +632,16 @@ impl WeirApp {
                 "Paste subscription URL or node URI…"
             ))
         });
+        let subscription_edit_remark_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(weir_text!("订阅备注名称…", "Subscription remark…"))
+        });
+        let subscription_edit_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(weir_text!(
+                "输入新的订阅链接（留空则保持不变）…",
+                "Enter a new subscription URL (leave blank to keep current)…"
+            ))
+        });
         let whitelist_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(weir_text!(
                 "输入应用名、.exe 或目录路径…",
@@ -842,6 +856,7 @@ impl WeirApp {
             test_start_tick: 0,
             test_nonce: 0,
             proxy_region: None,
+            proxy_sort: NodeSort::Default,
             settings,
             proxies_list,
             proxies_search,
@@ -886,6 +901,9 @@ impl WeirApp {
             feedback_status: None,
             onboarding_url_input,
             subscription_url_input,
+            subscription_edit_id: None,
+            subscription_edit_remark_input,
+            subscription_edit_url_input,
             subscription_sheet_open: false,
             mixed_port_input,
             whitelist_path_input,
@@ -1691,6 +1709,16 @@ impl WeirApp {
                 }
             }
             "subscription_clear_notice" => {}
+            "subscription_edit" | "subscription_set_auto" => {
+                if ok {
+                    self.tun_error = None;
+                    self.tun_notice = None;
+                } else {
+                    self.tun_notice = None;
+                    self.tun_error = Some(message);
+                }
+                cx.notify();
+            }
             "set_preferred_mixed_port" => {
                 if ok {
                     self.tun_error = None;
@@ -2066,6 +2094,7 @@ impl WeirApp {
                     node.testing = false;
                 }
             }
+            delegate.apply_filter();
             cx.notify();
         });
     }
@@ -2146,6 +2175,7 @@ impl WeirApp {
                         node.latency = value.filter(|ms| *ms > 0);
                     }
                 }
+                delegate.apply_filter();
                 cx.notify();
             });
         }
@@ -2340,9 +2370,11 @@ impl WeirApp {
             self.proxy_region = None;
         }
         let region = self.proxy_region;
+        let sort = self.proxy_sort;
         self.proxies_list.update(cx, |list, cx| {
             let delegate = list.delegate_mut();
             delegate.region = region;
+            delegate.sort = sort;
             delegate.set_nodes(nodes, active);
             cx.notify();
         });
@@ -2432,6 +2464,7 @@ impl WeirApp {
                 let delegate = list.delegate_mut();
                 delegate.jitter = jitter;
                 delegate.test_shift = shift;
+                delegate.apply_filter();
                 cx.notify();
             });
         }

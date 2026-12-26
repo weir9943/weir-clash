@@ -13,7 +13,7 @@ use gpui_kit::*;
 use crate::app::{WeirApp, is_compact};
 use crate::bridge::BridgeCommand;
 use crate::mock::NodeInfo;
-use crate::theme::{MONO_FAMILY, palette, tnum};
+use crate::theme::{MONO_FAMILY, Palette, palette, tnum};
 use crate::widgets::{
     latency_color, latency_text, region_badge, region_display, sans_title, search_input, status_dot,
 };
@@ -56,6 +56,24 @@ fn node_subtext(node: &NodeInfo) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NodeSort {
+    #[default]
+    Default,
+    Latency,
+}
+
+pub(crate) fn node_latency_sort_ms(node: &NodeInfo, jitter: i32, test_shift: i32) -> Option<u16> {
+    if is_informational_node(&node.name) {
+        return None;
+    }
+    let (latency, tested) = node.latency_state(jitter, test_shift);
+    if !tested {
+        return None;
+    }
+    latency.filter(|ms| *ms > 0)
+}
+
 /// Visible node ids for the current region/query filter. Informational rows
 /// always sink below real nodes while keeping their relative order.
 fn node_search_key(node: &NodeInfo) -> String {
@@ -71,9 +89,12 @@ fn filtered_node_ids_impl(
     search_keys: Option<&[String]>,
     region: Option<&'static str>,
     query: &str,
+    sort: NodeSort,
+    jitter: i32,
+    test_shift: i32,
 ) -> Vec<usize> {
     let query = query.trim().to_lowercase();
-    let mut entries: Vec<(bool, usize, usize)> = Vec::with_capacity(nodes.len());
+    let mut entries: Vec<(bool, Option<u16>, usize, usize)> = Vec::with_capacity(nodes.len());
     for (pos, node) in nodes.iter().enumerate() {
         if let Some(wanted) = region
             && normalize_region(&node.region) != wanted
@@ -95,10 +116,27 @@ fn filtered_node_ids_impl(
                 continue;
             }
         }
-        entries.push((is_informational_node(&node.name), pos, node.id));
+        entries.push((
+            is_informational_node(&node.name),
+            node_latency_sort_ms(node, jitter, test_shift),
+            pos,
+            node.id,
+        ));
     }
-    entries.sort_by_key(|(is_info, pos, _)| (*is_info, *pos));
-    entries.into_iter().map(|(_, _, id)| id).collect()
+    match sort {
+        NodeSort::Default => entries.sort_by_key(|(is_info, _, pos, _)| (*is_info, *pos)),
+        NodeSort::Latency => entries.sort_by_key(|(is_info, latency, pos, _)| {
+            let bucket = if *is_info {
+                2u8
+            } else if latency.is_some() {
+                0u8
+            } else {
+                1u8
+            };
+            (bucket, latency.unwrap_or(u16::MAX), *pos)
+        }),
+    }
+    entries.into_iter().map(|(_, _, _, id)| id).collect()
 }
 
 #[cfg(test)]
@@ -107,7 +145,17 @@ pub(crate) fn filtered_node_ids(
     region: Option<&'static str>,
     query: &str,
 ) -> Vec<usize> {
-    filtered_node_ids_impl(nodes, None, region, query)
+    filtered_node_ids_impl(nodes, None, region, query, NodeSort::Default, 0, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn filtered_node_ids_sorted(
+    nodes: &[NodeInfo],
+    region: Option<&'static str>,
+    query: &str,
+    sort: NodeSort,
+) -> Vec<usize> {
+    filtered_node_ids_impl(nodes, None, region, query, sort, 0, 0)
 }
 
 pub struct ProxiesDelegate {
@@ -118,6 +166,7 @@ pub struct ProxiesDelegate {
     pub(crate) active_node_id: usize,
     pub(crate) region: Option<&'static str>,
     pub(crate) query: String,
+    pub(crate) sort: NodeSort,
     pub(crate) jitter: i32,
     pub(crate) test_shift: i32,
     selected_ix: Option<IndexPath>,
@@ -138,6 +187,7 @@ impl ProxiesDelegate {
             active_node_id,
             region: None,
             query: String::new(),
+            sort: NodeSort::Default,
             jitter: 0,
             test_shift: 0,
             selected_ix: None,
@@ -169,6 +219,9 @@ impl ProxiesDelegate {
             Some(&self.search_keys),
             self.region,
             &self.query,
+            self.sort,
+            self.jitter,
+            self.test_shift,
         );
     }
 
@@ -391,6 +444,63 @@ impl ListDelegate for ProxiesDelegate {
     }
 }
 
+fn proxy_sort_control(current: NodeSort, p: Palette, weak: &WeakEntity<WeirApp>) -> AnyElement {
+    let options = [
+        (
+            NodeSort::Default,
+            "node-sort-default",
+            weir_text!("默认", "Default"),
+            weir_text!("默认排序", "Default order"),
+        ),
+        (
+            NodeSort::Latency,
+            "node-sort-latency",
+            weir_text!("按延迟", "Latency"),
+            weir_text!("按延迟排序", "Sort by latency"),
+        ),
+    ];
+    h_flex()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.bg)
+        .children(options.into_iter().map(|(sort, id, label, aria)| {
+            let selected = current == sort;
+            let weak = weak.clone();
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(aria)
+                .cursor_pointer()
+                .h(px(26.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .text_size(px(11.5))
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .when(selected, |this| this.bg(p.selected).text_color(p.fg))
+                .when(!selected, |this| {
+                    this.text_color(p.muted)
+                        .hover(move |style| style.bg(p.hover).text_color(p.fg))
+                })
+                .on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.set_proxy_sort(sort, window, cx);
+                    });
+                })
+                .child(label)
+        }))
+        .into_any_element()
+}
+
 impl WeirApp {
     pub(crate) fn sync_proxy_list_selection(
         &mut self,
@@ -403,6 +513,26 @@ impl WeirApp {
             list.set_selected_index(ix, window, cx);
             cx.notify();
         });
+    }
+
+    pub(crate) fn set_proxy_sort(
+        &mut self,
+        sort: NodeSort,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.proxy_sort == sort {
+            return;
+        }
+        self.proxy_sort = sort;
+        self.proxies_list.update(cx, |list, cx| {
+            let delegate = list.delegate_mut();
+            delegate.sort = sort;
+            delegate.apply_filter();
+            cx.notify();
+        });
+        self.sync_proxy_list_selection(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn set_proxy_region(
@@ -471,7 +601,9 @@ impl WeirApp {
             return;
         }
         self.proxies_list.update(cx, |list, cx| {
-            list.delegate_mut().test_shift = 0;
+            let delegate = list.delegate_mut();
+            delegate.test_shift = 0;
+            delegate.apply_filter();
             cx.notify();
         });
         cx.notify();
@@ -485,7 +617,9 @@ impl WeirApp {
                 app.testing_all = false;
                 app.test_nonce = app.test_nonce.wrapping_add(1);
                 app.proxies_list.update(cx, |list, cx| {
-                    list.delegate_mut().test_shift = app.test_shift();
+                    let delegate = list.delegate_mut();
+                    delegate.test_shift = app.test_shift();
+                    delegate.apply_filter();
                     cx.notify();
                 });
                 cx.notify();
@@ -670,6 +804,7 @@ impl WeirApp {
             })
             .loading(self.testing_all)
             .on_click(cx.listener(|this, _, window, cx| this.test_all_nodes(window, cx)));
+        let sort_control = || proxy_sort_control(self.proxy_sort, p, &weak);
         let toolbar: AnyElement = if compact {
             v_flex()
                 .w_full()
@@ -694,6 +829,7 @@ impl WeirApp {
                                 .min_w_0()
                                 .child(search_input(&self.proxies_search, p).w_full()),
                         )
+                        .child(sort_control())
                         .child(test_button),
                 )
                 .into_any_element()
@@ -712,6 +848,7 @@ impl WeirApp {
                         .flex_wrap()
                         .children(tabs),
                 )
+                .child(sort_control())
                 .child(search_input(&self.proxies_search, p).w(px(190.)))
                 .child(test_button)
                 .into_any_element()
@@ -801,7 +938,7 @@ impl WeirApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{filtered_node_ids, node_subtext, region_breakdown};
+    use super::{NodeSort, filtered_node_ids, node_subtext, region_breakdown};
     use crate::mock::NodeInfo;
     use weir_contract::{OTHER_REGION, weir_text};
 
@@ -841,7 +978,15 @@ mod tests {
             (None, "missing"),
         ] {
             assert_eq!(
-                super::filtered_node_ids_impl(&nodes, Some(&keys), region, query),
+                super::filtered_node_ids_impl(
+                    &nodes,
+                    Some(&keys),
+                    region,
+                    query,
+                    NodeSort::Default,
+                    0,
+                    0
+                ),
                 filtered_node_ids(&nodes, region, query),
                 "cached filter diverged for region={region:?} query={query:?}"
             );
@@ -882,5 +1027,54 @@ mod tests {
         assert_eq!(filtered, vec![1]);
         let info_only = filtered_node_ids(&nodes, None, "流量");
         assert_eq!(info_only, vec![2, 4]);
+    }
+
+    fn node_with_latency(
+        id: usize,
+        name: &str,
+        region: &str,
+        tested: bool,
+        latency: Option<u16>,
+    ) -> NodeInfo {
+        let mut item = node(id, name, region);
+        item.tested = tested;
+        item.latency = latency;
+        item
+    }
+
+    #[test]
+    fn latency_sort_orders_tested_ascending_and_sinks_untested_timeout_failed() {
+        use super::filtered_node_ids_sorted;
+
+        let nodes = vec![
+            node_with_latency(0, "慢速 HK", "HK", true, Some(180)),
+            node_with_latency(1, "快速 HK", "HK", true, Some(42)),
+            node_with_latency(2, "未测 HK", "HK", false, None),
+            node_with_latency(3, "超时 HK", "HK", true, None),
+            node_with_latency(4, "中速 JP", "JP", true, Some(88)),
+            node_with_latency(5, "快速 JP", "JP", true, Some(65)),
+            node(6, "官网：任意.快车.com", OTHER_REGION),
+        ];
+        assert_eq!(
+            filtered_node_ids_sorted(&nodes, None, "", NodeSort::Default),
+            vec![0, 1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            filtered_node_ids_sorted(&nodes, None, "", NodeSort::Latency),
+            vec![1, 5, 4, 0, 2, 3, 6],
+            "tested nodes sort by latency ascending; untested, timeout and info rows sink stably"
+        );
+        assert_eq!(
+            filtered_node_ids_sorted(&nodes, Some("HK"), "", NodeSort::Latency),
+            vec![1, 0, 2, 3]
+        );
+        assert_eq!(
+            filtered_node_ids_sorted(&nodes, Some("JP"), "快速", NodeSort::Latency),
+            vec![5]
+        );
+        assert_eq!(
+            filtered_node_ids_sorted(&nodes, Some("HK"), "超时", NodeSort::Latency),
+            vec![3]
+        );
     }
 }

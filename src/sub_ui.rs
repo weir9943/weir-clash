@@ -8,7 +8,6 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState},
     scroll::ScrollableElement as _,
-    switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -138,6 +137,16 @@ pub(crate) fn format_bytes(value: u64) -> String {
         format!("{} {}", value, UNITS[unit])
     } else {
         format!("{:.1} {}", scaled, UNITS[unit])
+    }
+}
+
+pub(crate) fn subscription_schedule_hours(entry: &SubscriptionEntry) -> u16 {
+    if !entry.auto_update {
+        return 0;
+    }
+    match entry.auto_interval_hours {
+        12 | 24 | 72 => entry.auto_interval_hours,
+        _ => 24,
     }
 }
 
@@ -325,9 +334,72 @@ impl WeirApp {
         cx.notify();
     }
 
-    pub(crate) fn set_subscription_auto(&mut self, id: String, auto: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_subscription_schedule(
+        &mut self,
+        id: String,
+        hours: u16,
+        cx: &mut Context<Self>,
+    ) {
+        self.tun_error = None;
         self.bridge
-            .send(BridgeCommand::SubscriptionSetAuto { id, auto });
+            .send(BridgeCommand::SubscriptionSetSchedule { id, hours });
+        cx.notify();
+    }
+
+    pub(crate) fn begin_subscription_edit(
+        &mut self,
+        id: String,
+        remark: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.subscription_edit_id = Some(id);
+        self.subscription_edit_remark_input
+            .update(cx, |input, cx| input.set_value(remark, window, cx));
+        self.subscription_edit_url_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_subscription_edit(&mut self, cx: &mut Context<Self>) {
+        self.subscription_edit_id = None;
+        cx.notify();
+    }
+
+    pub(crate) fn save_subscription_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.subscription_edit_id.take() else {
+            return;
+        };
+        let remark = self
+            .subscription_edit_remark_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let url_raw = self
+            .subscription_edit_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let url = if url_raw.is_empty() {
+            None
+        } else {
+            Some(url_raw)
+        };
+        self.tun_error = None;
+        self.tun_notice = Some(
+            weir_text!(
+                "正在保存订阅备注与链接…",
+                "Saving subscription remark and URL…"
+            )
+            .to_string(),
+        );
+        self.bridge.send(BridgeCommand::SubscriptionEdit {
+            id,
+            remark: Some(remark),
+            url,
+        });
         cx.notify();
     }
 
@@ -503,6 +575,7 @@ impl WeirApp {
         if !self.subscription_sheet_open {
             return;
         }
+        self.subscription_edit_id = None;
         self.subscription_sheet_open = false;
         self.tun_error = None;
         self.tun_notice = None;
@@ -529,6 +602,9 @@ impl WeirApp {
             let weak_close = weak.clone();
             let input_for_click = input.clone();
             let busy = subs.busy;
+            let edit_id = app.subscription_edit_id.clone();
+            let remark_input = app.subscription_edit_remark_input.clone();
+            let url_input = app.subscription_edit_url_input.clone();
 
             let header = v_flex()
                 .w_full()
@@ -622,7 +698,16 @@ impl WeirApp {
                     .w_full()
                     .gap(px(8.))
                     .children(subs.entries.iter().map(|entry| {
-                        subscription_entry_card(entry, busy, p, &weak)
+                        let editing = edit_id.as_deref() == Some(entry.id.as_str());
+                        subscription_entry_card(
+                            entry,
+                            busy,
+                            p,
+                            &weak,
+                            editing,
+                            &remark_input,
+                            &url_input,
+                        )
                     }))
                     .into_any_element()
             };
@@ -713,17 +798,27 @@ fn subscription_entry_card(
     busy: bool,
     p: Palette,
     weak: &WeakEntity<WeirApp>,
+    editing: bool,
+    remark_input: &Entity<InputState>,
+    url_input: &Entity<InputState>,
 ) -> AnyElement {
     let weak_select = weak.clone();
     let weak_refresh = weak.clone();
     let weak_delete = weak.clone();
-    let weak_auto = weak.clone();
+    let weak_edit = weak.clone();
     let id_select = entry.id.clone();
     let id_refresh = entry.id.clone();
     let id_delete = entry.id.clone();
-    let id_auto = entry.id.clone();
+    let id_edit = entry.id.clone();
+    let remark_edit = entry.remark.clone();
     let usage = usage_summary(&entry.usage);
     let active = entry.active;
+    let schedule = subscription_schedule_hours(entry);
+    let display_name = if entry.remark.trim().is_empty() {
+        entry.name.clone()
+    } else {
+        entry.remark.clone()
+    };
     let status = if active {
         weir_text!("当前使用中", "Active").to_string()
     } else if !entry.has_saved {
@@ -749,7 +844,7 @@ fn subscription_entry_card(
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.fg)
-                            .child(entry.name.clone()),
+                            .child(display_name),
                     )
                     .child(
                         div()
@@ -759,6 +854,15 @@ fn subscription_entry_card(
                             .child(status),
                     ),
             )
+            .when(!entry.remark.trim().is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(p.faint)
+                        .truncate()
+                        .child(entry.name.clone()),
+                )
+            })
             .child(
                 div()
                     .font_family(MONO_FAMILY)
@@ -795,6 +899,85 @@ fn subscription_entry_card(
                         .child(entry.last_error.clone()),
                 )
             })
+            .when(editing, |this| {
+                let weak_save = weak.clone();
+                let weak_cancel = weak.clone();
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .pt(px(4.))
+                        .child(
+                            Input::new(remark_input)
+                                .w_full()
+                                .h(px(32.))
+                                .aria_label(weir_text!(
+                                    "订阅备注名称",
+                                    "Subscription remark name"
+                                )),
+                        )
+                        .child(
+                            Input::new(url_input)
+                                .w_full()
+                                .h(px(32.))
+                                .aria_label(weir_text!(
+                                    "新的订阅链接",
+                                    "New subscription URL"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .line_height(px(15.))
+                                .text_color(p.faint)
+                                .child(weir_text!(
+                                    "链接留空仅保存备注；更换链接会保留当前可用配置直至下次刷新。",
+                                    "Leave the URL blank to save the remark only; a new URL keeps the last-good profile until refreshed."
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "sub-save-{}",
+                                        entry.id
+                                    )))
+                                    .small()
+                                    .primary()
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(7.))
+                                    .label(weir_text!("保存", "Save"))
+                                    .disabled(busy)
+                                    .on_click(move |_, _window, cx| {
+                                        let _ = weak_save.update(cx, |app, cx| {
+                                            app.save_subscription_edit(cx);
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "sub-cancel-{}",
+                                        entry.id
+                                    )))
+                                    .small()
+                                    .ghost()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(7.))
+                                    .label(weir_text!("取消", "Cancel"))
+                                    .on_click(move |_, _window, cx| {
+                                        let _ = weak_cancel.update(cx, |app, cx| {
+                                            app.cancel_subscription_edit(cx);
+                                        });
+                                    }),
+                                ),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -819,14 +1002,12 @@ fn subscription_entry_card(
                                     .rounded(px(7.))
                                     .label(weir_text!("切换", "Use"))
                                     .disabled(busy)
-                                    .on_click(
-                                        move |_, _window, cx| {
-                                            let id = id_select.clone();
-                                            let _ = weak_select.update(cx, |app, cx| {
-                                                app.select_subscription(id, cx);
-                                            });
-                                        },
-                                    ),
+                                    .on_click(move |_, _window, cx| {
+                                        let id = id_select.clone();
+                                        let _ = weak_select.update(cx, |app, cx| {
+                                            app.select_subscription(id, cx);
+                                        });
+                                    }),
                                 )
                             })
                             .when(!entry.host.is_empty(), |this| {
@@ -842,16 +1023,31 @@ fn subscription_entry_card(
                                     .rounded(px(7.))
                                     .label(weir_text!("刷新", "Refresh"))
                                     .disabled(busy)
-                                    .on_click(
-                                        move |_, _window, cx| {
-                                            let id = id_refresh.clone();
-                                            let _ = weak_refresh.update(cx, |app, cx| {
-                                                app.refresh_subscription(id, cx);
-                                            });
-                                        },
-                                    ),
+                                    .on_click(move |_, _window, cx| {
+                                        let id = id_refresh.clone();
+                                        let _ = weak_refresh.update(cx, |app, cx| {
+                                            app.refresh_subscription(id, cx);
+                                        });
+                                    }),
                                 )
                             })
+                            .child(
+                                Button::new(SharedString::from(format!("sub-edit-{}", entry.id)))
+                                    .small()
+                                    .ghost()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(7.))
+                                    .label(weir_text!("编辑", "Edit"))
+                                    .disabled(busy)
+                                    .on_click(move |_, window, cx| {
+                                        let id = id_edit.clone();
+                                        let remark = remark_edit.clone();
+                                        let _ = weak_edit.update(cx, |app, cx| {
+                                            app.begin_subscription_edit(id, remark, window, cx);
+                                        });
+                                    }),
+                            )
                             .child(
                                 Button::new(SharedString::from(format!("sub-delete-{}", entry.id)))
                                     .small()
@@ -869,37 +1065,67 @@ fn subscription_entry_card(
                                     }),
                             ),
                     )
-                    .when(!entry.host.is_empty(), |this| {
-                        this.child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(p.muted)
-                                        .child(weir_text!("自动", "Auto")),
-                                )
-                                .child(
-                                    Switch::new(SharedString::from(format!(
-                                        "sub-auto-{}",
-                                        entry.id
-                                    )))
-                                    .checked(entry.auto_update)
-                                    .on_change(
-                                        move |next, _window, cx| {
-                                            let id = id_auto.clone();
-                                            let next = *next;
-                                            let _ = weak_auto.update(cx, |app, cx| {
-                                                app.set_subscription_auto(id, next, cx);
-                                            });
-                                        },
-                                    ),
-                                ),
-                        )
-                    }),
             ),
     );
+    if !entry.host.is_empty() {
+        let mut schedule_row = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(4.))
+            .pt(px(2.))
+            .child(
+                div()
+                    .pr(px(2.))
+                    .text_size(px(10.))
+                    .text_color(p.muted)
+                    .child(weir_text!("定时更新", "Schedule")),
+            );
+        let options = [
+            (0u16, weir_text!("关闭", "Off")),
+            (12u16, weir_text!("12 小时", "12h")),
+            (24u16, weir_text!("24 小时", "24h")),
+            (72u16, weir_text!("72 小时", "72h")),
+        ];
+        for (hours, label) in options {
+            let selected = schedule == hours;
+            let weak_schedule = weak.clone();
+            let id_schedule = entry.id.clone();
+            schedule_row = schedule_row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "sub-schedule-{}-{hours}",
+                        entry.id
+                    )))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .h(px(24.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .text_size(px(10.))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(selected, |this| this.bg(p.selected).text_color(p.fg))
+                    .when(!selected, |this| {
+                        this.text_color(p.muted)
+                            .hover(move |style| style.bg(p.hover).text_color(p.fg))
+                    })
+                    .on_click(move |_, _window, cx| {
+                        let id = id_schedule.clone();
+                        let _ = weak_schedule.update(cx, |app, cx| {
+                            app.set_subscription_schedule(id, hours, cx);
+                        });
+                    })
+                    .child(label),
+            );
+        }
+        card = card.child(schedule_row);
+    }
     if !entry.updated_at.is_empty() {
         card = card.child(
             div()
@@ -919,9 +1145,10 @@ fn subscription_entry_card(
 mod tests {
     use super::{
         LOCAL_YAML_MAX_BYTES, LocalFileImport, LocalYamlReadError, read_local_yaml_file,
-        route_local_file_import, subscription_onboarding_needed, subscription_sheet_feedback,
+        route_local_file_import, subscription_onboarding_needed, subscription_schedule_hours,
+        subscription_sheet_feedback,
     };
-    use weir_contract::weir_text;
+    use weir_contract::{SubscriptionEntry, weir_text};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -951,6 +1178,23 @@ mod tests {
             .expect("notice feedback");
         assert!(!notice.is_error);
         assert_eq!(notice.message, "local profile imported");
+    }
+
+    #[test]
+    fn subscription_schedule_hours_maps_legacy_and_explicit_intervals() {
+        let mut entry = SubscriptionEntry {
+            auto_update: true,
+            ..SubscriptionEntry::default()
+        };
+        assert_eq!(subscription_schedule_hours(&entry), 24);
+        entry.auto_interval_hours = 12;
+        assert_eq!(subscription_schedule_hours(&entry), 12);
+        entry.auto_interval_hours = 72;
+        assert_eq!(subscription_schedule_hours(&entry), 72);
+        entry.auto_interval_hours = 5;
+        assert_eq!(subscription_schedule_hours(&entry), 24);
+        entry.auto_update = false;
+        assert_eq!(subscription_schedule_hours(&entry), 0);
     }
 
     #[test]

@@ -315,9 +315,14 @@ pub enum BridgeCommand {
     SubscriptionSelect(String),
     SubscriptionRefresh(String),
     SubscriptionDelete(String),
-    SubscriptionSetAuto {
+    SubscriptionSetSchedule {
         id: String,
-        auto: bool,
+        hours: u16,
+    },
+    SubscriptionEdit {
+        id: String,
+        remark: Option<String>,
+        url: Option<String>,
     },
     SetAppWhitelist {
         enabled: bool,
@@ -357,7 +362,8 @@ impl BridgeCommand {
             | Self::SubscriptionSelect(_)
             | Self::SubscriptionRefresh(_)
             | Self::SubscriptionDelete(_)
-            | Self::SubscriptionSetAuto { .. }
+            | Self::SubscriptionSetSchedule { .. }
+            | Self::SubscriptionEdit { .. }
             | Self::SetAppWhitelist { .. }
             | Self::InstallTunService
             | Self::UninstallTunService
@@ -655,10 +661,16 @@ fn run_bridge_command(
         BridgeCommand::SubscriptionDelete(id) => {
             ("subscription_delete", json!({ "id": id }), 30_000, true)
         }
-        BridgeCommand::SubscriptionSetAuto { id, auto } => (
+        BridgeCommand::SubscriptionSetSchedule { id, hours } => (
             "subscription_set_auto",
-            json!({ "id": id, "auto_update": auto }),
+            json!({ "id": id, "auto_update": hours > 0, "auto_interval_hours": hours }),
             4_000,
+            false,
+        ),
+        BridgeCommand::SubscriptionEdit { id, remark, url } => (
+            "subscription_edit",
+            json!({ "id": id, "remark": remark, "url": url }),
+            8_000,
             false,
         ),
         BridgeCommand::SetAppWhitelist {
@@ -1125,10 +1137,16 @@ pub fn spawn_bridge() -> BridgeHandle {
                             30_000,
                             true,
                         ),
-                        BridgeCommand::SubscriptionSetAuto { id, auto } => (
+                        BridgeCommand::SubscriptionSetSchedule { id, hours } => (
                             "subscription_set_auto",
-                            json!({ "id": id, "auto_update": auto }),
+                            json!({ "id": id, "auto_update": hours > 0, "auto_interval_hours": hours }),
                             4_000,
+                            false,
+                        ),
+                        BridgeCommand::SubscriptionEdit { id, remark, url } => (
+                            "subscription_edit",
+                            json!({ "id": id, "remark": remark, "url": url }),
+                            8_000,
                             false,
                         ),
                         BridgeCommand::SetAppWhitelist {

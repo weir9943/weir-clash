@@ -19,8 +19,9 @@ mod tests {
         RuntimeAccess, runtime_access, runtime_access_blocks_takeover, runtime_read_only_message,
     };
     use crate::console::{
-        CONSOLE_SHORTCUTS, ConsoleKeyAction, ConsoleState, ShortcutRun, apply_console_key,
-        parse_console_command, shortcut_args,
+        CONSOLE_SHORTCUTS, ConsoleFilter, ConsoleHistory, ConsoleKeyAction, ConsoleState, LineKind,
+        ShortcutRun, apply_console_key, console_export_text, console_single_line_text,
+        console_stats, filtered_console_lines, parse_console_command, shortcut_args,
     };
     use crate::local_import::{
         PendingImport, import_shortcut_allowed, is_import_shortcut, pending_from_text,
@@ -1381,5 +1382,100 @@ mod tests {
             Some(UpdateDrawerStage::Downloading)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smoke_24_console_redesign_copy_filters_history_and_theme_contract() {
+        use crate::console::{ConsoleLine, ConsoleStats};
+
+        let lines = vec![
+            ConsoleLine {
+                kind: LineKind::Command,
+                text: "weir.exe audit".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Pass,
+                text: "PASS connectivity".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Warn,
+                text: "WARN fake-ip intercepted".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Fail,
+                text: "FAIL timeout".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Summary,
+                text: "Audit result WARN".into(),
+            },
+        ];
+        let issues = filtered_console_lines(&lines, ConsoleFilter::Issues);
+        assert_eq!(
+            issues
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "WARN fake-ip intercepted",
+                "FAIL timeout",
+                "Audit result WARN"
+            ]
+        );
+        assert_eq!(
+            console_export_text(&lines, ConsoleFilter::Issues),
+            "WARN fake-ip intercepted\nFAIL timeout\nAudit result WARN"
+        );
+        assert_eq!(
+            console_export_text(&lines, ConsoleFilter::All),
+            "weir.exe audit\nPASS connectivity\nWARN fake-ip intercepted\nFAIL timeout\nAudit result WARN"
+        );
+        assert_eq!(console_single_line_text(&lines[1]), "PASS connectivity");
+        assert_eq!(
+            console_stats(&lines),
+            ConsoleStats {
+                pass: 1,
+                warn: 1,
+                fail: 1
+            }
+        );
+
+        let mut history = ConsoleHistory::default();
+        history.record("weir settings list");
+        history.record("weir audit");
+        history.record("weir settings list");
+        assert_eq!(
+            history.entries(),
+            &["weir audit".to_string(), "weir settings list".to_string()]
+        );
+        let mut draft = String::new();
+        assert!(history.navigate("up", &mut draft));
+        assert_eq!(draft, "weir settings list");
+        assert!(history.navigate("up", &mut draft));
+        assert_eq!(draft, "weir audit");
+        assert!(history.navigate("down", &mut draft));
+        assert_eq!(draft, "weir settings list");
+        assert!(history.navigate("down", &mut draft));
+        assert!(draft.is_empty());
+
+        let console_ui = include_str!("console_ui.rs");
+        assert!(
+            !console_ui.contains("0x000000") && !console_ui.contains("C_BG"),
+            "console must reuse theme palette surfaces instead of pure-black terminal constants"
+        );
+        assert!(
+            !console_ui.contains("[ 关闭 ]") && !console_ui.contains("// inputs"),
+            "console must remove retro terminal bracket and slash decorations"
+        );
+        assert!(
+            console_ui.contains("palette("),
+            "console view must resolve Paper/Ink palette from the active theme"
+        );
+        assert!(
+            console_ui.contains("复制全部")
+                && console_ui.contains("复制异常")
+                && console_ui.contains("仅异常"),
+            "console output toolbar must expose copy and anomaly filter controls"
+        );
     }
 }

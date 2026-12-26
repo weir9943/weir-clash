@@ -89,3 +89,19 @@
 - **长稳专项加固：** 脱敏 URL 注册表改为 256 条有界 LRU；首启窗口按缩放显示器工作区适配，DPI 切换保持脏重绘与防塌缩；休眠/网卡变更经两秒防抖后先失效网卡缓存再健康探测，仅在确认异常时触发有界自愈；诊断包导出含进程资源摘要与 64 条脱敏轨迹环形缓冲区。
 - **宽屏排版与表格列宽：** 概览、节点、流量与设置共享统一居中最大宽度容器；流量表采用按比例分配的弹性文本列，协议/上传/下载/时长保持紧凑并右对齐、关闭按钮紧贴行尾；底部提示胶囊改为零占流绝对浮层，同时消除启动字体缺失告警。
 - **手动检查更新恢复：** 关闭失败更新浮卡后，抽屉仍保留查看/下载/重试/重启等兜底操作；显式点击「检查更新」会清除关闭标记，重新发现新版时立即恢复浮卡与下载入口。
+
+## CLI Console, Audit & Subscription / CLI 控制台、审计与订阅
+
+**English**
+
+- **Theme-native CLI console redesign:** the console now uses the active Paper/Ink palette with a compact command bar, a single three-way sidebar, a wide output pane, result summary pills, All/Issues filtering, copy all, copy issues, per-line copy, Ctrl+C filtered-view copy, command history, and safe bottom padding.
+- **Fake-IP-aware audit classification:** under TUN + Fake-IP takeover, domestic direct probes intercepted by the virtual adapter are reported as an explanatory WARN instead of a false FAIL, while real timeouts and connection failures remain FAIL.
+- **Latency sorting for nodes:** the Nodes toolbar offers Default and Latency sorting; tested nodes sort by ascending milliseconds, untested, timed-out, failed and informational rows stay stably at the bottom, and sorting composes with region filters and search.
+- **Subscription remarks, editing and scheduled refresh:** subscription entries support persistent remarks and validated URL edits, configurable Off/12h/24h/72h auto-update schedules, legacy store compatibility, and last-good rollback protection when fetching or YAML policy validation fails.
+
+**简体中文**
+
+- **主题原生 CLI 控制台重做：** 控制台改用当前 Paper/Ink 配色，采用顶部精简命令栏、左侧三段切换栏与右侧宽输出台，并提供结果统计胶囊、全部/仅异常筛选、复制全部、复制异常、单行复制、Ctrl+C 复制当前过滤视图、命令历史与底部安全内边距。
+- **Fake-IP 感知的审计分类：** TUN + Fake-IP 接管下国内直连探测被虚拟网卡拦截时改为带说明的 WARN 而非误报 FAIL，真实超时与连接失败仍保持 FAIL。
+- **节点按延迟排序：** 节点页工具栏新增默认/按延迟排序；已测速节点按毫秒升序排列，未测速、超时、失败与信息行稳定垫底，并与地区筛选和关键词搜索叠加生效。
+- **订阅备注、编辑与定时更新：** 订阅条目支持持久化备注与受校验的 URL 编辑、关闭/12/24/72 小时自动更新周期、旧订阅存储兼容，并在拉取或 YAML 策略校验失败时保留上一份可用配置与记录脱敏原因。

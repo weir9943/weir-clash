@@ -1,29 +1,28 @@
-//! Pure-black right-angle CLI console view (`// inputs & targets`,
-//! `// parameters · config.json`, `// output stream`). Rendering only: all
-//! actions spawn `weir.exe` through `console.rs`.
+//! Theme-native CLI console view: compact command bar, left action sidebar
+//! and wide output pane. Rendering only: all actions spawn `weir.exe` through
+//! `console.rs`.
 
-use gpui_kit::component::{TitleBar, h_flex, scroll::ScrollableElement as _, v_flex};
+use gpui_kit::component::{
+    Disableable as _, Icon, IconName, Sizable as _, TitleBar,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    scroll::ScrollableElement as _,
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use weir_contract::weir_text;
 
 use crate::app::{WeirApp, is_compact};
 use crate::console::{
-    AI_TARGET_DEFS, AUDIT_CHECK_DEFS, CONSOLE_SHORTCUTS, ConsoleModule, LineKind, ShortcutRun,
-    preview_lines,
+    AI_TARGET_DEFS, AUDIT_CHECK_DEFS, CONSOLE_SHORTCUTS, ConsoleCopyTarget, ConsoleFilter,
+    ConsoleModule, LineKind, ShortcutRun, console_line_is_issue, console_stats,
+    filtered_console_lines, preview_lines,
 };
-use crate::theme::MONO_FAMILY;
+use crate::theme::{MONO_FAMILY, Palette, SANS_FAMILY, palette, tnum};
 
-const C_BG: u32 = 0x000000;
-const C_WHITE: u32 = 0xF2F2F2;
-const C_TEXT: u32 = 0xD4D4D4;
-const C_GRAY: u32 = 0x9A9A9A;
-const C_DIM: u32 = 0x5E5E5E;
-const C_BORDER: u32 = 0xB0B0B0;
-const C_BORDER_SOFT: u32 = 0x3A3A3A;
-const C_GREEN: u32 = 0x4ADE80;
-const C_AMBER: u32 = 0xFACC15;
-const C_RED: u32 = 0xF87171;
+const SIDEBAR_WIDTH: f32 = 264.;
+const COMPACT_SIDEBAR_WIDTH: f32 = 252.;
 
 const AUDIT_OPTIONS: [&str; 4] = [
     weir_text!("连通性", "Connectivity"),
@@ -32,124 +31,64 @@ const AUDIT_OPTIONS: [&str; 4] = [
     weir_text!("出口纯净度", "Egress quality"),
 ];
 
-fn c(hex: u32) -> Hsla {
-    rgb(hex).into()
-}
-
-fn line_color(kind: LineKind) -> Hsla {
+fn line_color(kind: LineKind, p: Palette) -> Hsla {
     match kind {
-        LineKind::Command | LineKind::Summary => c(0xFFFFFF),
-        LineKind::Info => c(C_GRAY),
-        LineKind::Pass => c(C_GREEN),
-        LineKind::Warn => c(C_AMBER),
-        LineKind::Leak | LineKind::Fail => c(C_RED),
-        LineKind::Dim => c(C_DIM),
-        LineKind::Output => c(C_TEXT),
+        LineKind::Command | LineKind::Summary => p.fg,
+        LineKind::Info => p.muted,
+        LineKind::Pass => p.green,
+        LineKind::Warn => p.amber,
+        LineKind::Leak | LineKind::Fail => p.red,
+        LineKind::Dim => p.faint,
+        LineKind::Output => p.fg.opacity(0.9),
     }
 }
 
-fn status_color(status: &str) -> Hsla {
+fn status_color(status: &str, p: Palette) -> Hsla {
     match status {
-        "PASS" | "REACHABLE" | "DONE" => c(C_GREEN),
-        "WARN" | "RISK" | "DEGRADED" | "SKIP" | "LEAK" => c(C_AMBER),
-        "FAIL" | "TIMEOUT" | "BLOCKED" | "HTTP_ERROR" => c(C_RED),
-        "RUNNING" => c(C_WHITE),
-        "INFO" => c(C_GRAY),
-        _ => c(C_DIM),
+        "PASS" | "REACHABLE" | "DONE" => p.green,
+        "WARN" | "RISK" | "DEGRADED" | "SKIP" | "LEAK" => p.amber,
+        "FAIL" | "TIMEOUT" | "BLOCKED" | "HTTP_ERROR" => p.red,
+        "RUNNING" => p.fg,
+        "INFO" => p.muted,
+        _ => p.faint,
     }
 }
 
-fn badge_title(text: &str) -> impl IntoElement {
-    h_flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_shrink_0()
-                .bg(c(C_WHITE))
-                .text_color(c(C_BG))
-                .font_family(MONO_FAMILY)
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(11.))
-                .px(px(5.))
-                .py(px(1.))
-                .child("//"),
-        )
-        .child(
-            div()
-                .font_family(MONO_FAMILY)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(C_WHITE))
-                .child(text.to_string()),
-        )
-}
-
-fn term_box() -> Div {
+fn card_surface(p: Palette) -> Div {
     v_flex()
-        .bg(c(C_BG))
+        .bg(p.surface)
         .border_1()
-        .border_color(c(C_BORDER))
-        .rounded(px(0.))
+        .border_color(p.border)
+        .rounded(px(14.))
 }
 
-fn kv(label: &'static str, value: String, value_color: Hsla) -> impl IntoElement {
+fn status_pill(dot: Hsla, label: impl Into<SharedString>, p: Palette) -> impl IntoElement {
+    let label: SharedString = label.into();
     h_flex()
         .items_center()
         .gap(px(5.))
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(999.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
+        .child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(dot))
         .child(
             div()
-                .font_family(MONO_FAMILY)
-                .text_size(px(10.))
-                .text_color(c(C_DIM))
+                .text_size(px(10.5))
+                .text_color(p.muted)
+                .whitespace_nowrap()
                 .child(label),
         )
-        .child(
-            div()
-                .font_family(MONO_FAMILY)
-                .text_size(px(11.))
-                .text_color(value_color)
-                .child(value),
-        )
 }
 
-fn term_tab(
-    id: (&'static str, usize),
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .cursor_pointer()
-        .h(px(28.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(0.))
-        .border_1()
-        .border_color(c(if active { C_WHITE } else { C_BORDER_SOFT }))
-        .bg(c(if active { C_WHITE } else { C_BG }))
-        .text_color(c(if active { C_BG } else { C_GRAY }))
-        .font_family(MONO_FAMILY)
-        .text_size(px(11.))
-        .font_weight(if active {
-            FontWeight::BOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .on_click(on_click)
-        .child(label)
-}
-
-fn term_check(
+fn check_row(
     id: (&'static str, usize),
     checked: bool,
-    label: impl Into<SharedString>,
     disabled: bool,
+    label: impl Into<SharedString>,
+    p: Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let label: SharedString = label.into();
@@ -157,645 +96,517 @@ fn term_check(
         .id(id)
         .role(Role::Button)
         .aria_label(label.clone())
-        .cursor_pointer()
+        .when(!disabled, |this| this.cursor_pointer())
+        .w_full()
         .items_center()
         .gap(px(8.))
-        .py(px(1.))
+        .min_h(px(26.))
+        .px(px(4.))
+        .py(px(2.))
+        .rounded(px(6.))
+        .when(!disabled, |this| this.hover(move |style| style.bg(p.hover)))
         .on_click(on_click)
         .child(
             div()
                 .flex_shrink_0()
-                .size(px(12.))
+                .size(px(15.))
+                .rounded(px(4.))
                 .border_1()
-                .border_color(c(if disabled {
-                    C_DIM
+                .border_color(if disabled {
+                    p.border
                 } else if checked {
-                    C_WHITE
+                    p.fg
                 } else {
-                    C_GRAY
-                }))
-                .bg(c(if checked { C_WHITE } else { C_BG }))
+                    p.border
+                })
+                .bg(if checked { p.fg } else { p.bg })
                 .flex()
                 .items_center()
                 .justify_center()
                 .when(checked, |this| {
                     this.child(
                         div()
-                            .font_family(MONO_FAMILY)
                             .text_size(px(10.))
-                            .line_height(px(11.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c(C_BG))
-                            .child("×"),
+                            .text_color(p.bg)
+                            .child(Icon::new(IconName::Check)),
                     )
                 }),
         )
         .child(
             div()
-                .font_family(MONO_FAMILY)
-                .text_size(px(11.))
-                .line_height(px(15.))
-                .text_color(c(if disabled {
-                    C_DIM
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(if disabled {
+                    p.muted
                 } else if checked {
-                    C_WHITE
+                    p.fg
                 } else {
-                    C_GRAY
-                }))
+                    p.muted
+                })
                 .child(label),
         )
 }
 
-fn section_rule() -> Div {
-    div().h(px(1.)).w_full().bg(c(C_BORDER_SOFT))
+fn filter_tab(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    filter: ConsoleFilter,
+    p: Palette,
+    weak: WeakEntity<WeirApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .h(px(26.))
+        .px(px(9.))
+        .flex()
+        .items_center()
+        .rounded(px(7.))
+        .text_size(px(11.))
+        .font_weight(if selected {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .when(selected, |this| this.bg(p.selected).text_color(p.fg))
+        .when(!selected, |this| {
+            this.text_color(p.muted)
+                .hover(move |style| style.bg(p.hover).text_color(p.fg))
+        })
+        .on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |app, cx| {
+                if let Some(console) = app.console.as_mut() {
+                    console.filter = filter;
+                }
+                cx.notify();
+            });
+        })
+        .child(label)
+}
+
+fn module_tab(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    module: ConsoleModule,
+    p: Palette,
+    weak: WeakEntity<WeirApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .flex_1()
+        .min_w_0()
+        .h(px(28.))
+        .px(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .text_size(px(11.5))
+        .font_weight(if selected {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .when(selected, |this| this.bg(p.selected).text_color(p.fg))
+        .when(!selected, |this| {
+            this.text_color(p.muted)
+                .hover(move |style| style.bg(p.hover).text_color(p.fg))
+        })
+        .on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |app, cx| {
+                if let Some(console) = app.console.as_mut()
+                    && !console.running
+                {
+                    console.module = module;
+                }
+                cx.notify();
+            });
+        })
+        .child(label)
 }
 
 impl WeirApp {
-    fn console_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let online = self.supervisor.is_some();
+    fn console_header(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(self.dark);
         let snapshot = self.supervisor.as_ref();
-        let takeover = if snapshot.map(|s| s.tun.enabled).unwrap_or(false) {
+        let online = snapshot.is_some();
+        let tun_on = snapshot
+            .map(|snapshot| snapshot.tun.enabled)
+            .unwrap_or(false);
+        let takeover = if tun_on {
             "TUN"
         } else if self.config.system_proxy_on {
             weir_text!("系统代理", "System proxy")
         } else {
             weir_text!("未接管", "Not active")
         };
+        let takeover_dot = if tun_on || self.config.system_proxy_on {
+            p.green
+        } else {
+            p.muted
+        };
+        let local_proxy = if self.config.local_proxy.trim().is_empty() {
+            format!(
+                "127.0.0.1:{}",
+                weir_contract::config_schema::DEFAULT_MIXED_PORT
+            )
+        } else {
+            self.config.local_proxy.clone()
+        };
+        let console = self.console.as_ref();
+        let module = console
+            .map(|console| console.module)
+            .unwrap_or(ConsoleModule::Audit);
+        let running = console.map(|console| console.running).unwrap_or(false);
+        let draft = console
+            .map(|console| console.command_draft.clone())
+            .unwrap_or_default();
+        let selected_any = console.is_some_and(|console| match module {
+            ConsoleModule::Audit => console.audit_checks.iter().any(|checked| *checked),
+            ConsoleModule::Ai => console.ai_targets.iter().any(|checked| *checked),
+            ConsoleModule::Shortcuts => !console.command_draft.trim().is_empty(),
+        });
+        let can_execute = !running && selected_any;
+        let weak_execute = cx.weak_entity();
+        let weak_stop = cx.weak_entity();
         let weak_close = cx.weak_entity();
+
         TitleBar::new()
-            .h(px(44.))
-            .bg(c(C_BG))
-            .border_color(c(C_BORDER_SOFT))
-            .pl(px(16.))
+            .h(px(52.))
+            .bg(p.bg)
+            .border_color(p.border)
+            .pl(px(if compact { 12. } else { 18. }))
             .pr(px(0.))
             .child(
                 h_flex()
                     .flex_1()
                     .h_full()
                     .items_center()
+                    .gap(px(if compact { 8. } else { 12. }))
                     .justify_between()
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(if compact { 6. } else { 9. }))
                             .child(
                                 div()
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c(0xFFFFFF))
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .whitespace_nowrap()
                                     .child(weir_text!("Weir 控制台", "Weir Console")),
                             )
-                            .child(
-                                div()
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(C_GRAY))
-                                    .child("_CLI"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(10.))
-                                    .text_color(c(C_DIM))
-                                    .child(format!(
-                                        "v{} · {}",
-                                        weir_contract::build_info::DISPLAY_VERSION,
-                                        match weir_contract::build_info::BUILD_CHANNEL {
-                                            "dev" => "DEV",
-                                            "preview" => "PREVIEW",
-                                            _ => "STABLE",
-                                        }
-                                    )),
-                            ),
+                            .when(!compact, |this| {
+                                this.child(
+                                    div()
+                                        .font_family(MONO_FAMILY)
+                                        .text_size(px(10.))
+                                        .text_color(p.faint)
+                                        .child(format!(
+                                            "v{}",
+                                            weir_contract::build_info::DISPLAY_VERSION
+                                        )),
+                                )
+                            })
+                            .child(status_pill(
+                                if online { p.green } else { p.amber },
+                                if online {
+                                    weir_text!("在线", "Online")
+                                } else {
+                                    weir_text!("离线", "Offline")
+                                },
+                                p,
+                            ))
+                            .child(status_pill(takeover_dot, takeover, p))
+                            .child(status_pill(p.muted, local_proxy, p)),
                     )
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(34.))
                             .items_center()
-                            .gap(px(14.))
-                            .mr(px(8.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .child(div().size(px(7.)).rounded_full().bg(c(if online {
-                                        C_GREEN
-                                    } else {
-                                        C_AMBER
-                                    })))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FAMILY)
-                                            .text_size(px(11.))
-                                            .text_color(c(C_WHITE))
-                                            .child(if online {
-                                                weir_text!("系统状态: 在线", "System: online")
-                                            } else {
-                                                weir_text!("系统状态: 离线", "System: offline")
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FAMILY)
-                                            .text_size(px(11.))
-                                            .text_color(c(C_DIM))
-                                            .child("·"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FAMILY)
-                                            .text_size(px(11.))
-                                            .text_color(c(C_GRAY))
-                                            .child(format!(
-                                                weir_text!("接管: {}", "Takeover: {}"),
-                                                takeover
-                                            )),
-                                    ),
+                            .gap(px(8.))
+                            .px(px(11.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.surface)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.focus_handle.focus(window, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
                             )
                             .child(
                                 div()
-                                    .id("console-close")
-                                    .role(Role::Button)
-                                    .aria_label(weir_text!("关闭控制台", "Close console"))
-                                    .cursor_pointer()
-                                    .h(px(26.))
-                                    .px(px(10.))
-                                    .flex()
-                                    .items_center()
-                                    .border_1()
-                                    .border_color(c(C_BORDER_SOFT))
-                                    .bg(c(C_BG))
-                                    .hover(|style| style.bg(c(0x1C1C1C)))
+                                    .flex_shrink_0()
                                     .font_family(MONO_FAMILY)
-                                    .text_size(px(11.))
-                                    .text_color(c(C_WHITE))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.muted)
+                                    .child("weir"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO_FAMILY)
+                                    .text_size(px(12.))
+                                    .text_color(if draft.is_empty() { p.faint } else { p.fg })
+                                    .child(if draft.is_empty() {
+                                        weir_text!(
+                                            "输入命令，Enter 执行，↑/↓ 浏览历史",
+                                            "Type a command; Enter runs, ↑/↓ browses history"
+                                        )
+                                        .to_string()
+                                    } else {
+                                        draft
+                                    }),
+                            )
+                            .when(running, |this| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(p.amber),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .mr(px(if compact { 8. } else { 14. }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .when(running, |this| {
+                                this.child(
+                                    Button::new("console-stop")
+                                        .small()
+                                        .outline()
+                                        .h(px(30.))
+                                        .px(px(11.))
+                                        .rounded(px(8.))
+                                        .label(weir_text!("停止", "Stop"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_stop.update(cx, |app, cx| {
+                                                app.stop_console_run(cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(!running, |this| {
+                                this.child(
+                                    Button::new("console-execute")
+                                        .small()
+                                        .primary()
+                                        .h(px(30.))
+                                        .px(px(11.))
+                                        .rounded(px(8.))
+                                        .label(weir_text!("执行", "Run"))
+                                        .disabled(!can_execute)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak_execute.update(cx, |app, cx| {
+                                                app.run_console_primary(window, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("console-close")
+                                    .small()
+                                    .ghost()
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .label(weir_text!("关闭", "Close"))
                                     .on_click(move |_, window, cx| {
                                         let _ = weak_close.update(cx, |app, cx| {
                                             app.close_console(window, cx);
                                         });
-                                    })
-                                    .child(weir_text!("[ 关闭 ]", "[ Close ]")),
+                                    }),
                             ),
                     ),
             )
     }
 
-    fn console_left(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn console_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(self.dark);
         let Some(console) = self.console.as_ref() else {
-            return term_box().p(px(12.));
-        };
-        let snapshot = self.supervisor.as_ref();
-        let online = snapshot.is_some();
-        let takeover = if snapshot.map(|s| s.tun.enabled).unwrap_or(false) {
-            "TUN"
-        } else if self.config.system_proxy_on {
-            weir_text!("系统代理", "System proxy")
-        } else {
-            weir_text!("未接管", "Not active")
-        };
-        let takeover_active = takeover != weir_text!("未接管", "Not active");
-        let core_label = match snapshot {
-            Some(s) => format!(
-                "{} · {}",
-                if s.healthy {
-                    weir_text!("在线", "Online")
-                } else {
-                    weir_text!("异常", "Error")
-                },
-                s.slot
-            ),
-            None => weir_text!("离线", "Offline").to_string(),
-        };
-        let mode_label = self.mode.api().to_string();
-        let proxy_label = self.config.local_proxy.clone();
-
-        let weak_tab_audit = cx.weak_entity();
-        let weak_tab_ai = cx.weak_entity();
-
-        let mut body = v_flex().flex_1().min_h_0().w_full().gap(px(8.));
-        match console.module {
-            ConsoleModule::Audit => {
-                body = body.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(C_WHITE))
-                                .child(weir_text!("目标检测清单", "Target checks")),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(9.5))
-                                .text_color(c(C_DIM))
-                                .child(weir_text!("CHECKS · 并发探测", "CHECKS · parallel probes")),
-                        ),
-                );
-                for (ix, (id, title, desc)) in AUDIT_CHECK_DEFS.iter().enumerate() {
-                    let status = console.stage_status.get(*id).cloned();
-                    let (status_text, color) = match status.as_deref() {
-                        Some(s) => (s.to_string(), status_color(s)),
-                        None => (weir_text!("待运行", "Pending").to_string(), c(C_DIM)),
-                    };
-                    let checked = console.audit_checks[ix];
-                    body = body.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(10.))
-                            .py(px(3.))
-                            .border_b_1()
-                            .border_color(c(0x1E1E1E))
-                            .child(
-                                div()
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(10.))
-                                    .text_color(c(if checked { C_GRAY } else { C_DIM }))
-                                    .child(format!("[{:02}]", ix + 1)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(1.))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FAMILY)
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c(if checked { C_WHITE } else { C_DIM }))
-                                            .child(*title),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .font_family(MONO_FAMILY)
-                                            .text_size(px(9.5))
-                                            .line_height(px(13.))
-                                            .text_color(c(C_DIM))
-                                            .child(*desc),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color)
-                                    .child(status_text),
-                            ),
-                    );
-                }
-                let weak_webrtc = cx.weak_entity();
-                body = body.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .pt(px(2.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(9.5))
-                                .line_height(px(13.))
-                                .text_color(c(C_DIM))
-                                .child(weir_text!(
-                                    "系统级 UDP/STUN 非浏览器 WebRTC；WebRTC 请在系统浏览器单独验证（无内嵌 WebView）",
-                                    "UDP/STUN runs at system level, not browser WebRTC; verify WebRTC separately in your system browser (no embedded WebView)"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("console-webrtc")
-                                .role(Role::Button)
-                                .aria_label(weir_text!(
-                                    "打开系统浏览器 WebRTC 检测",
-                                    "Open WebRTC check in system browser"
-                                ))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .h(px(24.))
-                                .px(px(8.))
-                                .flex()
-                                .items_center()
-                                .border_1()
-                                .border_color(c(C_BORDER_SOFT))
-                                .bg(c(C_BG))
-                                .hover(|style| style.bg(c(0x1C1C1C)))
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(9.5))
-                                .text_color(c(C_GRAY))
-                                .on_click(move |_, window, cx| {
-                                    let _ = weak_webrtc.update(cx, |app, cx| {
-                                        app.start_console_webrtc(window, cx);
-                                    });
-                                })
-                                .child(weir_text!(
-                                    "[ 浏览器 WebRTC 检测 ]",
-                                    "[ Browser WebRTC check ]"
-                                )),
-                        ),
-                );
-            }
-            ConsoleModule::Ai => {
-                body = body.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(C_WHITE))
-                                .child(weir_text!(
-                                    "目标 Agent 与 --dry-run 配置预览",
-                                    "Target agents and --dry-run preview"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(9.5))
-                                .text_color(c(C_DIM))
-                                .child("BIND / DIFF"),
-                        ),
-                );
-                for (ix, (id, label, paths)) in AI_TARGET_DEFS.iter().enumerate() {
-                    let selected = console.ai_targets[ix];
-                    body = body.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(10.))
-                                    .text_color(c(if selected { C_WHITE } else { C_DIM }))
-                                    .child(if selected { "■" } else { "□" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(92.))
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(if selected { C_WHITE } else { C_DIM }))
-                                    .child(*label),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(9.5))
-                                    .text_color(c(if selected { C_GRAY } else { C_DIM }))
-                                    .child(format!("{id} · {paths}")),
-                            ),
-                    );
-                }
-                body = body.child(section_rule());
-                if let Some(sandbox) = console.sandbox.as_ref() {
-                    body = body.child(
-                        div()
-                            .w_full()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
-                            .text_color(c(C_AMBER))
-                            .child(format!(
-                                "SANDBOX · --config-root {}",
-                                crate::console::sanitize_console_text(sandbox)
-                            )),
-                    );
-                }
-                let preview = preview_lines(&console.last_result);
-                let mut preview_box = v_flex()
-                    .id("console-preview")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .px(px(4.))
-                    .pt(px(6.))
-                    .pb(px(10.))
-                    .pr(px(10.))
-                    .gap(px(2.));
-                if preview.is_empty() {
-                    preview_box = preview_box
-                        .child(
-                            div()
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(10.))
-                                .line_height(px(15.))
-                                .text_color(c(C_DIM))
-                                .child(weir_text!(
-                                    "尚无预览。点右侧 [ 执行集成 ]（默认不写入）运行 weir ai bind --dry-run，diff 会显示在此。",
-                                    "No preview yet. Click [ Run integration ] on the right (dry-run by default) to run weir ai bind --dry-run and show the diff here."
-                                )),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(9.5))
-                                .text_color(c(C_DIM))
-                                .child(weir_text!(
-                                    "强制注入 NO_PROXY: 127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
-                                    "NO_PROXY force-injected: 127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-                                )),
-                        );
-                } else {
-                    for (kind, text) in preview {
-                        preview_box = preview_box.child(
-                            div()
-                                .flex_shrink_0()
-                                .w_full()
-                                .font_family(MONO_FAMILY)
-                                .text_size(px(10.))
-                                .line_height(px(15.))
-                                .text_color(line_color(kind))
-                                .child(text),
-                        );
-                    }
-                }
-                body = body.child(
-                    v_flex()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(preview_box)
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(0.))
-                                .right(px(0.))
-                                .bottom(px(0.))
-                                .h(px(8.))
-                                .bg(c(C_BG)),
-                        ),
-                );
-            }
-        }
-
-        term_box()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .p(px(if compact { 9. } else { 12. }))
-            .gap(px(8.))
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(badge_title(weir_text!(
-                        "源输入与检测目标",
-                        "Inputs & targets"
-                    )))
-                    .child(
-                        div()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(9.5))
-                            .text_color(c(C_DIM))
-                            .child("INPUT / TARGETS"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(term_tab(
-                        ("console-tab-audit", 0),
-                        weir_text!("[ 安全体检 · AUDIT ]", "[ Security audit · AUDIT ]"),
-                        console.module == ConsoleModule::Audit,
-                        move |_: &ClickEvent, _window, cx| {
-                            let _ = weak_tab_audit.update(cx, |app, cx| {
-                                if let Some(console) = app.console.as_mut()
-                                    && !console.running
-                                {
-                                    console.module = ConsoleModule::Audit;
-                                }
-                                cx.notify();
-                            });
-                        },
-                    ))
-                    .child(term_tab(
-                        ("console-tab-ai", 1),
-                        weir_text!("[ AI AGENT 集成 · AI ]", "[ AI AGENT integration · AI ]"),
-                        console.module == ConsoleModule::Ai,
-                        move |_: &ClickEvent, _window, cx| {
-                            let _ = weak_tab_ai.update(cx, |app, cx| {
-                                if let Some(console) = app.console.as_mut()
-                                    && !console.running
-                                {
-                                    console.module = ConsoleModule::Ai;
-                                }
-                                cx.notify();
-                            });
-                        },
-                    )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.))
-                    .flex_wrap()
-                    .child(kv(
-                        weir_text!("接管状态", "Takeover"),
-                        takeover.to_string(),
-                        c(if takeover_active { C_WHITE } else { C_GRAY }),
-                    ))
-                    .child(kv(
-                        weir_text!("本地代理", "Local proxy"),
-                        proxy_label,
-                        c(C_TEXT),
-                    ))
-                    .child(kv(weir_text!("路由", "Route"), mode_label, c(C_TEXT)))
-                    .child(kv(
-                        weir_text!("核心", "Core"),
-                        core_label,
-                        c(if online { C_TEXT } else { C_AMBER }),
-                    )),
-            )
-            .child(section_rule())
-            .child(body)
-    }
-
-    fn console_right(
-        &self,
-        right_w: f32,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let Some(console) = self.console.as_ref() else {
-            return term_box().w(px(right_w));
+            return card_surface(p);
         };
         let module = console.module;
         let running = console.running;
-        let selected_any = match module {
-            ConsoleModule::Audit => console.audit_checks.iter().any(|v| *v),
-            ConsoleModule::Ai => console.ai_targets.iter().any(|v| *v),
-        };
-        let can_run = !running && selected_any;
+        let weak = cx.weak_entity();
+        let module_bar = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(10.))
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.border)
+            .child(module_tab(
+                "console-module-audit",
+                weir_text!("安全体检", "Audit"),
+                module == ConsoleModule::Audit,
+                ConsoleModule::Audit,
+                p,
+                weak.clone(),
+            ))
+            .child(module_tab(
+                "console-module-ai",
+                weir_text!("AI 集成", "AI"),
+                module == ConsoleModule::Ai,
+                ConsoleModule::Ai,
+                p,
+                weak.clone(),
+            ))
+            .child(module_tab(
+                "console-module-shortcuts",
+                weir_text!("快捷命令", "Shortcuts"),
+                module == ConsoleModule::Shortcuts,
+                ConsoleModule::Shortcuts,
+                p,
+                weak.clone(),
+            ));
 
-        let weak_mode_audit = cx.weak_entity();
-        let weak_mode_ai = cx.weak_entity();
-
-        let mut checks = v_flex().w_full().gap(px(2.));
-        match module {
+        let body: AnyElement = match module {
             ConsoleModule::Audit => {
-                for ix in 0..4 {
-                    let weak = cx.weak_entity();
+                let mut checks = v_flex().w_full().gap(px(2.));
+                for (ix, (id, title, _desc)) in AUDIT_CHECK_DEFS.iter().enumerate() {
+                    let weak_row = cx.weak_entity();
                     let checked = console.audit_checks[ix];
-                    checks = checks.child(term_check(
-                        ("console-audit-check", ix),
-                        checked,
-                        AUDIT_OPTIONS[ix],
-                        false,
-                        move |_: &ClickEvent, _window, cx| {
-                            let _ = weak.update(cx, |app, cx| {
-                                if let Some(console) = app.console.as_mut()
-                                    && !console.running
-                                {
-                                    console.audit_checks[ix] = !console.audit_checks[ix];
-                                }
-                                cx.notify();
-                            });
-                        },
-                    ));
+                    let status = console.stage_status.get(*id).cloned();
+                    let row = h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().flex_1().min_w_0().child(check_row(
+                            ("console-audit-check", ix),
+                            checked,
+                            running,
+                            AUDIT_OPTIONS[ix],
+                            p,
+                            move |_: &ClickEvent, _window, cx| {
+                                let _ = weak_row.update(cx, |app, cx| {
+                                    if let Some(console) = app.console.as_mut()
+                                        && !console.running
+                                    {
+                                        console.audit_checks[ix] = !console.audit_checks[ix];
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        )))
+                        .when_some(status, |this, status| {
+                            let color = status_color(&status, p);
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .h(px(18.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(999.))
+                                    .border_1()
+                                    .border_color(color.opacity(0.35))
+                                    .text_size(px(9.5))
+                                    .text_color(color)
+                                    .child(status),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(96.))
+                                .truncate()
+                                .text_size(px(10.))
+                                .text_color(p.faint)
+                                .child(*title),
+                        );
+                    checks = checks.child(row);
                 }
+                let weak_audit = cx.weak_entity();
+                let weak_webrtc = cx.weak_entity();
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(checks)
+                    .child(
+                        Button::new("console-run-audit")
+                            .small()
+                            .primary()
+                            .w_full()
+                            .h(px(34.))
+                            .rounded(px(9.))
+                            .label(weir_text!("运行体检", "Run audit"))
+                            .disabled(running)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_audit.update(cx, |app, cx| {
+                                    app.start_console_run(window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("console-webrtc")
+                            .small()
+                            .outline()
+                            .w_full()
+                            .h(px(32.))
+                            .rounded(px(9.))
+                            .label(weir_text!(
+                                "浏览器 WebRTC 检测",
+                                "Browser WebRTC check"
+                            ))
+                            .disabled(running)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_webrtc.update(cx, |app, cx| {
+                                    app.start_console_webrtc(window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(16.))
+                            .text_color(p.faint)
+                            .child(weir_text!(
+                                "系统级 UDP/STUN 在终端内执行；WebRTC 仅打开系统浏览器检测页。",
+                                "System UDP/STUN runs here; WebRTC opens the system browser check page."
+                            )),
+                    )
+                    .into_any_element()
             }
             ConsoleModule::Ai => {
-                for ix in 0..5 {
-                    let weak = cx.weak_entity();
+                let mut targets = v_flex().w_full().gap(px(2.));
+                for (ix, (_id, label, _paths)) in AI_TARGET_DEFS.iter().enumerate() {
+                    let weak_row = cx.weak_entity();
                     let checked = console.ai_targets[ix];
-                    let label = AI_TARGET_DEFS[ix].1;
-                    checks = checks.child(term_check(
+                    targets = targets.child(check_row(
                         ("console-ai-target", ix),
                         checked,
-                        label,
-                        false,
+                        running,
+                        *label,
+                        p,
                         move |_: &ClickEvent, _window, cx| {
-                            let _ = weak.update(cx, |app, cx| {
+                            let _ = weak_row.update(cx, |app, cx| {
                                 if let Some(console) = app.console.as_mut()
                                     && !console.running
                                 {
@@ -806,493 +617,556 @@ impl WeirApp {
                         },
                     ));
                 }
-                checks = checks.child(section_rule()).child(term_check(
-                    ("console-ai-check", 5),
-                    true,
-                    weir_text!("自动补全 NO_PROXY（强制）", "Auto-fill NO_PROXY (forced)"),
-                    true,
-                    |_, _, _| {},
-                ));
                 let weak_mcp = cx.weak_entity();
-                checks = checks.child(term_check(
-                    ("console-ai-check", 6),
-                    console.with_mcp,
-                    weir_text!(
-                        "同步接入 MCP (--with-mcp)",
-                        "Also configure MCP (--with-mcp)"
-                    ),
-                    false,
-                    move |_: &ClickEvent, _window, cx| {
-                        let _ = weak_mcp.update(cx, |app, cx| {
-                            if let Some(console) = app.console.as_mut()
-                                && !console.running
-                            {
-                                console.with_mcp = !console.with_mcp;
-                            }
-                            cx.notify();
-                        });
-                    },
-                ));
                 let weak_dry = cx.weak_entity();
-                checks = checks.child(term_check(
-                    ("console-ai-check", 7),
-                    console.dry_run,
-                    weir_text!("仅预览不写入 (--dry-run)", "Preview only (--dry-run)"),
-                    false,
-                    move |_: &ClickEvent, _window, cx| {
-                        let _ = weak_dry.update(cx, |app, cx| {
-                            if let Some(console) = app.console.as_mut()
-                                && !console.running
-                            {
-                                console.dry_run = !console.dry_run;
-                            }
-                            cx.notify();
-                        });
-                    },
-                ));
-            }
-        }
-
-        let info_text: String = match module {
-            ConsoleModule::Audit => weir_text!(
-                "只读体检：并发探测国内、海外与 AI 端点，对比直连/代理出口 IP；DNS 回显与随机域名探测识别本地运营商；系统级 UDP STUN 检测出口（非浏览器 WebRTC）；出口摘要本地缓存。全程脱敏，不含节点凭据。",
-                "Read-only audit: probes domestic, overseas and AI endpoints in parallel and compares direct vs proxy egress IP; DNS echo plus random-domain probes detect the local ISP resolver; system-level UDP STUN checks egress (not browser WebRTC); egress summaries are cached briefly. Fully redacted, no node credentials."
-            )
-            .to_string(),
-            ConsoleModule::Ai => format!(
-                weir_text!(
-                    "写入本地代理与 weir mcp 配置；强制注入 NO_PROXY（127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16）；写前自动备份，支持 --unbind --apply 逐字节还原。{}",
-                    "Writes local proxy and weir mcp config; force-injects NO_PROXY (127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16); backs up before writing and supports byte-exact restore via --unbind --apply. {}"
-                ),
-                match console.sandbox.as_ref() {
-                    Some(_) => weir_text!(
-                        "沙箱演练：仅写入 --config-root 目录（不触碰真实用户目录）。",
-                        "Sandbox: writes only under --config-root (real user directories untouched)."
-                    ),
-                    None => weir_text!(
-                        "默认仅预览不写入；取消勾选后按 Full 闸门落盘。",
-                        "Dry-run by default; uncheck to write under the Full gate."
-                    ),
-                }
-            ),
-        };
-
-        let exec_label = if running {
-            weir_text!("[ 运行中… ]", "[ Running… ]").to_string()
-        } else if module == ConsoleModule::Audit {
-            weir_text!("[ 执行体检 ]", "[ Run audit ]").to_string()
-        } else {
-            weir_text!("[ 执行集成 ]", "[ Run integration ]").to_string()
-        };
-        let weak_exec = cx.weak_entity();
-
-        term_box()
-            .w(px(right_w))
-            .flex_shrink_0()
-            .h_full()
-            .p(px(if compact { 9. } else { 12. }))
-            .gap(px(4.))
-            .overflow_hidden()
-            .child(
-                h_flex()
+                let weak_ai = cx.weak_entity();
+                v_flex()
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(badge_title(weir_text!(
-                        "参数配置 · 配置.JSON",
-                        "Parameters · config.json"
-                    )))
-                    .child(
-                        div()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(9.5))
-                            .text_color(c(C_DIM))
-                            .child("CONFIG"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
                     .gap(px(8.))
-                    .child(term_tab(
-                        ("console-mode-audit", 0),
-                        weir_text!("[ 安全体检 ]", "[ Security audit ]"),
-                        module == ConsoleModule::Audit,
+                    .child(targets)
+                    .child(
+                        div().w_full().h(px(1.)).bg(p.border),
+                    )
+                    .child(check_row(
+                        ("console-ai-forced", 5),
+                        true,
+                        true,
+                        weir_text!("自动注入 NO_PROXY", "Auto-inject NO_PROXY"),
+                        p,
+                        |_, _, _| {},
+                    ))
+                    .child(check_row(
+                        ("console-ai-mcp", 6),
+                        console.with_mcp,
+                        running,
+                        weir_text!("同时接入 MCP", "Also configure MCP"),
+                        p,
                         move |_: &ClickEvent, _window, cx| {
-                            let _ = weak_mode_audit.update(cx, |app, cx| {
+                            let _ = weak_mcp.update(cx, |app, cx| {
                                 if let Some(console) = app.console.as_mut()
                                     && !console.running
                                 {
-                                    console.module = ConsoleModule::Audit;
+                                    console.with_mcp = !console.with_mcp;
                                 }
                                 cx.notify();
                             });
                         },
                     ))
-                    .child(term_tab(
-                        ("console-mode-ai", 1),
-                        weir_text!("[ AI 集成 ]", "[ AI integration ]"),
-                        module == ConsoleModule::Ai,
+                    .child(check_row(
+                        ("console-ai-dry", 7),
+                        console.dry_run,
+                        running,
+                        weir_text!("仅预览不写入", "Preview only"),
+                        p,
                         move |_: &ClickEvent, _window, cx| {
-                            let _ = weak_mode_ai.update(cx, |app, cx| {
+                            let _ = weak_dry.update(cx, |app, cx| {
                                 if let Some(console) = app.console.as_mut()
                                     && !console.running
                                 {
-                                    console.module = ConsoleModule::Ai;
+                                    console.dry_run = !console.dry_run;
                                 }
                                 cx.notify();
                             });
                         },
-                    )),
-            )
-            .child(section_rule())
-            .child(checks)
-            .child(section_rule())
+                    ))
+                    .child(
+                        Button::new("console-run-ai")
+                            .small()
+                            .primary()
+                            .w_full()
+                            .h(px(34.))
+                            .rounded(px(9.))
+                            .label(weir_text!("运行集成", "Run integration"))
+                            .disabled(running)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_ai.update(cx, |app, cx| {
+                                    app.start_console_run(window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(16.))
+                            .text_color(p.faint)
+                            .child(weir_text!(
+                                "默认仅预览，写前自动备份；强制注入回环与内网 NO_PROXY。",
+                                "Preview by default with pre-write backups; loopback and private NO_PROXY are forced."
+                            )),
+                    )
+                    .into_any_element()
+            }
+            ConsoleModule::Shortcuts => {
+                let mut groups = v_flex().w_full().gap(px(4.));
+                let mut last_category = "";
+                for (ix, shortcut) in CONSOLE_SHORTCUTS.iter().enumerate() {
+                    if shortcut.category != last_category {
+                        last_category = shortcut.category;
+                        if ix > 0 {
+                            groups = groups.child(div().w_full().h(px(1.)).bg(p.border));
+                        }
+                        groups = groups.child(
+                            div()
+                                .pt(px(4.))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.faint)
+                                .child(shortcut.category),
+                        );
+                    }
+                    let weak_shortcut = cx.weak_entity();
+                    let command = shortcut.command;
+                    let is_template = shortcut.run == ShortcutRun::Template;
+                    let label = command.strip_prefix("weir ").unwrap_or(command);
+                    groups = groups.child(
+                        div()
+                            .id(("console-shortcut", ix))
+                            .role(Role::Button)
+                            .aria_label(command)
+                            .cursor_pointer()
+                            .w_full()
+                            .min_h(px(30.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .rounded(px(8.))
+                            .text_size(px(11.5))
+                            .text_color(p.fg)
+                            .hover(move |style| style.bg(p.hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_shortcut.update(cx, |app, cx| {
+                                    app.run_console_shortcut(command, window, cx);
+                                });
+                            })
+                            .child(div().min_w_0().truncate().child(label))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(9.5))
+                                    .text_color(p.faint)
+                                    .child(if is_template {
+                                        weir_text!("填入", "Fill")
+                                    } else {
+                                        weir_text!("运行", "Run")
+                                    }),
+                            ),
+                    );
+                }
+                groups.into_any_element()
+            }
+        };
+
+        card_surface(p)
+            .w(px(if compact {
+                COMPACT_SIDEBAR_WIDTH
+            } else {
+                SIDEBAR_WIDTH
+            }))
+            .flex_shrink_0()
+            .h_full()
+            .p(px(10.))
+            .gap(px(10.))
+            .overflow_hidden()
+            .child(module_bar)
             .child(
                 v_flex()
+                    .id("console-sidebar-scroll")
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .gap(px(3.))
-                    .pb(px(8.))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(9.5))
-                            .text_color(c(C_DIM))
-                            .child(weir_text!("MODULE INFO · 模块信息", "MODULE INFO")),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(9.5))
-                            .line_height(px(14.))
-                            .text_color(c(C_GRAY))
-                            .child(info_text),
-                    ),
-            )
-            .child(
-                div()
-                    .id("console-execute")
-                    .role(Role::Button)
-                    .aria_label(exec_label.clone())
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(40.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .border_color(c(if can_run { C_WHITE } else { C_BORDER_SOFT }))
-                    .bg(c(if can_run { C_WHITE } else { 0x181818 }))
-                    .text_color(c(if can_run { C_BG } else { C_DIM }))
-                    .font_family(MONO_FAMILY)
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::BOLD)
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_exec.update(cx, |app, cx| {
-                            app.start_console_run(window, cx);
-                        });
-                    })
-                    .child(exec_label),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .h(px(50.))
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .px(px(4.))
-                    .py(px(3.))
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(9.5))
-                            .line_height(px(12.))
-                            .text_color(c(C_DIM))
-                            .child(weir_text!(
-                                "STATUS LOG · 迷你状态日志",
-                                "STATUS LOG · mini log"
-                            )),
-                    )
-                    .children(
-                        console
-                            .mini_log
-                            .iter()
-                            .skip(console.mini_log.len().saturating_sub(2))
-                            .map(|line| {
-                                div()
-                                    .flex_shrink_0()
-                                    .w_full()
-                                    .truncate()
-                                    .font_family(MONO_FAMILY)
-                                    .text_size(px(9.))
-                                    .line_height(px(13.))
-                                    .text_color(c(C_GRAY))
-                                    .child(line.clone())
-                            }),
-                    ),
+                    .overflow_y_scrollbar()
+                    .px(px(2.))
+                    .pt(px(2.))
+                    .pb(px(20.))
+                    .child(body),
             )
     }
 
-    fn console_output(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn console_output_pane(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(self.dark);
         let Some(console) = self.console.as_ref() else {
-            return term_box();
+            return card_surface(p).flex_1().min_w_0().h_full();
         };
-        let _ = cx;
-        // Viewport height is an exact multiple of the 16 px row pitch; with the
-        // 4 px top padding and no bottom padding, scrolling to the bottom lands
-        // on row boundaries so the first and last visible rows are never clipped.
-        let rows = if compact { 8. } else { 10. };
-        let mut out = v_flex()
-            .id("console-output")
-            .w_full()
-            .h(px(rows * 16.))
-            .min_h_0()
-            .track_scroll(&console.scroll)
-            .overflow_y_scroll()
-            .px(px(2.))
-            .pt(px(4.));
-        if console.lines.is_empty() {
-            out = out
-                .items_center()
-                .justify_center()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .font_family(MONO_FAMILY)
-                        .text_size(px(11.5))
-                        .text_color(c(C_GRAY))
-                        .child(weir_text!("等待执行…", "Waiting to run…")),
-                )
-                .child(
-                    div()
-                        .font_family(MONO_FAMILY)
-                        .text_size(px(10.))
-                        .text_color(c(C_DIM))
-                        .child(weir_text!(
-                            "所有按钮均经子进程调用 weir.exe CLI；UI 不复制业务逻辑",
-                            "Every button calls the weir.exe CLI as a child process; the UI duplicates no business logic"
-                        )),
-                );
-        } else {
-            for line in &console.lines {
-                out = out.child(
-                    div()
-                        .flex_shrink_0()
-                        .w_full()
-                        .font_family(MONO_FAMILY)
-                        .text_size(px(if compact { 10. } else { 10.5 }))
-                        .line_height(px(16.))
-                        .text_color(line_color(line.kind))
-                        .when(
-                            line.kind == LineKind::Command || line.kind == LineKind::Summary,
-                            |this| this.font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(line.text.clone()),
-                );
-            }
-        }
-        term_box()
-            .w_full()
-            .flex_shrink_0()
-            .p(px(if compact { 8. } else { 10. }))
-            .gap(px(6.))
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(badge_title(weir_text!("输出流", "Output stream")))
-                    .child(
-                        div()
-                            .font_family(MONO_FAMILY)
-                            .text_size(px(9.5))
-                            .text_color(c(C_DIM))
-                            .child(weir_text!(
-                                "STDOUT / STDERR · REAL-TIME · 脱敏结构化摘要",
-                                "STDOUT / STDERR · REAL-TIME · redacted structured summary"
-                            )),
-                    ),
-            )
-            .child(section_rule())
-            .child(out)
-    }
-
-    fn console_shortcut_strip(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(console) = self.console.as_ref() else {
-            return term_box();
-        };
-        let running = console.running;
-        let draft = console.command_draft.clone();
-        let mut chips = h_flex().w_full().items_center().gap(px(3.)).flex_wrap();
-        let mut last_category = "";
-        for (ix, shortcut) in CONSOLE_SHORTCUTS.iter().enumerate() {
-            if shortcut.category != last_category {
-                if !last_category.is_empty() {
-                    chips = chips.child(div().w(px(4.)));
-                }
-                last_category = shortcut.category;
-                chips = chips.child(
-                    div()
-                        .font_family(MONO_FAMILY)
-                        .text_size(px(8.))
-                        .text_color(c(C_DIM))
-                        .pr(px(1.))
-                        .child(shortcut.category),
-                );
-            }
-            let weak = cx.weak_entity();
-            let command = shortcut.command;
-            let chip_label = command.strip_prefix("weir ").unwrap_or(command);
-            let is_template = shortcut.run == ShortcutRun::Template;
-            chips = chips.child(
-                div()
-                    .id(("console-shortcut", ix))
-                    .role(Role::Button)
-                    .aria_label(format!(
-                        "{command} · {}",
-                        if is_template { "template" } else { "run" }
-                    ))
-                    .cursor_pointer()
-                    .h(px(19.))
-                    .px(px(3.))
-                    .flex()
-                    .items_center()
-                    .border_1()
-                    .border_color(c(C_BORDER_SOFT))
-                    .bg(c(C_BG))
-                    .hover(|style| style.bg(c(0x1C1C1C)).border_color(c(C_BORDER)))
-                    .font_family(MONO_FAMILY)
-                    .text_size(px(8.))
-                    .text_color(c(if is_template { C_GRAY } else { C_TEXT }))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |app, cx| {
-                            app.run_console_shortcut(command, window, cx);
-                        });
-                    })
-                    .child(chip_label),
-            );
-        }
-        let weak_exec = cx.weak_entity();
+        let stats = console_stats(&console.lines);
+        let filter = console.filter;
+        let has_lines = !console.lines.is_empty();
+        let has_issues = console
+            .lines
+            .iter()
+            .any(|line| console_line_is_issue(line.kind));
+        let has_report = console.report_path.is_some();
+        let copied_all = console.copy_feedback_matches("all");
+        let copied_issues = console.copy_feedback_matches("issues");
+        let weak_all = cx.weak_entity();
+        let weak_issues = cx.weak_entity();
+        let weak_report = cx.weak_entity();
         let weak_clear = cx.weak_entity();
-        let has_draft = !draft.is_empty();
-        let draft_label = if has_draft {
-            draft.clone()
-        } else {
-            weir_text!(
-                "点击上方模板填入，或直接输入 weir 命令后回车…",
-                "Click a template above or type a weir command and press Enter…"
-            )
-            .to_string()
-        };
-        let prompt = h_flex()
-            .w_full()
+        let weak_filter_all = cx.weak_entity();
+        let weak_filter_issues = cx.weak_entity();
+
+        let toolbar_left = h_flex()
             .items_center()
             .gap(px(6.))
-            .h(px(26.))
-            .px(px(7.))
-            .border_1()
-            .border_color(c(C_BORDER_SOFT))
-            .bg(c(C_BG))
+            .flex_wrap()
             .child(
-                div()
-                    .font_family(MONO_FAMILY)
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(c(C_WHITE))
-                    .child("$"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(MONO_FAMILY)
-                    .text_size(px(10.))
-                    .text_color(c(if has_draft { C_WHITE } else { C_DIM }))
-                    .child(draft_label),
-            )
-            .child(
-                div()
-                    .id("console-draft-run")
-                    .role(Role::Button)
-                    .aria_label(weir_text!("执行模板命令", "Run template command"))
-                    .cursor_pointer()
-                    .h(px(20.))
-                    .px(px(6.))
-                    .flex()
+                h_flex()
                     .items_center()
-                    .border_1()
-                    .border_color(c(if has_draft && !running {
-                        C_WHITE
-                    } else {
-                        C_BORDER_SOFT
-                    }))
-                    .font_family(MONO_FAMILY)
-                    .text_size(px(9.))
-                    .text_color(c(if has_draft && !running {
-                        C_WHITE
-                    } else {
-                        C_DIM
-                    }))
-                    .when(has_draft && !running, |this| {
-                        this.hover(|style| style.bg(c(C_WHITE)).text_color(c(C_BG)))
-                    })
-                    .on_click(move |_, window, cx| {
-                        if !has_draft || running {
-                            return;
-                        }
-                        let _ = weak_exec.update(cx, |app, cx| {
-                            app.execute_console_draft(window, cx);
-                        });
-                    })
-                    .child(weir_text!("[ 执行 ]", "[ Run ]")),
+                    .gap(px(5.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(8.))
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(div().size(px(6.)).rounded_full().bg(p.green))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .child(weir_text!("通过", "Pass")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FAMILY)
+                                    .font_features(tnum())
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .child(stats.pass.to_string()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(8.))
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(div().size(px(6.)).rounded_full().bg(p.amber))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .child(weir_text!("关注", "Warn")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FAMILY)
+                                    .font_features(tnum())
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .child(stats.warn.to_string()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(8.))
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(div().size(px(6.)).rounded_full().bg(p.red))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .child(weir_text!("失败", "Fail")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FAMILY)
+                                    .font_features(tnum())
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .child(stats.fail.to_string()),
+                            ),
+                    ),
             )
             .child(
-                div()
-                    .id("console-draft-clear")
-                    .role(Role::Button)
-                    .aria_label(weir_text!("清空模板命令", "Clear template command"))
-                    .cursor_pointer()
-                    .h(px(20.))
-                    .px(px(6.))
-                    .flex()
+                h_flex()
                     .items_center()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(9.))
                     .border_1()
-                    .border_color(c(C_BORDER_SOFT))
-                    .font_family(MONO_FAMILY)
-                    .text_size(px(9.))
-                    .text_color(c(C_GRAY))
-                    .hover(|style| style.bg(c(0x1C1C1C)))
-                    .on_click(move |_, _window, cx| {
-                        let _ = weak_clear.update(cx, |app, cx| app.clear_console_draft(cx));
-                    })
-                    .child(weir_text!("[ 清空 ]", "[ Clear ]")),
+                    .border_color(p.border)
+                    .bg(p.bg)
+                    .child(filter_tab(
+                        "console-filter-all",
+                        weir_text!("全部", "All"),
+                        filter == ConsoleFilter::All,
+                        ConsoleFilter::All,
+                        p,
+                        weak_filter_all,
+                    ))
+                    .child(filter_tab(
+                        "console-filter-issues",
+                        weir_text!("仅异常", "Issues"),
+                        filter == ConsoleFilter::Issues,
+                        ConsoleFilter::Issues,
+                        p,
+                        weak_filter_issues,
+                    )),
             );
-        term_box()
+
+        let toolbar_right = h_flex()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .child(
+                Button::new("console-copy-all")
+                    .small()
+                    .outline()
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .label(if copied_all {
+                        weir_text!("已复制", "Copied")
+                    } else {
+                        weir_text!("复制全部", "Copy all")
+                    })
+                    .disabled(!has_lines)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_all.update(cx, |app, cx| {
+                            app.copy_console_view(ConsoleCopyTarget::All, cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("console-copy-issues")
+                    .small()
+                    .outline()
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .label(if copied_issues {
+                        weir_text!("已复制", "Copied")
+                    } else {
+                        weir_text!("复制异常", "Copy issues")
+                    })
+                    .disabled(!has_issues)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_issues.update(cx, |app, cx| {
+                            app.copy_console_view(ConsoleCopyTarget::Issues, cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("console-open-report")
+                    .small()
+                    .outline()
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .label(weir_text!("打开报告", "Open report"))
+                    .disabled(!has_report)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_report.update(cx, |app, cx| {
+                            app.open_console_report(cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("console-clear-output")
+                    .small()
+                    .ghost()
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .label(weir_text!("清空", "Clear"))
+                    .disabled(!has_lines)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_clear.update(cx, |app, cx| {
+                            app.clear_console_output(cx);
+                        });
+                    }),
+            );
+
+        let toolbar = h_flex()
             .w_full()
-            .flex_shrink_0()
-            .px(px(if compact { 8. } else { 10. }))
-            .pt(px(if compact { 6. } else { 7. }))
-            .pb(px(0.))
-            .gap(px(4.))
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .flex_wrap()
+            .px(px(if compact { 10. } else { 14. }))
+            .py(px(9.))
+            .border_b_1()
+            .border_color(p.border)
+            .child(toolbar_left)
+            .child(toolbar_right);
+
+        let preview = if console.module == ConsoleModule::Ai {
+            preview_lines(&console.last_result)
+        } else {
+            Vec::new()
+        };
+        let mut body = v_flex()
+            .id("console-output")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .track_scroll(&console.scroll)
+            .overflow_y_scrollbar()
+            .px(px(if compact { 8. } else { 12. }))
+            .pt(px(10.))
+            .pb(px(20.))
+            .gap(px(4.));
+
+        if !preview.is_empty() {
+            body = body
+                .child(
+                    div()
+                        .px(px(8.))
+                        .pb(px(2.))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.faint)
+                        .child(weir_text!("集成预览", "Integration preview")),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(1.))
+                        .pb(px(8.))
+                        .children(preview.into_iter().map(|(kind, text)| {
+                            div()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .bg(p.bg)
+                                .font_family(MONO_FAMILY)
+                                .text_size(px(if compact { 10. } else { 10.5 }))
+                                .line_height(px(17.))
+                                .text_color(line_color(kind, p))
+                                .child(text)
+                        })),
+                );
+        }
+
+        let visible = filtered_console_lines(&console.lines, filter);
+        if visible.is_empty() {
+            let message = if has_lines && filter == ConsoleFilter::Issues {
+                weir_text!("当前视图没有异常项", "No issues in the current view")
+            } else {
+                weir_text!("等待执行…", "Waiting to run…")
+            };
+            body = body.child(
+                v_flex()
+                    .flex_1()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .py(px(64.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted)
+                            .child(message),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.faint)
+                            .child(weir_text!(
+                                "顶部输入 weir 命令或从左侧运行操作；输出可单行复制或按当前过滤视图 Ctrl+C 复制。",
+                                "Type a weir command above or run an action from the sidebar; click a line or press Ctrl+C to copy the current view."
+                            )),
+                    ),
+            );
+        } else {
+            for (ix, line) in console.lines.iter().enumerate() {
+                if filter == ConsoleFilter::Issues && !console_line_is_issue(line.kind) {
+                    continue;
+                }
+                let key = format!("line:{ix}");
+                let copied = console.copy_feedback_matches(&key);
+                let weak_line = cx.weak_entity();
+                let text = line.text.clone();
+                let kind = line.kind;
+                body = body.child(
+                    h_flex()
+                        .id(("console-line", ix))
+                        .role(Role::Button)
+                        .aria_label(weir_text!("复制该行", "Copy line"))
+                        .group("console-line")
+                        .cursor_pointer()
+                        .w_full()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(10.))
+                        .rounded(px(6.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .hover(move |style| style.bg(p.hover))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_line.update(cx, |app, cx| {
+                                app.copy_console_line(ix, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(MONO_FAMILY)
+                                .text_size(px(if compact { 11. } else { 11.5 }))
+                                .line_height(px(18.))
+                                .text_color(line_color(kind, p))
+                                .when(
+                                    matches!(kind, LineKind::Command | LineKind::Summary),
+                                    |this| this.font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(text),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .pt(px(2.))
+                                .text_size(px(10.))
+                                .text_color(if copied { p.green } else { p.faint })
+                                .opacity(if copied { 1.0 } else { 0.65 })
+                                .group_hover("console-line", |style| style.opacity(1.0))
+                                .child(if copied {
+                                    weir_text!("已复制", "Copied")
+                                } else {
+                                    weir_text!("复制", "Copy")
+                                }),
+                        ),
+                );
+            }
+        }
+
+        card_surface(p)
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .overflow_hidden()
-            .child(chips)
-            .child(prompt)
+            .child(toolbar)
+            .child(body)
     }
 
     pub(crate) fn render_console(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let compact = is_compact(window);
-        let right_w = if compact { 320. } else { 392. };
+        let p = palette(self.dark);
         let Some(_) = self.console.as_ref() else {
-            return div().size_full().bg(c(C_BG)).into_any_element();
+            return div().size_full().bg(p.bg).into_any_element();
         };
         v_flex()
             .size_full()
@@ -1303,30 +1177,22 @@ impl WeirApp {
             .on_action(cx.listener(Self::on_go_proxies))
             .on_action(cx.listener(Self::on_go_traffic))
             .on_action(cx.listener(Self::on_go_settings))
-            .bg(c(C_BG))
-            .text_color(c(C_WHITE))
-            .font_family(MONO_FAMILY)
-            .text_size(px(12.))
-            .rounded(px(0.))
-            .child(self.console_header(cx))
-            .child(self.console_shortcut_strip(compact, cx))
+            .bg(p.bg)
+            .text_color(p.fg)
+            .font_family(SANS_FAMILY)
+            .text_size(px(12.5))
+            .child(self.console_header(compact, cx))
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p(px(if compact { 8. } else { 10. }))
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(px(8.))
-                            .child(self.console_left(compact, cx))
-                            .child(self.console_right(right_w, compact, cx)),
-                    )
-                    .child(self.console_output(compact, cx)),
+                    .gap(px(if compact { 10. } else { 14. }))
+                    .px(px(if compact { 10. } else { 18. }))
+                    .pt(px(if compact { 8. } else { 12. }))
+                    .pb(px(if compact { 12. } else { 18. }))
+                    .child(self.console_sidebar(compact, cx))
+                    .child(self.console_output_pane(compact, cx)),
             )
             .into_any_element()
     }

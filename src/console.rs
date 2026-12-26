@@ -1,4 +1,4 @@
-//! On-demand pure-black CLI console (state + subprocess orchestration).
+//! On-demand theme-native CLI console (state + subprocess orchestration).
 //! Every action spawns the real `weir.exe` binary and streams its stdout /
 //! stderr; the UI never duplicates audit/ai business logic.
 
@@ -83,6 +83,7 @@ pub const AI_TARGET_DEFS: [(&str, &str, &str); 5] = [
 pub(crate) enum ConsoleModule {
     Audit,
     Ai,
+    Shortcuts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +103,146 @@ pub(crate) enum LineKind {
 pub(crate) struct ConsoleLine {
     pub kind: LineKind,
     pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ConsoleFilter {
+    #[default]
+    All,
+    Issues,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConsoleStats {
+    pub pass: usize,
+    pub warn: usize,
+    pub fail: usize,
+}
+
+pub(crate) fn console_line_is_issue(kind: LineKind) -> bool {
+    matches!(
+        kind,
+        LineKind::Warn | LineKind::Leak | LineKind::Fail | LineKind::Summary
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsoleCopyTarget {
+    All,
+    Issues,
+    Current,
+}
+
+pub(crate) fn filtered_console_lines(
+    lines: &[ConsoleLine],
+    filter: ConsoleFilter,
+) -> Vec<&ConsoleLine> {
+    lines
+        .iter()
+        .filter(|line| match filter {
+            ConsoleFilter::All => true,
+            ConsoleFilter::Issues => console_line_is_issue(line.kind),
+        })
+        .collect()
+}
+
+pub(crate) fn console_export_text(lines: &[ConsoleLine], filter: ConsoleFilter) -> String {
+    filtered_console_lines(lines, filter)
+        .into_iter()
+        .map(console_single_line_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn console_single_line_text(line: &ConsoleLine) -> String {
+    line.text.clone()
+}
+
+pub(crate) fn console_stats(lines: &[ConsoleLine]) -> ConsoleStats {
+    let mut stats = ConsoleStats::default();
+    for line in lines {
+        match line.kind {
+            LineKind::Pass => stats.pass += 1,
+            LineKind::Warn | LineKind::Leak => stats.warn += 1,
+            LineKind::Fail => stats.fail += 1,
+            _ => {}
+        }
+    }
+    stats
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConsoleHistory {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+    stash: Option<String>,
+}
+
+impl ConsoleHistory {
+    pub(crate) const MAX_ENTRIES: usize = 64;
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
+    pub(crate) fn record(&mut self, command: &str) -> bool {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(position) = self.entries.iter().position(|item| item == trimmed) {
+            self.entries.remove(position);
+        }
+        self.entries.push(trimmed.to_string());
+        if self.entries.len() > Self::MAX_ENTRIES {
+            let overflow = self.entries.len() - Self::MAX_ENTRIES;
+            self.entries.drain(0..overflow);
+        }
+        self.reset_navigation();
+        true
+    }
+
+    pub(crate) fn navigate(&mut self, key: &str, draft: &mut String) -> bool {
+        match key {
+            "up" => {
+                if self.entries.is_empty() {
+                    return false;
+                }
+                let current = draft.clone();
+                let next = match self.cursor {
+                    Some(0) => 0,
+                    Some(index) => index - 1,
+                    None => {
+                        self.stash = Some(current);
+                        self.entries.len() - 1
+                    }
+                };
+                self.cursor = Some(next);
+                *draft = self.entries[next].clone();
+                true
+            }
+            "down" => {
+                let Some(index) = self.cursor else {
+                    return false;
+                };
+                if index + 1 < self.entries.len() {
+                    self.cursor = Some(index + 1);
+                    *draft = self.entries[index + 1].clone();
+                } else {
+                    self.cursor = None;
+                    *draft = self.stash.take().unwrap_or_default();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn reset_navigation(&mut self) {
+        self.cursor = None;
+        self.stash = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,12 +435,14 @@ pub(crate) fn apply_console_key(
 
 pub struct ConsoleState {
     pub(crate) module: ConsoleModule,
+    pub(crate) filter: ConsoleFilter,
     pub(crate) audit_checks: [bool; 4],
     pub(crate) ai_targets: [bool; 5],
     pub(crate) with_mcp: bool,
     pub(crate) dry_run: bool,
     pub(crate) sandbox: Option<String>,
     pub(crate) command_draft: String,
+    pub(crate) history: ConsoleHistory,
     pub(crate) running: bool,
     pub(crate) lines: Vec<ConsoleLine>,
     pub(crate) scroll: ScrollHandle,
@@ -309,6 +452,8 @@ pub struct ConsoleState {
     pub(crate) last_error: Option<String>,
     pub(crate) last_exit: Option<i32>,
     pub(crate) last_elapsed_ms: Option<u64>,
+    pub(crate) report_path: Option<String>,
+    pub(crate) copy_feedback: Option<(String, Instant)>,
     pub(crate) started_at: Option<Instant>,
     exit_code: Option<Option<i32>>,
     readers_pending: usize,
@@ -320,12 +465,14 @@ impl ConsoleState {
     pub(crate) fn new(sandbox: Option<String>) -> Self {
         Self {
             module: ConsoleModule::Audit,
+            filter: ConsoleFilter::All,
             audit_checks: [true; 4],
             ai_targets: [true; 5],
             with_mcp: true,
             dry_run: true,
             sandbox,
             command_draft: String::new(),
+            history: ConsoleHistory::default(),
             running: false,
             lines: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -341,12 +488,36 @@ impl ConsoleState {
             last_error: None,
             last_exit: None,
             last_elapsed_ms: None,
+            report_path: None,
+            copy_feedback: None,
             started_at: None,
             exit_code: None,
             readers_pending: 0,
             rx: None,
             child: None,
         }
+    }
+
+    pub(crate) fn clear_output(&mut self) {
+        self.lines.clear();
+        self.stage_status.clear();
+        self.last_result = None;
+        self.last_error = None;
+        self.last_exit = None;
+        self.last_elapsed_ms = None;
+        self.report_path = None;
+        self.filter = ConsoleFilter::All;
+        self.copy_feedback = None;
+    }
+
+    pub(crate) fn set_copy_feedback(&mut self, key: impl Into<String>) {
+        self.copy_feedback = Some((key.into(), Instant::now()));
+    }
+
+    pub(crate) fn copy_feedback_matches(&self, key: &str) -> bool {
+        self.copy_feedback.as_ref().is_some_and(|(current, at)| {
+            current == key && at.elapsed() < Duration::from_millis(1400)
+        })
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -365,6 +536,9 @@ impl ConsoleState {
         let mut line: String = text.into().chars().take(1200).collect();
         line = line.replace(['\r', '\n'], " ");
         line = sanitize_console_text(&line);
+        if let Some(rest) = line.strip_prefix("■ ") {
+            line = rest.to_string();
+        }
         self.lines.push(ConsoleLine { kind, text: line });
         if self.lines.len() > 400 {
             let overflow = self.lines.len() - 400;
@@ -395,6 +569,14 @@ impl ConsoleState {
                     && let Ok(value) = serde_json::from_str::<Value>(trimmed)
                 {
                     self.last_result = Some(value.clone());
+                    if let Some(saved) = value
+                        .pointer("/data/saved_report")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                    {
+                        self.report_path = Some(saved.to_string());
+                    }
                     let lines = summarize_result(&value);
                     if value.get("ok").and_then(Value::as_bool) != Some(true) {
                         self.last_error = value
@@ -1159,13 +1341,27 @@ impl WeirApp {
             return;
         }
         if let Some(args) = shortcut_args(command) {
+            if let Some(console) = self.console.as_mut() {
+                console.history.record(command);
+            }
             self.start_console_args(args, window, cx);
             return;
         }
         if let Some(console) = self.console.as_mut() {
             console.command_draft = command.to_string();
+            console.history.reset_navigation();
             console.push_mini(format!("TEMPLATE · {command}"));
             cx.notify();
+        }
+    }
+
+    pub(crate) fn run_console_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(module) = self.console.as_ref().map(|console| console.module) else {
+            return;
+        };
+        match module {
+            ConsoleModule::Audit | ConsoleModule::Ai => self.start_console_run(window, cx),
+            ConsoleModule::Shortcuts => self.execute_console_draft(window, cx),
         }
     }
 
@@ -1177,12 +1373,18 @@ impl WeirApp {
             return;
         }
         let draft = console.command_draft.clone();
+        let typed = draft.trim().to_string();
         match parse_console_command(&draft) {
             Ok(args) => {
+                if let Some(console) = self.console.as_mut() {
+                    console.history.record(&typed);
+                    console.history.reset_navigation();
+                }
                 self.start_console_args(args, window, cx);
             }
             Err(message) => {
                 if let Some(console) = self.console.as_mut() {
+                    console.history.reset_navigation();
                     console.push_line(LineKind::Fail, format!("■ {message}"));
                     console.push_mini(format!("ERROR · {message}"));
                 }
@@ -1191,11 +1393,115 @@ impl WeirApp {
         }
     }
 
-    pub(crate) fn clear_console_draft(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn clear_console_output(&mut self, cx: &mut Context<Self>) {
         if let Some(console) = self.console.as_mut() {
-            console.command_draft.clear();
+            console.clear_output();
+            console.push_mini(weir_text!(
+                "CLEARED · 输出已清空",
+                "CLEARED · output cleared"
+            ));
             cx.notify();
         }
+    }
+
+    pub(crate) fn stop_console_run(&mut self, cx: &mut Context<Self>) {
+        let Some(console) = self.console.as_mut() else {
+            return;
+        };
+        if !console.running {
+            return;
+        }
+        let elapsed = console
+            .started_at
+            .take()
+            .map(|started| started.elapsed().as_millis() as u64);
+        console.shutdown();
+        console.readers_pending = 0;
+        console.exit_code = None;
+        console.last_exit = None;
+        console.last_elapsed_ms = elapsed;
+        console.push_line(
+            LineKind::Warn,
+            weir_text!("已停止当前命令", "Stopped the running command").to_string(),
+        );
+        console.push_mini(weir_text!("STOPPED · 已停止", "STOPPED · cancelled"));
+        cx.notify();
+    }
+
+    pub(crate) fn copy_console_view(
+        &mut self,
+        target: ConsoleCopyTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(console) = self.console.as_ref() else {
+            return false;
+        };
+        let (filter, key) = match target {
+            ConsoleCopyTarget::All => (ConsoleFilter::All, "all"),
+            ConsoleCopyTarget::Issues => (ConsoleFilter::Issues, "issues"),
+            ConsoleCopyTarget::Current => match console.filter {
+                ConsoleFilter::All => (ConsoleFilter::All, "all"),
+                ConsoleFilter::Issues => (ConsoleFilter::Issues, "issues"),
+            },
+        };
+        let text = console_export_text(&console.lines, filter);
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(console) = self.console.as_mut() {
+            console.set_copy_feedback(key);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn copy_console_line(&mut self, line_ix: usize, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self
+            .console
+            .as_ref()
+            .and_then(|console| console.lines.get(line_ix))
+            .map(console_single_line_text)
+        else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(console) = self.console.as_mut() {
+            console.set_copy_feedback(format!("line:{line_ix}"));
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn open_console_report(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.mock_mode {
+            return false;
+        }
+        let Some(display) = self
+            .console
+            .as_ref()
+            .and_then(|console| console.report_path.clone())
+        else {
+            return false;
+        };
+        let Some(path) = resolve_console_report_path(&display) else {
+            return false;
+        };
+        if !path.exists() {
+            return false;
+        }
+        crate::runtime::open_url(&path.to_string_lossy());
+        if let Some(console) = self.console.as_mut() {
+            console.push_mini(weir_text!(
+                "OPENED · 报告已打开",
+                "OPENED · report launched"
+            ));
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn handle_console_command_key(
@@ -1207,17 +1513,44 @@ impl WeirApp {
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
         let has_shortcut_modifier = modifiers.control || modifiers.alt || modifiers.platform;
+        if key.eq_ignore_ascii_case("c")
+            && modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+        {
+            return self.copy_console_view(ConsoleCopyTarget::Current, cx);
+        }
+        if !has_shortcut_modifier && matches!(key, "up" | "down") {
+            let handled = {
+                let Some(console) = self.console.as_mut() else {
+                    return false;
+                };
+                if console.running {
+                    false
+                } else {
+                    console.history.navigate(key, &mut console.command_draft)
+                }
+            };
+            if handled {
+                cx.notify();
+            }
+            return handled;
+        }
         let action = {
             let Some(console) = self.console.as_mut() else {
                 return false;
             };
-            apply_console_key(
+            let action = apply_console_key(
                 &mut console.command_draft,
                 console.running,
                 key,
                 event.keystroke.key_char.as_deref(),
                 has_shortcut_modifier,
-            )
+            );
+            if action == ConsoleKeyAction::Consumed {
+                console.history.reset_navigation();
+            }
+            action
         };
         match action {
             ConsoleKeyAction::Ignored => false,
@@ -1256,6 +1589,10 @@ impl WeirApp {
             return;
         };
         if console.running {
+            return;
+        }
+        if console.module == ConsoleModule::Shortcuts {
+            self.execute_console_draft(window, cx);
             return;
         }
         let args: Vec<String> = match console.module {
@@ -1324,6 +1661,10 @@ impl WeirApp {
                 }
                 args
             }
+            ConsoleModule::Shortcuts => {
+                self.execute_console_draft(window, cx);
+                return;
+            }
         };
         self.start_console_args(args, window, cx);
     }
@@ -1348,18 +1689,13 @@ impl WeirApp {
         if console.running {
             return;
         }
-        console.lines.clear();
-        console.stage_status.clear();
-        console.last_result = None;
-        console.last_error = None;
-        console.last_exit = None;
-        console.last_elapsed_ms = None;
+        console.clear_output();
         console.exit_code = None;
         console.readers_pending = 2;
         console.running = true;
         console.started_at = Some(Instant::now());
         let display = sanitize_console_text(&format!("weir.exe {}", display_args(&args)));
-        console.push_line(LineKind::Command, format!("$ {display}"));
+        console.push_line(LineKind::Command, display.clone());
         console.push_mini(format!("RUNNING · {}", display));
         match spawn_weir(&args) {
             Ok((child, rx)) => {
@@ -1387,6 +1723,13 @@ impl WeirApp {
         let Some(console) = self.console.as_mut() else {
             return;
         };
+        let feedback_expired = console
+            .copy_feedback
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(1400));
+        if feedback_expired {
+            console.copy_feedback = None;
+        }
         let mut messages: Vec<ConsoleMsg> = Vec::new();
         if let Some(rx) = console.rx.as_ref() {
             while let Ok(message) = rx.try_recv() {
@@ -1397,6 +1740,9 @@ impl WeirApp {
             }
         }
         if messages.is_empty() {
+            if feedback_expired {
+                cx.notify();
+            }
             return;
         }
         for message in messages {
@@ -1415,6 +1761,20 @@ impl WeirApp {
         console.scroll.scroll_to_bottom();
         cx.notify();
     }
+}
+
+/// Resolves a redacted `runtime\...` report path emitted by the CLI.
+pub(crate) fn resolve_console_report_path(display: &str) -> Option<PathBuf> {
+    let normalized = display.trim().replace('/', "\\");
+    let relative = normalized.strip_prefix("runtime\\").unwrap_or(&normalized);
+    if relative.is_empty()
+        || relative
+            .split('\\')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return None;
+    }
+    Some(crate::config::runtime_home().join(relative))
 }
 
 /// Extracts the `--dry-run` diff preview from the last `ai.bind` result for the
@@ -1754,5 +2114,115 @@ mod tests {
             invalid.contains("[redacted-url]"),
             "invalid console URL must use the redacted URL marker"
         );
+    }
+
+    #[test]
+    fn console_filter_exports_stats_and_single_line_copy_text() {
+        use super::{
+            ConsoleFilter, ConsoleLine, ConsoleStats, LineKind, console_export_text,
+            console_single_line_text, console_stats, filtered_console_lines,
+        };
+        let lines = vec![
+            ConsoleLine {
+                kind: LineKind::Command,
+                text: "weir.exe audit".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Pass,
+                text: "PASS domestic".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Warn,
+                text: "WARN fake-ip".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Leak,
+                text: "LEAK dns".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Fail,
+                text: "FAIL timeout".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Summary,
+                text: "Audit result WARN".into(),
+            },
+            ConsoleLine {
+                kind: LineKind::Info,
+                text: "advice".into(),
+            },
+        ];
+        assert_eq!(
+            filtered_console_lines(&lines, ConsoleFilter::All)
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "weir.exe audit",
+                "PASS domestic",
+                "WARN fake-ip",
+                "LEAK dns",
+                "FAIL timeout",
+                "Audit result WARN",
+                "advice"
+            ]
+        );
+        let issues = filtered_console_lines(&lines, ConsoleFilter::Issues);
+        assert_eq!(
+            issues
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "WARN fake-ip",
+                "LEAK dns",
+                "FAIL timeout",
+                "Audit result WARN"
+            ]
+        );
+        assert_eq!(
+            console_export_text(&lines, ConsoleFilter::All),
+            "weir.exe audit\nPASS domestic\nWARN fake-ip\nLEAK dns\nFAIL timeout\nAudit result WARN\nadvice"
+        );
+        assert_eq!(
+            console_export_text(&lines, ConsoleFilter::Issues),
+            "WARN fake-ip\nLEAK dns\nFAIL timeout\nAudit result WARN"
+        );
+        assert_eq!(console_single_line_text(&lines[2]), "WARN fake-ip");
+        assert_eq!(
+            console_stats(&lines),
+            ConsoleStats {
+                pass: 1,
+                warn: 2,
+                fail: 1
+            }
+        );
+    }
+
+    #[test]
+    fn console_history_navigation_dedupes_and_restores_draft() {
+        use super::ConsoleHistory;
+        let mut history = ConsoleHistory::default();
+        assert!(history.record("weir settings list"));
+        assert!(history.record("weir audit"));
+        assert!(history.record("weir settings list"));
+        assert!(!history.record("   "));
+        assert_eq!(
+            history.entries(),
+            &["weir audit".to_string(), "weir settings list".to_string()]
+        );
+        let mut draft = "partial".to_string();
+        assert!(history.navigate("up", &mut draft));
+        assert_eq!(draft, "weir settings list");
+        assert!(history.navigate("up", &mut draft));
+        assert_eq!(draft, "weir audit");
+        assert!(history.navigate("up", &mut draft));
+        assert_eq!(draft, "weir audit");
+        assert!(history.navigate("down", &mut draft));
+        assert_eq!(draft, "weir settings list");
+        assert!(history.navigate("down", &mut draft));
+        assert_eq!(draft, "partial");
+        assert!(!history.navigate("down", &mut draft));
+        assert!(!history.navigate("left", &mut draft));
     }
 }

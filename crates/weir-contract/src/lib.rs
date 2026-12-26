@@ -789,12 +789,19 @@ impl SubscriptionUsage {
 pub struct SubscriptionEntry {
     pub id: String,
     pub name: String,
+    /// User-defined remark; empty falls back to the fetched subscription name.
+    #[serde(default)]
+    pub remark: String,
     /// Host-only display form; path/query tokens are never exposed.
     pub host: String,
     #[serde(default)]
     pub active: bool,
     #[serde(default)]
     pub auto_update: bool,
+    /// Scheduled refresh period in hours; 0 means disabled and unknown values
+    /// fall back to the legacy 24-hour cadence.
+    #[serde(default)]
+    pub auto_interval_hours: u16,
     #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
@@ -1993,6 +2000,18 @@ mod tests {
         subs.as_object_mut().unwrap().remove("notice_seq");
         let legacy_subs: super::SubscriptionSnapshot = serde_json::from_value(subs).unwrap();
         assert_eq!(legacy_subs.notice_seq, 0);
+
+        let mut subs = serde_json::to_value(super::SubscriptionSnapshot {
+            entries: vec![super::SubscriptionEntry::default()],
+            ..super::SubscriptionSnapshot::default()
+        })
+        .unwrap();
+        let entry = subs["entries"][0].as_object_mut().unwrap();
+        entry.remove("remark");
+        entry.remove("auto_interval_hours");
+        let legacy_subs: super::SubscriptionSnapshot = serde_json::from_value(subs).unwrap();
+        assert_eq!(legacy_subs.entries[0].remark, "");
+        assert_eq!(legacy_subs.entries[0].auto_interval_hours, 0);
     }
 
     #[test]

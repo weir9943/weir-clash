@@ -469,6 +469,65 @@ struct HttpJob {
     proxy: Option<String>,
 }
 
+struct DomesticDirectOutcome {
+    status: &'static str,
+    detail: String,
+    reachable: bool,
+    fake_ip_blocked: bool,
+}
+
+fn classify_domestic_direct(
+    result: &Result<probe::HttpResult, ProbeError>,
+    takeover: &str,
+) -> DomesticDirectOutcome {
+    match result {
+        Ok(res) if (200..400).contains(&res.status) => DomesticDirectOutcome {
+            status: "PASS",
+            detail: format!(
+                weir_text!("HTTP {} · {} ms · 直连", "HTTP {} · {} ms · direct"),
+                res.status, res.ttfb_ms
+            ),
+            reachable: true,
+            fake_ip_blocked: false,
+        },
+        Ok(res) => DomesticDirectOutcome {
+            status: "FAIL",
+            detail: format!(
+                weir_text!("HTTP {} · {} ms · 直连", "HTTP {} · {} ms · direct"),
+                res.status, res.ttfb_ms
+            ),
+            reachable: false,
+            fake_ip_blocked: false,
+        },
+        Err(err) if err.kind == ProbeErrorKind::FakeIp => {
+            let scope = if takeover == "tun" {
+                weir_text!("TUN + Fake-IP 接管态", "TUN + Fake-IP takeover")
+            } else {
+                weir_text!("Fake-IP 虚拟网卡接管态", "Fake-IP virtual adapter takeover")
+            };
+            DomesticDirectOutcome {
+                status: "WARN",
+                detail: format!(
+                    weir_text!(
+                        "{}；直连基线被虚拟网卡拦截属预期行为（{}）",
+                        "{}; the direct baseline is intercepted by the virtual adapter as expected ({})"
+                    ),
+                    error_text(err),
+                    scope
+                ),
+                reachable: false,
+                fake_ip_blocked: true,
+            }
+        }
+        Err(err) => DomesticDirectOutcome {
+            status: "FAIL",
+            detail: format!(weir_text!("{} · 直连", "{} · direct"), error_text(err)),
+            reachable: false,
+            fake_ip_blocked: false,
+        },
+    }
+}
+
 fn check_connectivity(
     cfg: &AuditConfig,
     ctx: &RuntimeContext,
@@ -526,6 +585,7 @@ fn check_connectivity(
     let mut items: Vec<Value> = Vec::new();
     let mut dom_ok = 0usize;
     let mut dom_n = 0usize;
+    let mut dom_fake_ip = 0usize;
     let mut ov_ok = 0usize;
     let mut ov_n = 0usize;
     let mut ai_ok = 0usize;
@@ -536,37 +596,21 @@ fn check_connectivity(
         match job.kind {
             "domestic" => {
                 dom_n += 1;
-                let (status, detail) = match result {
-                    Ok(res) if (200..400).contains(&res.status) => {
-                        dom_ok += 1;
-                        (
-                            "PASS",
-                            format!(
-                                weir_text!("HTTP {} · {} ms · 直连", "HTTP {} · {} ms · direct"),
-                                res.status, res.ttfb_ms
-                            ),
-                        )
-                    }
-                    Ok(res) => (
-                        "FAIL",
-                        format!(
-                            weir_text!("HTTP {} · {} ms · 直连", "HTTP {} · {} ms · direct"),
-                            res.status, res.ttfb_ms
-                        ),
-                    ),
-                    Err(err) => (
-                        "FAIL",
-                        format!(weir_text!("{} · 直连", "{} · direct"), error_text(err)),
-                    ),
-                };
+                let outcome = classify_domestic_direct(result, ctx.takeover);
+                if outcome.reachable {
+                    dom_ok += 1;
+                }
+                if outcome.fake_ip_blocked {
+                    dom_fake_ip += 1;
+                }
                 items.push(item(
                     &format!("domestic:{host}"),
                     &format!(
                         weir_text!("国内直连 · {host}", "Domestic direct · {host}"),
                         host = host
                     ),
-                    status,
-                    detail,
+                    outcome.status,
+                    outcome.detail,
                 ));
             }
             "overseas" => {
@@ -868,6 +912,15 @@ fn check_connectivity(
         split_detail = split_detail
     );
     let mut advice = Vec::new();
+    if dom_fake_ip > 0 {
+        advice.push(
+            weir_text!(
+                "检测到 Fake-IP 虚拟网卡接管：国内直连基线被拦截属预期行为，已按 WARN 记录而非 FAIL",
+                "Fake-IP virtual adapter takeover detected: the domestic direct baseline is intercepted as expected and recorded as WARN rather than FAIL"
+            )
+            .to_string(),
+        );
+    }
     if items.iter().any(|v| v["status"] == "FAIL") {
         advice.push(
             weir_text!(
@@ -1969,5 +2022,57 @@ mod tests {
         assert_eq!(worst_status(["WARN", "FAIL", "LEAK"]), "FAIL");
         assert_eq!(worst_status(["PASS", "LEAK"]), "LEAK");
         assert_eq!(worst_status(["PASS", "PASS"]), "PASS");
+    }
+
+    #[test]
+    fn fake_ip_domestic_direct_is_warn_but_real_failures_stay_fail() {
+        let fake = Err(ProbeError::new(
+            ProbeErrorKind::FakeIp,
+            "resolved address is in the fake-ip range",
+            12,
+        ));
+        let outcome = classify_domestic_direct(&fake, "tun");
+        assert_eq!(
+            outcome.status, "WARN",
+            "TUN Fake-IP interception must not raise a hard FAIL"
+        );
+        assert!(outcome.fake_ip_blocked);
+        assert!(!outcome.reachable);
+        assert!(outcome.detail.contains("Fake-IP"));
+        assert!(
+            outcome
+                .detail
+                .contains(weir_text!("虚拟网卡", "virtual adapter"))
+        );
+
+        let timeout = Err(ProbeError::new(ProbeErrorKind::Timeout, "timed out", 1500));
+        let outcome = classify_domestic_direct(&timeout, "tun");
+        assert_eq!(
+            outcome.status, "FAIL",
+            "a real timeout must still be reported as FAIL"
+        );
+        assert!(!outcome.fake_ip_blocked);
+
+        let refused = Err(ProbeError::new(
+            ProbeErrorKind::Connection,
+            "connection refused",
+            18,
+        ));
+        let outcome = classify_domestic_direct(&refused, "tun");
+        assert_eq!(
+            outcome.status, "FAIL",
+            "a real connection failure must still be reported as FAIL"
+        );
+
+        let ok = Ok(probe::HttpResult {
+            status: 200,
+            ttfb_ms: 18,
+            total_ms: 24,
+            body: String::new(),
+            truncated: false,
+        });
+        let outcome = classify_domestic_direct(&ok, "tun");
+        assert_eq!(outcome.status, "PASS");
+        assert!(outcome.reachable);
     }
 }
