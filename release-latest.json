@@ -1,49 +1,49 @@
 {
   "schema_version": 1,
-  "version": "0.3.5",
-  "tag": "v0.3.5",
-  "published_date": "2026-12-28",
+  "version": "0.3.6",
+  "tag": "v0.3.6",
+  "published_date": "2026-12-29",
   "repo": "weir9943/weir-clash",
   "mihomo_version": "v1.19.35",
   "assets": {
     "zh": {
       "setup": {
         "filename": "Weir-zh-Setup.exe",
-        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.5/Weir-zh-Setup.exe",
-        "size": 27301609,
-        "sha256": "5760ffd8d8e93a9648e9ea1c0f4612c3b6e32fcdfb8989cb1ae2b39e63f4d00a"
+        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.6/Weir-zh-Setup.exe",
+        "size": 27327070,
+        "sha256": "f2a62aa417ae297997acf9ce04417b849c80cc0c2ad8fd7f5c2d84bb938c9391"
       },
       "portable": {
         "filename": "Weir-zh-portable.zip",
-        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.5/Weir-zh-portable.zip",
-        "size": 40550909,
-        "sha256": "49c74f123c7aa201a76c4fe1db620ecda7469ca099685fcabf103c67f699f65c"
+        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.6/Weir-zh-portable.zip",
+        "size": 40594310,
+        "sha256": "69b909f465f337f5ac632111111518f249a83c0f617e00c1eeaa1acc866a0a8c"
       }
     },
     "en": {
       "setup": {
         "filename": "Weir-en-Setup.exe",
-        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.5/Weir-en-Setup.exe",
-        "size": 27272028,
-        "sha256": "af1840c93e30d8d32e890e42a696d8ed794899c0ebca376b97f8f27d81ed0c65"
+        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.6/Weir-en-Setup.exe",
+        "size": 27297135,
+        "sha256": "59629627af66ce686fa4ddc0d7188cc18ca5c20056d85b1b6e4d816104411b4e"
       },
       "portable": {
         "filename": "Weir-en-portable.zip",
-        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.5/Weir-en-portable.zip",
-        "size": 40497359,
-        "sha256": "b5532ca7f3a7a9414e6c970c46cce7000547fea1102d094b05db660e918092d0"
+        "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.6/Weir-en-portable.zip",
+        "size": 40543002,
+        "sha256": "9fbb47630496b9debce1711a372218ef0ede9b65e3438bd2cd02181bb78c6a29"
       }
     }
   },
   "verification": {
     "sha256sums": {
       "filename": "SHA256SUMS.txt",
-      "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.5/SHA256SUMS.txt",
-      "minisig_url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.5/SHA256SUMS.txt.minisig"
+      "url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.6/SHA256SUMS.txt",
+      "minisig_url": "https://github.com/weir9943/weir-clash/releases/download/v0.3.6/SHA256SUMS.txt.minisig"
     },
     "installer_signatures": {
-      "zh": "https://github.com/weir9943/weir-clash/releases/download/v0.3.5/Weir-zh-Setup.exe.minisig",
-      "en": "https://github.com/weir9943/weir-clash/releases/download/v0.3.5/Weir-en-Setup.exe.minisig"
+      "zh": "https://github.com/weir9943/weir-clash/releases/download/v0.3.6/Weir-zh-Setup.exe.minisig",
+      "en": "https://github.com/weir9943/weir-clash/releases/download/v0.3.6/Weir-en-Setup.exe.minisig"
     },
     "minisign_public_key": "RWT/9Pu9UTbUPxLbkzTA+S8M+I5qKbriAHEmsIaBTa4giD1thgdWhsR9"
   }
