@@ -78,6 +78,7 @@ pub struct ProbePolicy {
     allow_loopback_test: bool,
     allow_tun_fake_ip: bool,
     skip_local_dns_on_proxy: bool,
+    allow_basic_auth: bool,
 }
 
 impl ProbePolicy {
@@ -85,18 +86,21 @@ impl ProbePolicy {
         allow_loopback_test: false,
         allow_tun_fake_ip: false,
         skip_local_dns_on_proxy: false,
+        allow_basic_auth: false,
     };
     #[cfg(test)]
     pub(crate) const LOOPBACK_TEST: Self = Self {
         allow_loopback_test: true,
         allow_tun_fake_ip: false,
         skip_local_dns_on_proxy: false,
+        allow_basic_auth: false,
     };
     pub(crate) fn for_audit_takeover(takeover: &str) -> Self {
         Self {
             allow_loopback_test: false,
             allow_tun_fake_ip: takeover == "tun",
             skip_local_dns_on_proxy: false,
+            allow_basic_auth: false,
         }
     }
     pub(crate) fn for_audit_dns_echo(takeover: &str) -> Self {
@@ -133,7 +137,7 @@ struct ParsedUrl {
     host: String,
     port: u16,
     path: String,
-    has_userinfo: bool,
+    userinfo: Option<String>,
 }
 
 fn parse_url(url: &str) -> Option<ParsedUrl> {
@@ -162,8 +166,8 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
         }
     };
     // Strip optional userinfo before parsing host and port; callers that must
-    // fail closed on credentials reject URLs with `has_userinfo` set.
-    let has_userinfo = authority.contains('@');
+    // fail closed on credentials reject URLs with `userinfo` set.
+    let userinfo = authority.rsplit_once('@').map(|(raw, _)| raw.to_string());
     let authority = authority.rsplit('@').next().unwrap_or("");
     if authority.is_empty() {
         return None;
@@ -206,7 +210,7 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
         host,
         port,
         path,
-        has_userinfo,
+        userinfo,
     })
 }
 
@@ -551,6 +555,77 @@ fn validate_proxy_target_host(host: &str, started: Instant) -> Result<(), ProbeE
     validate_target_host(host, false, started)
 }
 
+fn decode_userinfo_component(raw: &str) -> Option<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_nibble(*bytes.get(index + 1)?)?;
+            let low = hex_nibble(*bytes.get(index + 2)?)?;
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn credentials_contain_control(bytes: &[u8]) -> bool {
+    bytes.iter().any(|byte| byte.is_ascii_control())
+}
+
+fn base64_encode_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn basic_authorization_value(userinfo: &str) -> Option<String> {
+    if credentials_contain_control(userinfo.as_bytes()) {
+        return None;
+    }
+    let (raw_user, raw_pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let user = decode_userinfo_component(raw_user)?;
+    let pass = decode_userinfo_component(raw_pass)?;
+    if credentials_contain_control(&user) || credentials_contain_control(&pass) {
+        return None;
+    }
+    let mut joined = Vec::with_capacity(user.len().saturating_add(pass.len()).saturating_add(1));
+    joined.extend_from_slice(&user);
+    joined.push(b':');
+    joined.extend_from_slice(&pass);
+    Some(format!("Basic {}", base64_encode_bytes(&joined)))
+}
+
 fn validate_public_http_url_with_policy(
     url: &str,
     policy: ProbePolicy,
@@ -563,12 +638,21 @@ fn validate_public_http_url_with_policy(
             started.elapsed().as_millis() as u64,
         )
     })?;
-    if parsed.has_userinfo {
-        return Err(ProbeError::new(
-            ProbeErrorKind::Protocol,
-            "blocked url with credentials",
-            started.elapsed().as_millis() as u64,
-        ));
+    if let Some(userinfo) = parsed.userinfo.as_deref() {
+        if !policy.allow_basic_auth {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Protocol,
+                "blocked url with credentials",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+        if basic_authorization_value(userinfo).is_none() {
+            return Err(ProbeError::new(
+                ProbeErrorKind::Protocol,
+                "invalid url credentials",
+                started.elapsed().as_millis() as u64,
+            ));
+        }
     }
     if policy.allow_loopback_test {
         validate_target_host(&parsed.host, true, started)?;
@@ -587,6 +671,7 @@ fn validate_public_http_url(
         allow_loopback_test,
         allow_tun_fake_ip: false,
         skip_local_dns_on_proxy: false,
+        allow_basic_auth: false,
     };
     validate_public_http_url_with_policy(url, policy, started)
 }
@@ -657,6 +742,7 @@ fn resolve_public_first(
         allow_loopback_test: allow_loopback,
         allow_tun_fake_ip: false,
         skip_local_dns_on_proxy: false,
+        allow_basic_auth: false,
     };
     resolve_public_first_with_policy(host, port, deadline, policy, started)
 }
@@ -1064,6 +1150,7 @@ fn http_hop_with(
     max_body: usize,
     user_agent: &str,
     extra_headers: &[(&str, &str)],
+    authorization_header: Option<&str>,
     policy: ProbePolicy,
 ) -> Result<RawHttp, ProbeError> {
     if deadline_remaining(deadline).is_none() {
@@ -1141,7 +1228,7 @@ fn http_hop_with(
     let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)));
     let _ = stream.set_write_timeout(Some(remaining_timeout(deadline)));
     let request_path = if !parsed.https && proxy.is_some() {
-        url.to_string()
+        format!("http://{}{}", host_header(&parsed), parsed.path)
     } else {
         parsed.path.clone()
     };
@@ -1154,6 +1241,11 @@ fn http_hop_with(
     for (name, value) in extra_headers {
         request.push_str(name);
         request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    if let Some(value) = authorization_header {
+        request.push_str("Authorization: ");
         request.push_str(value);
         request.push_str("\r\n");
     }
@@ -1214,18 +1306,30 @@ pub fn http_get_custom(
     max_body: usize,
     user_agent: &str,
 ) -> Result<FetchedHttp, ProbeError> {
-    http_get_custom_policy(url, proxy, timeout_ms, max_body, user_agent, false)
+    http_get_custom_policy(url, proxy, timeout_ms, max_body, user_agent, false, false)
 }
 
-#[cfg(test)]
-pub(crate) fn http_get_custom_for_test(
+/// Subscription fetches are the only path allowed to turn embedded URL
+/// userinfo into an origin-scoped Basic authorization header.
+pub fn http_get_subscription(
     url: &str,
     proxy: Option<&str>,
     timeout_ms: u64,
     max_body: usize,
     user_agent: &str,
 ) -> Result<FetchedHttp, ProbeError> {
-    http_get_custom_policy(url, proxy, timeout_ms, max_body, user_agent, true)
+    http_get_custom_policy(url, proxy, timeout_ms, max_body, user_agent, false, true)
+}
+
+#[cfg(test)]
+pub(crate) fn http_get_subscription_for_test(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+    user_agent: &str,
+) -> Result<FetchedHttp, ProbeError> {
+    http_get_custom_policy(url, proxy, timeout_ms, max_body, user_agent, true, true)
 }
 
 fn check_redirect_transition(
@@ -1265,6 +1369,13 @@ fn resolve_redirect_target(
     let next = absolute_redirect(current, location);
     check_redirect_transition(current, &next, started)?;
     let parsed = validate_public_http_url_with_policy(&next, policy, started)?;
+    if parsed.userinfo.is_some() {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "redirect url must not contain credentials",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
     match proxy {
         Some(_) if !policy.skips_local_dns_on_proxy() => {
             validate_proxy_target_resolution(
@@ -1283,6 +1394,10 @@ fn resolve_redirect_target(
     Ok(next)
 }
 
+fn parsed_url_origin(parsed: &ParsedUrl) -> (bool, String, u16) {
+    (parsed.https, parsed.host.to_ascii_lowercase(), parsed.port)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn http_follow_redirects(
     url: &str,
@@ -1296,6 +1411,16 @@ fn http_follow_redirects(
 ) -> Result<(RawHttp, u64, Instant), ProbeError> {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
+    let initial = validate_public_http_url_with_policy(url, policy, started)?;
+    let initial_origin = parsed_url_origin(&initial);
+    let mut authorization_header = if policy.allow_basic_auth {
+        initial
+            .userinfo
+            .as_deref()
+            .and_then(basic_authorization_value)
+    } else {
+        None
+    };
     let mut current = url.to_string();
     let mut first_ttfb: Option<u64> = None;
     for _hop in 0..MAX_REDIRECTS {
@@ -1317,6 +1442,7 @@ fn http_follow_redirects(
             max_body,
             user_agent,
             extra_headers,
+            authorization_header.as_deref(),
             policy,
         )?;
         if first_ttfb.is_none() {
@@ -1327,6 +1453,11 @@ fn http_follow_redirects(
         {
             let next =
                 resolve_redirect_target(&current, location, proxy, deadline, policy, started)?;
+            if let Some(parsed) = parse_url(&next)
+                && parsed_url_origin(&parsed) != initial_origin
+            {
+                authorization_header = None;
+            }
             current = next;
             continue;
         }
@@ -1347,11 +1478,13 @@ fn http_get_custom_policy(
     max_body: usize,
     user_agent: &str,
     allow_loopback_test: bool,
+    allow_basic_auth: bool,
 ) -> Result<FetchedHttp, ProbeError> {
     let policy = ProbePolicy {
         allow_loopback_test,
         allow_tun_fake_ip: false,
         skip_local_dns_on_proxy: false,
+        allow_basic_auth,
     };
     let (raw, ttfb_ms, _started) = http_follow_redirects(
         url,
@@ -2981,6 +3114,19 @@ mod tests {
     }
 
     #[test]
+    fn basic_authorization_value_handles_percent_encoded_userinfo() {
+        assert_eq!(
+            basic_authorization_value("user:p%40ss%3Aword").as_deref(),
+            Some("Basic dXNlcjpwQHNzOndvcmQ=")
+        );
+        assert_eq!(
+            basic_authorization_value("user").as_deref(),
+            Some("Basic dXNlcjo=")
+        );
+        assert!(basic_authorization_value("user:p%0d").is_none());
+    }
+
+    #[test]
     fn parse_url_handles_bracketed_ipv6_userinfo_and_rejects_malformed_authority() {
         let v6 = parse_url("http://[::1]:8080/x").unwrap();
         assert_eq!(v6.host, "[::1]");
@@ -3494,6 +3640,24 @@ mod tests {
         assert!(mismatch.responded);
         assert!(!mismatch.source_matches);
         assert!(!mismatch.is_expected_nxdomain());
+    }
+
+    #[test]
+    fn custom_http_get_rejects_embedded_credentials_without_subscription_policy() {
+        let err = http_get_custom(
+            "https://user:pass@example.test/sub",
+            None,
+            300,
+            1024,
+            WEIR_UA,
+        )
+        .expect_err("default custom GET must reject embedded credentials");
+        assert_eq!(err.kind, ProbeErrorKind::Protocol);
+        let mentions_policy = err.message.contains("credentials");
+        assert!(
+            mentions_policy,
+            "default policy error must mention credentials"
+        );
     }
 
     #[test]

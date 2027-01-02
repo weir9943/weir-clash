@@ -1447,6 +1447,28 @@ mod tests {
     }
 
     #[test]
+    fn redacts_userinfo_urls_without_residual_identity_fragments() {
+        for raw in [
+            "fetch https://user:pass@domain/path?a=1 done",
+            "fetch https://user%40name:p%3Ass%3Aword@example.test/path?a=1 done",
+        ] {
+            let clean = redact_sensitive(raw);
+            assert_eq!(clean, "fetch [redacted-url] done");
+            let pass = super::redact_urls_pass(raw);
+            assert_eq!(pass, "fetch [redacted-url] done");
+            let has_fragment = clean.contains("user")
+                || clean.contains("domain")
+                || clean.contains("example.test")
+                || clean.contains('@')
+                || clean.contains("path?a=1");
+            assert!(
+                !has_fragment,
+                "redacted URL must not leave userinfo or path fragments"
+            );
+        }
+    }
+
+    #[test]
     fn contract_v1_regression_surface_is_locked() {
         assert_eq!(super::CONTRACT_VERSION, 1);
         assert_eq!(super::DEFAULT_CONTROL_PORT, 47811);

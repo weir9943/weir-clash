@@ -107,6 +107,10 @@ pub struct StoredPrefs {
     /// land directly on the empty overview with the Ctrl+V hint.
     #[serde(default)]
     pub onboarding_skipped: bool,
+    /// Skips external virtual adapter conflict blocking and UI notices so the
+    /// user can manage route tables across coexisting TUN adapters manually.
+    #[serde(default)]
+    pub ignore_external_tun_conflict: bool,
 }
 
 impl Default for StoredPrefs {
@@ -124,6 +128,7 @@ impl Default for StoredPrefs {
             agent_control: AgentControl::ReadOnly,
             show_dev_bug_button: true,
             onboarding_skipped: false,
+            ignore_external_tun_conflict: false,
         }
     }
 }
@@ -287,6 +292,19 @@ mod tests {
     use super::{StoredPrefs, UpdateChannel};
     use weir_contract::autostart::AutostartMode;
     use weir_updater::UpdateTrack;
+
+    #[test]
+    fn ignore_external_tun_conflict_defaults_false_and_roundtrips() {
+        let default_prefs = StoredPrefs::from_json_bytes(br#"{}"#).expect("default prefs");
+        assert!(!default_prefs.ignore_external_tun_conflict);
+        let opted = StoredPrefs {
+            ignore_external_tun_conflict: true,
+            ..StoredPrefs::default()
+        };
+        let bytes = serde_json::to_vec(&opted).expect("serialize prefs");
+        let restored = StoredPrefs::from_json_bytes(&bytes).expect("reload prefs");
+        assert!(restored.ignore_external_tun_conflict);
+    }
 
     #[test]
     fn onboarding_skip_round_trips_and_legacy_settings_default_to_false() {

@@ -439,6 +439,7 @@ pub struct WeirApp {
     pub(crate) tun_error_code: Option<(String, String)>,
     pub(crate) external_notice: Option<String>,
     external_notice_fp: Option<String>,
+    dismissed_external_notice_fp: Option<String>,
     pub(crate) version_notice: Option<String>,
     pub(crate) notice_copy: crate::error_copy::CopyFeedbackState,
     pub(crate) console: Option<crate::console::ConsoleState>,
@@ -545,17 +546,62 @@ pub(crate) fn mixed_port_placeholder() -> &'static str {
     weir_text!("如 17890", "e.g. 17890")
 }
 
+/// Applies external proxy or adapter conflict state while remembering a
+/// dismissed fingerprint. Returns true only when a new notice becomes visible.
+pub(crate) fn update_external_conflict_notice(
+    external_notice: &mut Option<String>,
+    external_notice_fp: &mut Option<String>,
+    dismissed_external_notice_fp: &mut Option<String>,
+    conflict: Option<(String, String)>,
+    ignore_external_tun_conflict: bool,
+) -> bool {
+    if ignore_external_tun_conflict {
+        *external_notice = None;
+        *external_notice_fp = None;
+        *dismissed_external_notice_fp = None;
+        return false;
+    }
+    match conflict {
+        Some((fingerprint, message)) => {
+            if dismissed_external_notice_fp.as_deref() == Some(fingerprint.as_str()) {
+                *external_notice = None;
+                *external_notice_fp = None;
+                false
+            } else if external_notice_fp.as_deref() != Some(fingerprint.as_str()) {
+                *external_notice = Some(message);
+                *external_notice_fp = Some(fingerprint);
+                *dismissed_external_notice_fp = None;
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            *external_notice = None;
+            *external_notice_fp = None;
+            *dismissed_external_notice_fp = None;
+            false
+        }
+    }
+}
+
+/// Dismisses the currently visible external conflict notice and remembers its
+/// fingerprint so the next snapshots with the same state stay silent.
+pub(crate) fn dismiss_external_conflict_notice(
+    external_notice: &mut Option<String>,
+    external_notice_fp: &mut Option<String>,
+    dismissed_external_notice_fp: &mut Option<String>,
+) {
+    let was_visible = external_notice.take().is_some();
+    let current_fp = external_notice_fp.take();
+    if was_visible && let Some(fingerprint) = current_fp {
+        *dismissed_external_notice_fp = Some(fingerprint);
+    }
+}
+
 /// Builds a gentle, read-only coexistence reminder for external proxies or
 /// third-party TUN adapters. The fingerprint prevents dismissed notices from
 /// reappearing until the external state actually changes.
-pub(crate) fn reset_capsule_fingerprints(
-    external_notice_fp: &mut Option<String>,
-    port_conflict_notice_fp: &mut Option<u16>,
-) {
-    *external_notice_fp = None;
-    *port_conflict_notice_fp = None;
-}
-
 fn external_conflict_notice(
     snapshot: &weir_contract::SupervisorSnapshot,
 ) -> Option<(String, String)> {
@@ -677,6 +723,7 @@ impl WeirApp {
             autostart_mode: prefs.effective_autostart_mode(),
             agent_control: prefs.agent_control,
             show_dev_bug_button: prefs.show_dev_bug_button,
+            ignore_external_tun_conflict: prefs.ignore_external_tun_conflict,
         };
         let qa_subscription_mode = if launch.mock {
             std::env::var("WEIR_QA_SUBSCRIPTION_MODE").ok()
@@ -1088,6 +1135,7 @@ impl WeirApp {
             tun_error_code: None,
             external_notice: None,
             external_notice_fp: None,
+            dismissed_external_notice_fp: None,
             version_notice: None,
             notice_copy: crate::error_copy::CopyFeedbackState::default(),
             console: launch
@@ -1610,12 +1658,13 @@ impl WeirApp {
         self.tun_error_code = None;
         self.tun_notice = None;
         self.takeover_notice = None;
-        self.external_notice = None;
-        self.version_notice = None;
-        reset_capsule_fingerprints(
+        dismiss_external_conflict_notice(
+            &mut self.external_notice,
             &mut self.external_notice_fp,
-            &mut self.port_conflict_notice_fp,
+            &mut self.dismissed_external_notice_fp,
         );
+        self.version_notice = None;
+        self.port_conflict_notice_fp = None;
         cx.notify();
     }
 
@@ -2209,21 +2258,18 @@ impl WeirApp {
             );
         }
         let external_conflict = external_conflict_notice(&snapshot);
-        match external_conflict {
-            Some((fingerprint, message)) => {
-                if self.external_notice_fp.as_deref() != Some(fingerprint.as_str()) {
-                    self.external_notice = Some(message);
-                    self.external_notice_fp = Some(fingerprint);
-                    tracing::info!(
-                        target: "weir::conflict",
-                        "external proxy or virtual adapter conflict detected"
-                    );
-                }
-            }
-            None => {
-                self.external_notice = None;
-                self.external_notice_fp = None;
-            }
+        let newly_shown = update_external_conflict_notice(
+            &mut self.external_notice,
+            &mut self.external_notice_fp,
+            &mut self.dismissed_external_notice_fp,
+            external_conflict,
+            self.settings.ignore_external_tun_conflict,
+        );
+        if newly_shown {
+            tracing::info!(
+                target: "weir::conflict",
+                "external proxy or virtual adapter conflict detected"
+            );
         }
         if let Some(outcome) = self.port_apply.on_snapshot(&snapshot) {
             self.apply_port_apply_outcome(outcome, cx);

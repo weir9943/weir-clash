@@ -14,10 +14,10 @@ Unicode true
   !define WEIR_LANG "en"
 !endif
 !ifndef WEIR_VERSION
-  !define WEIR_VERSION "0.3.6"
+  !define WEIR_VERSION "0.3.7"
 !endif
 !ifndef WEIR_VERSION_QUAD
-  !define WEIR_VERSION_QUAD "0.3.6.0"
+  !define WEIR_VERSION_QUAD "0.3.7.0"
 !endif
 !ifndef WEIR_PAYLOAD_KB
   !define WEIR_PAYLOAD_KB 1

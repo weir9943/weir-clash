@@ -481,6 +481,34 @@ impl WeirApp {
         .into_any_element()
     }
 
+    fn settings_ignore_external_tun_row(
+        &self,
+        p: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        setting_row(
+            weir_text!(
+                "允许与其他虚拟网卡并存",
+                "Allow coexisting with other virtual adapters"
+            ),
+            weir_text!(
+                "跳过外部 TUN 冲突拦截与提示，由你自己管理路由表",
+                "Skip external TUN conflict blocking and notices when managing routes manually"
+            )
+            .to_string(),
+            p,
+            compact,
+            toggle(
+                "settings-ignore-external-tun-conflict",
+                self.settings.ignore_external_tun_conflict,
+                cx,
+                "ignore_external_tun_conflict",
+            ),
+        )
+        .into_any_element()
+    }
+
     fn settings_subscriptions_row(
         &self,
         p: Palette,
@@ -583,6 +611,8 @@ impl WeirApp {
             .child(self.settings_mixed_port_row(p, compact, cx))
             .child(row_divider(p))
             .child(self.settings_tun_row(p, compact, cx))
+            .child(row_divider(p))
+            .child(self.settings_ignore_external_tun_row(p, compact, cx))
             .child(row_divider(p))
             .child(self.settings_subscriptions_row(p, compact, cx))
             .child(row_divider(p))

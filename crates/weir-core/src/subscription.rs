@@ -1491,7 +1491,7 @@ fn subscription_http_get(
 ) -> Result<probe::FetchedHttp, probe::ProbeError> {
     #[cfg(test)]
     if allow_loopback_test {
-        return probe::http_get_custom_for_test(
+        return probe::http_get_subscription_for_test(
             url,
             proxy,
             SUBSCRIPTION_FETCH_TIMEOUT_MS,
@@ -1501,7 +1501,7 @@ fn subscription_http_get(
     }
     #[cfg(not(test))]
     let _ = allow_loopback_test;
-    probe::http_get_custom(
+    probe::http_get_subscription(
         url,
         proxy,
         SUBSCRIPTION_FETCH_TIMEOUT_MS,
@@ -3371,6 +3371,140 @@ rules:
             !err.contains("127.0.0.1"),
             "subscription fetch error must omit loopback hosts"
         );
+    }
+
+    #[test]
+    fn fetch_subscription_basic_auth_percent_decodes_credentials() {
+        let body = "proxies:\n  - { name: auth-ok, type: trojan, server: a.test, port: 443, password: p }\n";
+        let (port, handle) = spawn_mock_connection(move |stream| {
+            let request = read_mock_request(stream).expect("read subscription request");
+            let text = String::from_utf8_lossy(&request).to_string();
+            write_mock_response(stream, "200 OK", &[], body.as_bytes())
+                .expect("write subscription response");
+            text
+        });
+        let url = format!("http://user:p%40ss%3Aword@127.0.0.1:{port}/sub");
+        register_redacted_url(&url);
+        let fetched =
+            fetch_subscription_for_test(&url, None).expect("basic auth subscription fetch");
+        let request = handle.join().expect("join mock server");
+        assert_eq!(fetched.cleaned.total_proxies, 1);
+        let expected_header = format!("Authorization: Basic {}", "dXNlcjpwQHNzOndvcmQ=");
+        assert!(
+            request.contains(&expected_header),
+            "initial request must include decoded basic header"
+        );
+        let expected_head = format!("GET /sub HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        assert!(
+            request.starts_with(&expected_head),
+            "request line and host must omit userinfo"
+        );
+        let has_raw_userinfo = request.contains("user:p%40ss%3Aword");
+        assert!(!has_raw_userinfo, "request must not contain raw userinfo");
+    }
+
+    #[test]
+    fn fetch_subscription_strips_basic_header_on_cross_origin_redirect() {
+        let body = "proxies:\n  - { name: redirect-ok, type: trojan, server: a.test, port: 443, password: p }\n";
+        let (target_port, target_handle) = spawn_mock_connection(move |stream| {
+            let request = read_mock_request(stream).expect("read redirect target request");
+            let text = String::from_utf8_lossy(&request).to_string();
+            write_mock_response(stream, "200 OK", &[], body.as_bytes())
+                .expect("write redirect target response");
+            text
+        });
+        let (start_port, start_handle) = spawn_mock_connection(move |stream| {
+            let request = read_mock_request(stream).expect("read initial request");
+            let text = String::from_utf8_lossy(&request).to_string();
+            let location = format!("http://127.0.0.1:{target_port}/target");
+            write_mock_response(stream, "302 Found", &[("Location", location.as_str())], b"")
+                .expect("write redirect response");
+            text
+        });
+        let url = format!("http://user:p%40ss%3Aword@127.0.0.1:{start_port}/start");
+        register_redacted_url(&url);
+        let fetched = fetch_subscription_for_test(&url, None).expect("redirect subscription fetch");
+        let start_request = start_handle.join().expect("join start server");
+        let target_request = target_handle.join().expect("join target server");
+        assert_eq!(fetched.cleaned.total_proxies, 1);
+        let expected_header = format!("Authorization: Basic {}", "dXNlcjpwQHNzOndvcmQ=");
+        assert!(
+            start_request.contains(&expected_header),
+            "initial origin must receive basic header"
+        );
+        let expected_start_head =
+            format!("GET /start HTTP/1.1\r\nHost: 127.0.0.1:{start_port}\r\n");
+        assert!(
+            start_request.starts_with(&expected_start_head),
+            "initial request line and host must omit userinfo"
+        );
+        let target_lower = target_request.to_ascii_lowercase();
+        let target_has_header = target_lower.contains("authorization:");
+        assert!(
+            !target_has_header,
+            "redirect target must not receive basic header"
+        );
+        let expected_target_head =
+            format!("GET /target HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n");
+        assert!(
+            target_request.starts_with(&expected_target_head),
+            "redirect request line and host must be sanitized"
+        );
+    }
+
+    #[test]
+    fn fetch_subscription_rejects_redirect_location_with_userinfo() {
+        let (port, handle) = spawn_mock_connection(|stream| {
+            let request = read_mock_request(stream).expect("read initial request");
+            let text = String::from_utf8_lossy(&request).to_string();
+            let location = "http://user:p%40ss%3Aword@127.0.0.1:9/redirected";
+            write_mock_response(stream, "302 Found", &[("Location", location)], b"")
+                .expect("write redirect response");
+            text
+        });
+        let url = format!("http://user:p%40ss%3Aword@127.0.0.1:{port}/start");
+        register_redacted_url(&url);
+        let err = fetch_subscription_for_test(&url, None).expect_err("redirect must be rejected");
+        let start_request = handle.join().expect("join mock server");
+        let reached_server = !start_request.is_empty();
+        assert!(reached_server, "initial request must reach mock server");
+        let protocol_error = err.contains("protocol");
+        assert!(
+            protocol_error,
+            "redirect userinfo must fail protocol policy"
+        );
+        let leaked_fragment = err.contains("p%40ss") || err.contains("user:");
+        assert!(
+            !leaked_fragment,
+            "redirect policy error must not echo credentials"
+        );
+    }
+
+    #[test]
+    fn fetch_subscription_rejects_control_characters_in_userinfo() {
+        let body = "proxies:\n  - { name: unused, type: trojan, server: a.test, port: 443, password: p }\n";
+        for encoded_userinfo in ["user%00:p", "user:p%0d", "user:p%0a"] {
+            let (port, handle) = spawn_mock_connection(move |stream| {
+                let request = read_mock_request(stream).expect("read rejected request");
+                let text = String::from_utf8_lossy(&request).to_string();
+                write_mock_response(stream, "200 OK", &[], body.as_bytes())
+                    .expect("write unexpected response");
+                text
+            });
+            let url = format!("http://{encoded_userinfo}@127.0.0.1:{port}/sub");
+            let err = fetch_subscription_for_test(&url, None).expect_err("control chars must fail");
+            let request = handle.join().expect("join mock server");
+            let reached_server = !request.is_empty();
+            assert!(
+                !reached_server,
+                "control character userinfo must not reach network"
+            );
+            let protocol_error = err.contains("protocol");
+            assert!(
+                protocol_error,
+                "control character userinfo must fail protocol"
+            );
+        }
     }
 
     #[test]

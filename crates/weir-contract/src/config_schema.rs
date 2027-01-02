@@ -189,6 +189,14 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         description: "Optional fixed local mixed proxy port (1024-65535); null/auto uses the stable default 17890 with deterministic fallback on conflict.",
     },
     SettingSpec {
+        key: "ignore_external_tun_conflict",
+        kind: SettingKind::Bool,
+        default: "false",
+        effect: SettingEffect::Live,
+        group: "network",
+        description: "Skip external virtual adapter conflict blocking and notices when the user manages route tables manually.",
+    },
+    SettingSpec {
         key: "log_level",
         kind: SettingKind::Enum(LOG_LEVEL_VALUES),
         default: LOG_LEVEL_DEFAULT,
@@ -409,6 +417,7 @@ mod tests {
             "speed_test_url",
             "preferred_mixed_port",
             "log_level",
+            "ignore_external_tun_conflict",
         ] {
             let spec = setting_spec(key).unwrap_or_else(|| panic!("missing spec for {key}"));
             assert!(!spec.description.is_empty());
@@ -421,6 +430,9 @@ mod tests {
                 "default for {key} must validate"
             );
         }
+        let coexist = setting_spec("ignore_external_tun_conflict").unwrap();
+        assert_eq!(default_json(coexist), Value::Bool(false));
+        assert_eq!(coexist.effect, SettingEffect::Live);
         assert_eq!(
             setting_spec("log_level").unwrap().effect,
             SettingEffect::CoreRestart

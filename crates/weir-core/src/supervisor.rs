@@ -4321,6 +4321,26 @@ impl Supervisor {
         Ok(())
     }
 
+    fn ignore_external_tun_conflict_setting(home: &std::path::Path) -> bool {
+        crate::settings::read_map_or_empty(home)
+            .get("ignore_external_tun_conflict")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn external_tun_conflict_gate(
+        adapters: &[String],
+        ignore_external_tun_conflict: bool,
+    ) -> Result<(), TunError> {
+        if ignore_external_tun_conflict || adapters.is_empty() {
+            return Ok(());
+        }
+        Err(TunError::new(
+            "EXTERNAL_TUN_ACTIVE",
+            crate::net_conflict::external_tun_conflict_message(adapters),
+        ))
+    }
+
     fn enable_tun(&mut self) -> Result<(), TunError> {
         // Strict mutual exclusion: the system proxy must be turned off first.
         let system_proxy_enabled = sysproxy_guard::snapshot_for_port(
@@ -4342,14 +4362,15 @@ impl Supervisor {
                 ),
             ));
         }
+        let ignore_external_tun_conflict =
+            Self::ignore_external_tun_conflict_setting(&self.paths.home);
+        if ignore_external_tun_conflict {
+            self.log("external TUN conflict check bypassed by settings.json coexist preference");
+        }
         match crate::net_conflict::scan_external_tun() {
-            Ok(adapters) if !adapters.is_empty() => {
-                return Err(TunError::new(
-                    "EXTERNAL_TUN_ACTIVE",
-                    crate::net_conflict::external_tun_conflict_message(&adapters),
-                ));
+            Ok(adapters) => {
+                Self::external_tun_conflict_gate(&adapters, ignore_external_tun_conflict)?;
             }
-            Ok(_) => {}
             Err(err) => self.log(format!(
                 "external TUN adapter scan unavailable: {}",
                 sanitize_text(&err)
@@ -7856,6 +7877,30 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ))
+    }
+
+    #[test]
+    fn external_tun_conflict_gate_follows_coexist_preference_from_settings() {
+        let adapters = vec!["Meta".to_string()];
+        let home = unique_test_home("coexist-setting");
+        fs::create_dir_all(&home).unwrap();
+        let default_ignore = Supervisor::ignore_external_tun_conflict_setting(&home);
+        assert!(!default_ignore);
+        let blocked = Supervisor::external_tun_conflict_gate(&adapters, default_ignore)
+            .expect_err("external adapter must block when preference is off");
+        assert_eq!(blocked.code, "EXTERNAL_TUN_ACTIVE");
+        fs::write(
+            home.join("settings.json"),
+            br#"{"ignore_external_tun_conflict":true}"#,
+        )
+        .unwrap();
+        let enabled_ignore = Supervisor::ignore_external_tun_conflict_setting(&home);
+        assert!(enabled_ignore);
+        assert!(Supervisor::external_tun_conflict_gate(&adapters, enabled_ignore).is_ok());
+        assert!(Supervisor::external_tun_conflict_gate(&[], false).is_ok());
+        fs::write(home.join("settings.json"), b"{not valid json").unwrap();
+        assert!(!Supervisor::ignore_external_tun_conflict_setting(&home));
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

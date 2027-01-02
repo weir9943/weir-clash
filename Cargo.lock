@@ -8413,7 +8413,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "weir-contract"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -8421,7 +8421,7 @@ dependencies = [
 
 [[package]]
 name = "weir-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "clap",
@@ -8444,7 +8444,7 @@ dependencies = [
 
 [[package]]
 name = "weir-diagnostics"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "serde",
@@ -8457,7 +8457,7 @@ dependencies = [
 
 [[package]]
 name = "weir-prototype"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "embed-resource",
@@ -8478,7 +8478,7 @@ dependencies = [
 
 [[package]]
 name = "weir-updater"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "flate2",

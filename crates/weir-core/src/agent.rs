@@ -2059,6 +2059,7 @@ mod tests {
             "log_level",
             "autostart_mode",
             "update_channel",
+            "ignore_external_tun_conflict",
         ] {
             assert!(
                 settings_keys.iter().any(|entry| entry["key"] == key),
@@ -2108,7 +2109,7 @@ mod tests {
         let home = temp_home("settings");
         seed_settings(&home, "full");
         let listed = execute(&home, Source::Cli, "settings", Some("list"), &json!({})).unwrap();
-        assert_eq!(listed["count"], 13);
+        assert_eq!(listed["count"], 14);
         let got = execute(
             &home,
             Source::Cli,
@@ -2178,7 +2179,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(denied.code, "AGENT_READ_ONLY");
         let readable = execute(&home, Source::Cli, "settings", Some("list"), &json!({})).unwrap();
-        assert_eq!(readable["count"], 13);
+        assert_eq!(readable["count"], 14);
 
         seed_settings(&home, "off");
         let blocked =

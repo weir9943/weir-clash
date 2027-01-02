@@ -1877,15 +1877,138 @@ mod tests {
     }
 
     #[test]
-    fn smoke_34_capsule_dismiss_clears_conflict_fingerprints() {
-        use crate::app::reset_capsule_fingerprints;
+    fn smoke_34_dismissed_external_conflict_stays_silent_for_same_fingerprint() {
+        use crate::app::{dismiss_external_conflict_notice, update_external_conflict_notice};
 
-        let mut external = Some("proxy:127.0.0.1:7890".to_string());
-        let mut port = Some(17890u16);
-        reset_capsule_fingerprints(&mut external, &mut port);
-        assert!(external.is_none());
-        assert!(port.is_none());
-        assert!(include_str!("app/mod.rs").contains("reset_capsule_fingerprints"));
+        let mut notice = None;
+        let mut shown_fp = None;
+        let mut dismissed_fp = None;
+        let first = update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            Some(("tun:Meta".to_string(), "notice-a".to_string())),
+            false,
+        );
+        assert!(first);
+        assert_eq!(notice.as_deref(), Some("notice-a"));
+        assert_eq!(shown_fp.as_deref(), Some("tun:Meta"));
+        dismiss_external_conflict_notice(&mut notice, &mut shown_fp, &mut dismissed_fp);
+        assert!(notice.is_none());
+        assert!(shown_fp.is_none());
+        assert_eq!(dismissed_fp.as_deref(), Some("tun:Meta"));
+        for _ in 0..4 {
+            let shown = update_external_conflict_notice(
+                &mut notice,
+                &mut shown_fp,
+                &mut dismissed_fp,
+                Some(("tun:Meta".to_string(), "notice-a".to_string())),
+                false,
+            );
+            assert!(!shown);
+            assert!(notice.is_none());
+        }
+        assert_eq!(dismissed_fp.as_deref(), Some("tun:Meta"));
+    }
+
+    #[test]
+    fn smoke_34_external_conflict_reappears_after_reset_or_change() {
+        use crate::app::{dismiss_external_conflict_notice, update_external_conflict_notice};
+
+        let conflict_a = || Some(("tun:Meta".to_string(), "notice-a".to_string()));
+        let conflict_b = || Some(("tun:SingBox".to_string(), "notice-b".to_string()));
+        let mut notice = None;
+        let mut shown_fp = None;
+        let mut dismissed_fp = None;
+        assert!(update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            conflict_a(),
+            false,
+        ));
+        dismiss_external_conflict_notice(&mut notice, &mut shown_fp, &mut dismissed_fp);
+        assert!(notice.is_none());
+        assert!(!update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            None,
+            false,
+        ));
+        assert!(dismissed_fp.is_none());
+        assert!(update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            conflict_a(),
+            false,
+        ));
+        assert_eq!(notice.as_deref(), Some("notice-a"));
+        dismiss_external_conflict_notice(&mut notice, &mut shown_fp, &mut dismissed_fp);
+        assert!(update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            conflict_b(),
+            false,
+        ));
+        assert_eq!(notice.as_deref(), Some("notice-b"));
+        assert_eq!(shown_fp.as_deref(), Some("tun:SingBox"));
+        assert!(dismissed_fp.is_none());
+        assert!(!update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            conflict_b(),
+            false,
+        ));
+        assert_eq!(notice.as_deref(), Some("notice-b"));
+    }
+
+    #[test]
+    fn smoke_34_coexist_preference_suppresses_external_conflict_notice() {
+        use crate::app::{dismiss_external_conflict_notice, update_external_conflict_notice};
+
+        let conflict = || Some(("tun:Meta".to_string(), "notice-a".to_string()));
+        let mut notice = None;
+        let mut shown_fp = None;
+        let mut dismissed_fp = None;
+        assert!(update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            conflict(),
+            false,
+        ));
+        assert!(!update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            conflict(),
+            true,
+        ));
+        assert!(notice.is_none());
+        assert!(shown_fp.is_none());
+        assert!(dismissed_fp.is_none());
+        assert!(!update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            conflict(),
+            true,
+        ));
+        assert!(notice.is_none());
+        assert!(update_external_conflict_notice(
+            &mut notice,
+            &mut shown_fp,
+            &mut dismissed_fp,
+            conflict(),
+            false,
+        ));
+        assert_eq!(notice.as_deref(), Some("notice-a"));
+        dismiss_external_conflict_notice(&mut notice, &mut shown_fp, &mut dismissed_fp);
+        assert!(notice.is_none());
     }
 
     #[test]

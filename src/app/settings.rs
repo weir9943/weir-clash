@@ -342,6 +342,7 @@ pub struct SettingsState {
     pub autostart_mode: AutostartMode,
     pub agent_control: AgentControl,
     pub show_dev_bug_button: bool,
+    pub ignore_external_tun_conflict: bool,
 }
 
 impl Default for SettingsState {
@@ -356,6 +357,7 @@ impl Default for SettingsState {
             autostart_mode: AutostartMode::Off,
             agent_control: AgentControl::ReadOnly,
             show_dev_bug_button: true,
+            ignore_external_tun_conflict: false,
         }
     }
 }
@@ -394,6 +396,7 @@ pub(crate) fn sync_prefs_from_settings(prefs: &mut StoredPrefs, settings: &Setti
     prefs.update_channel = settings.update_channel.as_str().to_string();
     prefs.agent_control = settings.agent_control;
     prefs.show_dev_bug_button = settings.show_dev_bug_button;
+    prefs.ignore_external_tun_conflict = settings.ignore_external_tun_conflict;
     prefs.normalize();
 }
 
@@ -593,6 +596,18 @@ impl WeirApp {
             "show_dev_bug_button" => {
                 if weir_contract::build_info::FEEDBACK_ENABLED {
                     self.settings.show_dev_bug_button = value;
+                }
+            }
+            "ignore_external_tun_conflict" => {
+                self.settings.ignore_external_tun_conflict = value;
+                if value {
+                    let _ = crate::app::update_external_conflict_notice(
+                        &mut self.external_notice,
+                        &mut self.external_notice_fp,
+                        &mut self.dismissed_external_notice_fp,
+                        None,
+                        true,
+                    );
                 }
             }
             _ => return,
